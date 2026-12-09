@@ -1,0 +1,368 @@
+"""Isolated subprocess JSON-RPC adapter communicating with sibling `colab-bridge`."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from .storage_utils import CREATE_NO_WINDOW, safe_decode
+except (ImportError, ValueError):
+    from core.storage_utils import CREATE_NO_WINDOW, safe_decode  # type: ignore
+
+_WIN_ACCESS_RETRY_DELAYS: tuple[float, ...] = (0.15, 0.35, 0.75)
+_IDEMPOTENT_ACTIONS = frozenset({
+    "list_accounts",
+    "list_runtimes",
+    "stop_runtime",
+    "upload_file",
+    "download_file",
+})
+
+
+class BridgeAdapterError(RuntimeError):
+    def __init__(self, message: str, code: str = "BRIDGE_ERROR", details: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.details = details
+
+
+def _venv_python(root: Path) -> Optional[Path]:
+    for cand in (
+        root / ".venv" / "Scripts" / "python.exe",
+        root / ".venv" / "bin" / "python",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _is_transient_win_lock(text: str) -> bool:
+    low = (text or "").lower()
+    return any(tok in low for tok in ("winerror 5", "winerror 32", "permissionerror", "拒绝访问"))
+
+
+class ColabBridgeAdapter:
+    """Invokes sibling `tools/colab-bridge` via isolated JSON-RPC subprocess."""
+
+    def __init__(
+        self,
+        base_dir: Path,
+        bridge_dir_override: str = "",
+        http_proxy: str = "",
+    ) -> None:
+        self.base_dir = Path(base_dir).resolve()
+        self.bridge_dir_override = (bridge_dir_override or "").strip()
+        self.http_proxy = (http_proxy or "").strip()
+        self.worker_cli = Path(__file__).resolve().parent / "bridge_worker_cli.py"
+
+    def _resolve_runtime(self) -> Tuple[Path, Path, Path]:
+        candidates: List[Path] = []
+        if self.bridge_dir_override:
+            candidates.append(Path(self.bridge_dir_override).expanduser().resolve())
+        candidates.append((self.base_dir.parent / "colab-bridge").resolve())
+        candidates.append((self.base_dir / "vendor" / "colab-bridge").resolve())
+
+        for cand in candidates:
+            src_dir = cand / "src"
+            py_exe = _venv_python(cand)
+            if src_dir.is_dir() and py_exe is not None:
+                return cand, src_dir, py_exe
+
+        # Fallback: sibling src exists, try current python if google-colab-cli installed
+        for cand in candidates:
+            src_dir = cand / "src"
+            if src_dir.is_dir():
+                return cand, src_dir, Path(sys.executable)
+
+        raise BridgeAdapterError(
+            "未检测到可用的 colab-bridge 环境。请在工作区安装 tools/colab-bridge，或切换到「外部/本地直连」模式。",
+            code="BRIDGE_NOT_FOUND",
+        )
+
+    def health_check(self) -> Dict[str, Any]:
+        try:
+            home, src_dir, py_exe = self._resolve_runtime()
+            return {
+                "ok": True,
+                "bridge_home": str(home),
+                "bridge_src": str(src_dir),
+                "python": str(py_exe),
+            }
+        except BridgeAdapterError as exc:
+            return {"ok": False, "code": exc.code, "error": str(exc)}
+
+    def _call(self, action: str, params: Optional[Dict[str, Any]] = None, timeout_sec: float = 90.0) -> Any:
+        bridge_home, bridge_src, py_exe = self._resolve_runtime()
+        env = os.environ.copy()
+        env["COLAB_BRIDGE_HOME"] = str(bridge_home)
+        env["COLAB_BRIDGE_SRC"] = str(bridge_src)
+        env["PYTHONUTF8"] = "1"
+        if self.http_proxy:
+            env["HTTP_PROXY"] = self.http_proxy
+            env["HTTPS_PROXY"] = self.http_proxy
+
+        payload_bytes = json.dumps({"action": action, "params": params or {}}, ensure_ascii=False).encode("utf-8")
+        cmd = [str(py_exe), str(self.worker_cli)]
+
+        kwargs: Dict[str, Any] = {
+            "input": payload_bytes,
+            "capture_output": True,
+            "timeout": max(15.0, float(timeout_sec)),
+            "env": env,
+            "cwd": str(bridge_home),
+        }
+        if os.name == "nt":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+            kwargs["startupinfo"] = si
+
+        retry_delays = _WIN_ACCESS_RETRY_DELAYS if action in _IDEMPOTENT_ACTIONS else ()
+        last_err: Optional[BridgeAdapterError] = None
+        for attempt in range(len(retry_delays) + 1):
+            try:
+                proc = subprocess.run(cmd, **kwargs)
+            except subprocess.TimeoutExpired as exc:
+                raise BridgeAdapterError(f"Colab Bridge 操作超时 ({action}, {timeout_sec:.0f}s)", code="BRIDGE_TIMEOUT") from exc
+            except OSError as exc:
+                raise BridgeAdapterError(f"无法启动 Colab Bridge 子进程: {exc}", code="BRIDGE_SPAWN_ERROR") from exc
+
+            out = safe_decode(proc.stdout).strip()
+            err = safe_decode(proc.stderr).strip()
+            parsed: Optional[Dict[str, Any]] = None
+            if out:
+                with_lines = [ln for ln in out.splitlines() if ln.strip()]
+                for candidate in (out, with_lines[-1] if with_lines else ""):
+                    try:
+                        obj = json.loads(candidate)
+                        if isinstance(obj, dict):
+                            parsed = obj
+                            break
+                    except Exception:
+                        continue
+
+            if proc.returncode == 0 and isinstance(parsed, dict) and parsed.get("ok") is True:
+                return parsed.get("data")
+
+            msg = (
+                str(parsed.get("error") or "").strip()
+                if isinstance(parsed, dict)
+                else (err or out or f"exit_code={proc.returncode}")
+            )
+            code = str(parsed.get("code") or "BRIDGE_ERROR") if isinstance(parsed, dict) else "BRIDGE_ERROR"
+            details = parsed.get("details") if isinstance(parsed, dict) else None
+            last_err = BridgeAdapterError(msg, code=code, details=details)
+            if attempt < len(retry_delays) and _is_transient_win_lock(msg):
+                time.sleep(retry_delays[attempt])
+                continue
+            raise last_err
+
+        raise last_err or BridgeAdapterError("Unknown bridge error")
+
+    def list_accounts(self, refresh_usage: bool = False) -> Dict[str, Any]:
+        res = self._call("list_accounts", {"refresh_usage": bool(refresh_usage)}, timeout_sec=60.0)
+        return res if isinstance(res, dict) else {"accounts": []}
+
+    def list_runtimes(self, account: Optional[str] = None, sync_remote: bool = True) -> Dict[str, Any]:
+        res = self._call(
+            "list_runtimes",
+            {"account": account, "sync_remote": bool(sync_remote)},
+            timeout_sec=60.0,
+        )
+        return res if isinstance(res, dict) else {"runtimes": []}
+
+    def create_runtime(
+        self,
+        *,
+        account: Optional[str] = None,
+        session_name: Optional[str] = None,
+        gpu: Optional[str] = None,
+        high_mem: bool = False,
+        auto_failover: bool = False,
+    ) -> Dict[str, Any]:
+        res = self._call(
+            "create_runtime",
+            {
+                "account": account,
+                "session_name": session_name,
+                "gpu": gpu,
+                "high_mem": bool(high_mem),
+                "auto_failover": bool(auto_failover),
+                "assign_retries": 1,
+            },
+            timeout_sec=120.0,
+        )
+        return res if isinstance(res, dict) else {}
+
+    def stop_runtime(
+        self,
+        *,
+        account: str,
+        session_name: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        stop_all_for_account: bool = False,
+    ) -> Dict[str, Any]:
+        res = self._call(
+            "stop_runtime",
+            {
+                "account": account,
+                "session_name": session_name,
+                "endpoint": endpoint,
+                "stop_all_for_account": bool(stop_all_for_account),
+            },
+            timeout_sec=60.0,
+        )
+        return res if isinstance(res, dict) else {}
+
+    def upload_file(self, *, local_path: str, remote_path: str, account: str, session_name: Optional[str] = None) -> Dict[str, Any]:
+        res = self._call(
+            "upload_file",
+            {
+                "local_path": str(Path(local_path).resolve()),
+                "remote_path": remote_path,
+                "account": account,
+                "session_name": session_name,
+            },
+            timeout_sec=120.0,
+        )
+        return res if isinstance(res, dict) else {}
+
+    def exec_code(
+        self,
+        *,
+        code: str,
+        account: str,
+        session_name: Optional[str] = None,
+        timeout_sec: float = 120.0,
+        auto_create: bool = False,
+    ) -> Dict[str, Any]:
+        res = self._call(
+            "exec_code",
+            {
+                "code": code,
+                "account": account,
+                "session_name": session_name,
+                "auto_create": bool(auto_create),
+                "timeout_sec": float(timeout_sec),
+            },
+            timeout_sec=max(30.0, float(timeout_sec) + 25.0),
+        )
+        return res if isinstance(res, dict) else {}
+
+    def login_start(self, *, account_hint: Optional[str] = None, label: Optional[str] = None) -> Dict[str, Any]:
+        res = self._call(
+            "login_start",
+            {"account_hint": account_hint, "label": label, "open_browser": True},
+            timeout_sec=45.0,
+        )
+        return res if isinstance(res, dict) else {}
+
+    def login_finish(
+        self,
+        *,
+        flow_id: str,
+        code: str,
+        account: Optional[str] = None,
+        label: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        res = self._call(
+            "login_finish",
+            {"flow_id": flow_id, "code": code, "account": account, "label": label},
+            timeout_sec=60.0,
+        )
+        return res if isinstance(res, dict) else {}
+
+    def prepare_drive_docs(
+        self,
+        *,
+        account: str = "auto",
+        preferred_account: str = "",
+        cached_quota_projects: Optional[Dict[str, str]] = None,
+        include_token: bool = False,
+        auto_enable: bool = True,
+        root_folder: str = "ColabQwen4Studio",
+    ) -> Dict[str, Any]:
+        res = self._call(
+            "prepare_drive_docs",
+            {
+                "account": account,
+                "preferred_account": preferred_account,
+                "cached_quota_projects": cached_quota_projects or {},
+                "include_token": bool(include_token),
+                "auto_enable": bool(auto_enable),
+                "root_folder": root_folder,
+            },
+            timeout_sec=75.0,
+        )
+        return res if isinstance(res, dict) else {"ok": False, "enabled": False}
+
+    def drive_list_docs(
+        self,
+        *,
+        account: str,
+        quota_project_id: str = "",
+        docs_folder_id: str = "",
+        include_my_drive: bool = False,
+        query: str = "",
+    ) -> Dict[str, Any]:
+        res = self._call(
+            "drive_list_docs",
+            {
+                "account": account,
+                "quota_project_id": quota_project_id,
+                "docs_folder_id": docs_folder_id,
+                "include_my_drive": bool(include_my_drive),
+                "query": query,
+            },
+            timeout_sec=45.0,
+        )
+        return res if isinstance(res, dict) else {"ok": True, "files": []}
+
+    def drive_upload_doc(
+        self,
+        *,
+        account: str,
+        quota_project_id: str = "",
+        docs_folder_id: str,
+        local_path: str,
+        name: str = "",
+        convert_legacy_office: bool = False,
+    ) -> Dict[str, Any]:
+        res = self._call(
+            "drive_upload_doc",
+            {
+                "account": account,
+                "quota_project_id": quota_project_id,
+                "docs_folder_id": docs_folder_id,
+                "local_path": str(Path(local_path).resolve()),
+                "name": name,
+                "convert_legacy_office": bool(convert_legacy_office),
+            },
+            timeout_sec=180.0,
+        )
+        return res if isinstance(res, dict) else {}
+
+    def drive_delete_doc(
+        self,
+        *,
+        account: str,
+        quota_project_id: str = "",
+        file_id: str,
+    ) -> Dict[str, Any]:
+        res = self._call(
+            "drive_delete_doc",
+            {
+                "account": account,
+                "quota_project_id": quota_project_id,
+                "file_id": file_id,
+            },
+            timeout_sec=45.0,
+        )
+        return res if isinstance(res, dict) else {}

@@ -1,0 +1,1790 @@
+"""Comprehensive unit & FastAPI end-to-end tests for Colab Qwen4 Studio (zero external network)."""
+
+from __future__ import annotations
+
+import ast
+import base64
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
+
+from fastapi.testclient import TestClient
+
+TOOL_ROOT = Path(__file__).resolve().parent.parent
+SRC_DIR = TOOL_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from core.agent_engine import AgentEngine, parse_xml_tool_calls, safe_eval_math, validate_public_http_url  # noqa: E402
+from core.remote_qwen4_worker import build_remote_worker_script  # noqa: E402
+from core.runtime_manager import RuntimeManager  # noqa: E402
+from core.storage_utils import atomic_write_json, safe_read_json, safe_resolve_under, sanitize_filename  # noqa: E402
+from core.upstream_client import UpstreamError, UpstreamInferenceClient  # noqa: E402
+from main import create_app  # noqa: E402
+
+
+class FakeAdapter:
+    def __init__(self) -> None:
+        self.accounts = [
+            {"account": "free-1", "tier": "free", "ccu_balance": 0.0},
+            {"account": "free-2", "tier": "free", "ccu_balance": 0.0},
+            {"account": "pro-1", "tier": "pro", "ccu_balance": 95.5},
+        ]
+        self.stopped: List[Dict[str, Any]] = []
+        self.exec_calls: List[str] = []
+
+    def health_check(self) -> Dict[str, Any]:
+        return {"ok": True, "bridge_home": "fake"}
+
+    def list_accounts(self, refresh_usage: bool = False) -> Dict[str, Any]:
+        return {"accounts": list(self.accounts)}
+
+    def list_runtimes(self, account: Optional[str] = None, sync_remote: bool = True) -> Dict[str, Any]:
+        return {"runtimes": []}
+
+    def stop_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+        self.stopped.append(kwargs)
+        return {"ok": True}
+
+    def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+        self.exec_calls.append(code)
+        resp_obj = {
+            "id": "chatcmpl-relay",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "qwen4-35b-a3b",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "来自 Colab 内核中继的回复"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22},
+        }
+        b64 = base64.b64encode(json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        return {"stdout": f"__QWEN4_RELAY_OK__{b64}\n"}
+
+
+class FakeUpstream:
+    """Deterministic scripted upstream client for testing OpenAI/Ollama/Chat/Agent flows."""
+
+    def __init__(self, responses: Optional[List[Dict[str, Any]]] = None) -> None:
+        self.responses = list(responses or [])
+        self.captured_requests: List[Dict[str, Any]] = []
+
+    def probe_http_endpoint(self, base_url: str, api_key: str = "") -> Dict[str, Any]:
+        return {"ok": True, "base_url": base_url, "models": ["qwen4-35b-a3b"]}
+
+    def list_upstream_models(self) -> List[str]:
+        return ["qwen4-35b-a3b"]
+
+    def chat_completion(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        self.captured_requests.append(payload)
+        if self.responses:
+            return self.responses.pop(0)
+        return {
+            "id": "chatcmpl-fake",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": payload.get("model") or "qwen4-35b-a3b",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "你好！我是 Qwen4-35B-A3B 模拟响应。"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 15, "total_tokens": 27},
+            "timings": {"prompt_per_second": 120.5, "predicted_per_second": 18.4},
+        }
+
+    def stream_chat_completion(self, payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+        self.captured_requests.append(payload)
+        chunks = ["<think>思考中</think>", "你好，", "Qwen4-35B-A3B！"]
+        for part in chunks:
+            yield {
+                "id": "chatcmpl-stream",
+                "object": "chat.completion.chunk",
+                "created": 1700000000,
+                "model": payload.get("model") or "qwen4-35b-a3b",
+                "choices": [{"index": 0, "delta": {"content": part}, "finish_reason": None}],
+            }
+        yield {
+            "id": "chatcmpl-stream",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": payload.get("model") or "qwen4-35b-a3b",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "timings": {"prompt_per_second": 98.0, "predicted_per_second": 16.2},
+            "usage": {"prompt_tokens": 8, "completion_tokens": 10, "total_tokens": 18},
+        }
+
+    def create_embeddings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return {"object": "list", "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}], "model": "qwen4-35b-a3b"}
+
+
+class TestComplianceAndUtilities(unittest.TestCase):
+    def test_vbs_pure_ascii_no_bom(self):
+        vbs = TOOL_ROOT / "run-gui.vbs"
+        raw = vbs.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "run-gui.vbs must not have UTF-8 BOM")
+        text = raw.decode("ascii")
+        self.assertIn("ShortPath", text)
+        self.assertIn("pythonw.exe", text)
+
+    def test_remote_worker_script_valid_python_and_flags(self):
+        script = build_remote_worker_script({
+            "llama_tag": "b13075",
+            "llama_port": 8081,
+            "quant": "UD-IQ2_XXS",
+            "ctx_size": 8192,
+            "enable_vision": True,
+            "enable_tunnel": True,
+            "api_key": "q4-secret-test",
+            "model_alias": "qwen4-35b-a3b",
+        })
+        ast.parse(script)
+        self.assertIn("cudart-llama-", script)
+        self.assertIn("LD_LIBRARY_PATH", script)
+        self.assertIn("per_layer_token_embd=CPU", script)
+        self.assertIn("--min-p", script)
+        self.assertIn("--presence-penalty", script)
+        self.assertIn(".part", script)
+        self.assertIn("tunnel_warning", script)
+        self.assertIn("--jinja", script)
+        self.assertIn("--api-key", script)
+        self.assertIn("q4-secret-test", script)
+
+    def test_atomic_storage_corrupted_backup_and_win_handle_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "state.json"
+            atomic_write_json(p, {"hello": "world", "n": 42})
+            self.assertEqual(safe_read_json(p), {"hello": "world", "n": 42})
+            # Verify no lingering file handles prevent overwrite or delete on Windows
+            p.write_text("{broken json", encoding="utf-8")
+            self.assertIsNone(safe_read_json(p))
+            backups = list(Path(td).glob("state.json.corrupted.*"))
+            self.assertEqual(len(backups), 1)
+            p.unlink()
+            self.assertFalse(p.exists())
+
+    def test_filename_and_path_traversal_guards(self):
+        self.assertEqual(sanitize_filename("CON.txt"), "_CON.txt")
+        self.assertEqual(sanitize_filename("NUL"), "_NUL")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ok_path = safe_resolve_under(root, "sub/report.md")
+            self.assertTrue(ok_path.is_relative_to(root.resolve()))
+            with self.assertRaises(ValueError):
+                safe_resolve_under(root, "../escape.txt")
+            with self.assertRaises(ValueError):
+                safe_resolve_under(root, "a/../../escape.txt")
+
+
+class TestAgentSecurityAndLoop(unittest.TestCase):
+    def test_safe_eval_math_and_injection_blocked(self):
+        self.assertAlmostEqual(safe_eval_math("(15360 - 11035) / 15360 * 100"), 28.15755208, places=4)
+        self.assertEqual(safe_eval_math("sqrt(144) + 3"), 15.0)
+        for bad in [
+            "__import__('os').system('echo pwned')",
+            "open('x')",
+            "10 ** 1000",
+            "(2 ** 500) ** 500",
+            "True + 1",
+            "1 / 0",
+            "(-1) ** 0.5",
+            "",
+        ]:
+            with self.assertRaises(ValueError):
+                safe_eval_math(bad)
+
+    def test_web_fetch_ssrf_redirect_blocked(self):
+        import unittest.mock as mock
+        import httpx
+
+        def _redirect_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(302, headers={"Location": "http://127.0.0.1:18795/api/studio/config"})
+
+        mock_transport = httpx.MockTransport(_redirect_handler)
+        orig_client = httpx.Client
+
+        def _fake_client(*args: Any, **kwargs: Any) -> httpx.Client:
+            kwargs["transport"] = mock_transport
+            return orig_client(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=td_path, cfg={})
+            engine = AgentEngine(upstream=FakeUpstream(), runtime_mgr=rt, sandbox_dir=td_path / "sandbox")
+            with mock.patch("core.agent_engine.validate_public_http_url", side_effect=[
+                "https://public.example/start",
+                ValueError("安全策略禁止 Agent 访问私有/回环 IP 地址"),
+            ]), mock.patch("core.agent_engine.httpx.Client", side_effect=_fake_client):
+                out = engine.execute_tool("web_fetch_text", {"url": "https://public.example/start"})
+            self.assertFalse(out["ok"])
+            self.assertIn("安全策略", out["error"])
+
+    def test_ssrf_url_guard(self):
+        for bad_url in [
+            "http://127.0.0.1:18795/api/health",
+            "http://localhost/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.1/",
+            "http://10.0.0.1/",
+            "file:///C:/Windows/win.ini",
+        ]:
+            with self.assertRaises(ValueError):
+                validate_public_http_url(bad_url)
+
+    def test_native_tool_calls_and_sandbox_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            adapter = FakeAdapter()
+            rt = RuntimeManager(adapter=adapter, data_dir=td_path, cfg={})
+            fake_up = FakeUpstream(responses=[
+                {
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "我先计算并写入笔记。",
+                            "tool_calls": [
+                                {"id": "c1", "type": "function", "function": {"name": "python_calculator", "arguments": '{"expression": "21 * 2"}'}},
+                                {"id": "c2", "type": "function", "function": {"name": "workspace_write_note", "arguments": '{"filename": "calc.md", "content": "Answer is 42"}'}},
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }]
+                },
+                {
+                    "choices": [{
+                        "message": {"role": "assistant", "content": "计算结果是 42，已保存到 calc.md。"},
+                        "finish_reason": "stop",
+                    }]
+                },
+            ])
+            engine = AgentEngine(upstream=fake_up, runtime_mgr=rt, sandbox_dir=td_path / "sandbox")
+            res = engine.run_sync(messages=[{"role": "user", "content": "算 21*2 并写笔记"}])
+            self.assertIn("42", res["answer"])
+            saved = (td_path / "sandbox" / "calc.md").read_text(encoding="utf-8")
+            self.assertEqual(saved, "Answer is 42")
+
+    def test_xml_tag_tool_call_fallback_and_disabled_tool(self):
+        parsed = parse_xml_tool_calls('先查时间 <tool_call>{"name": "get_current_time", "arguments": {}}</tool_call>')
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["name"], "get_current_time")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=td_path, cfg={})
+            fake_up = FakeUpstream(responses=[
+                {"choices": [{"message": {"role": "assistant", "content": '<tool_call>{"name": "workspace_write_note", "arguments": {"filename": "blocked.md", "content": "no"}}</tool_call>'}}]},
+                {"choices": [{"message": {"role": "assistant", "content": "工具被禁用了，直接回答。"}}]},
+            ])
+            engine = AgentEngine(upstream=fake_up, runtime_mgr=rt, sandbox_dir=td_path / "sandbox")
+            res = engine.run_sync(
+                messages=[{"role": "user", "content": "写文件"}],
+                enabled_tools=["get_current_time"],  # write tool disabled
+            )
+            self.assertFalse((td_path / "sandbox" / "blocked.md").exists())
+            tool_results = [s for s in res["steps"] if s.get("type") == "tool_result"]
+            self.assertEqual(len(tool_results), 1)
+            self.assertFalse(tool_results[0]["output"]["ok"])
+
+    def test_max_steps_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=td_path, cfg={})
+            loop_call = {"choices": [{"message": {"role": "assistant", "content": '<tool_call>{"name": "get_current_time", "arguments": {}}</tool_call>'}}]}
+            final_resp = {"choices": [{"message": {"role": "assistant", "content": "达到步数上限，总结完毕。"}}]}
+            fake_up = FakeUpstream(responses=[loop_call, loop_call, final_resp])
+            engine = AgentEngine(upstream=fake_up, runtime_mgr=rt, sandbox_dir=td_path / "sandbox")
+            res = engine.run_sync(messages=[{"role": "user", "content": "循环测试"}], max_steps=2)
+            self.assertIn("总结完毕", res["answer"])
+            self.assertTrue(res["steps"][-1].get("max_steps_reached"))
+
+
+class TestRuntimeAndGatewayE2E(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self._tmp.name)
+        self.adapter = FakeAdapter()
+        self.upstream = FakeUpstream()
+        self.app = create_app(
+            config_override={"port": 18795, "gateway_api_key": ""},
+            adapter_override=self.adapter,
+            upstream_override=self.upstream,
+            data_dir_override=self.tmp_dir / "data",
+            config_file=self.tmp_dir / "config.json",
+        )
+        self.client = TestClient(self.app)
+
+    def tearDown(self) -> None:
+        self.app.state.runtime_mgr.shutdown()
+        self._tmp.cleanup()
+
+    def test_free_pro_tier_isolation(self):
+        rt: RuntimeManager = self.app.state.runtime_mgr
+        accs = self.adapter.accounts
+        with self.assertRaises(ValueError):
+            rt.validate_deploy_request({"mode": "free", "accounts": ["pro-1"]}, accounts=accs)
+        with self.assertRaises(ValueError):
+            rt.validate_deploy_request({"mode": "pro", "accounts": ["free-1"]}, accounts=accs)
+
+        free_plan = rt.validate_deploy_request({"mode": "free", "accounts": ["free-1"], "gpu": "A100", "high_mem": True}, accounts=accs)
+        self.assertEqual(free_plan["gpu"], "T4")
+        self.assertFalse(free_plan["high_mem"])
+
+        pro_plan = rt.validate_deploy_request({"mode": "pro", "accounts": ["pro-1"], "gpu": "L4", "high_mem": True}, accounts=accs)
+        self.assertEqual(pro_plan["gpu"], "L4")
+        self.assertTrue(pro_plan["high_mem"])
+        self.assertEqual(pro_plan["quant"], "UD-IQ3_XXS")
+
+    def test_kernel_relay_fallback_transport(self):
+        rt: RuntimeManager = self.app.state.runtime_mgr
+        with rt._lock:
+            rt._state.update({
+                "mode": "free",
+                "ready": True,
+                "stage": "ready",
+                "transport": "kernel_relay",
+                "account": "free-1",
+                "session_name": "qwen4-studio",
+                "llama_port": 8081,
+                "api_key": "secret-k",
+            })
+        real_up = UpstreamInferenceClient(runtime_mgr=rt)
+        res = real_up.chat_completion({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(res["choices"][0]["message"]["content"], "来自 Colab 内核中继的回复")
+        chunks = list(real_up.stream_chat_completion({"messages": [{"role": "user", "content": "hi"}]}))
+        joined = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+        self.assertEqual(joined, "来自 Colab 内核中继的回复")
+
+    def test_index_and_health(self):
+        r_idx = self.client.get("/")
+        self.assertEqual(r_idx.status_code, 200)
+        self.assertIn('name="color-scheme" content="light dark"', r_idx.text)
+        self.assertIn("<dialog", r_idx.text)
+
+        r_h = self.client.get("/api/health")
+        self.assertEqual(r_h.status_code, 200)
+        data = r_h.json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["app"], "colab-qwen4-gui")
+        self.assertFalse(data["buildStale"])
+        self.assertTrue(data["openai_base_url"].endswith("/v1"))
+
+    def test_openai_gateway_sync_stream_auth_and_agent_route(self):
+        # Connect direct so runtime is marked ready
+        r_conn = self.client.post("/api/runtime/connect-direct", json={
+            "base_url": "http://127.0.0.1:8081",
+            "api_key": "top-secret-upstream",
+            "model": "qwen4-35b-a3b",
+        })
+        self.assertEqual(r_conn.status_code, 200)
+        # Ensure upstream api_key is never leaked in status
+        st = self.client.get("/api/runtime/status").json()["status"]
+        self.assertNotIn("api_key", st)
+        self.assertTrue(st["has_api_key"])
+
+        # /v1/models
+        r_m = self.client.get("/v1/models")
+        self.assertEqual(r_m.status_code, 200)
+        ids = [m["id"] for m in r_m.json()["data"]]
+        self.assertIn("qwen4-35b-a3b", ids)
+        self.assertIn("qwen4-35b-a3b-agent", ids)
+
+        # /v1/chat/completions non-stream
+        r_c = self.client.post("/v1/chat/completions", json={
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "测试"}],
+        })
+        self.assertEqual(r_c.status_code, 200)
+        self.assertIn("模拟响应", r_c.json()["choices"][0]["message"]["content"])
+
+        # /v1/chat/completions stream SSE
+        r_s = self.client.post("/v1/chat/completions", json={
+            "model": "qwen4-35b-a3b",
+            "stream": True,
+            "messages": [{"role": "user", "content": "流式测试"}],
+        })
+        self.assertEqual(r_s.status_code, 200)
+        self.assertIn("data: [DONE]", r_s.text)
+        self.assertIn("Qwen4-35B-A3B", r_s.text)
+
+        # /v1/chat/completions routed to Agent via model alias
+        self.upstream.responses = [
+            {"choices": [{"message": {"role": "assistant", "content": '<tool_call>{"name": "python_calculator", "arguments": {"expression": "6 * 7"}}</tool_call>'}}]},
+            {"choices": [{"message": {"role": "assistant", "content": "通过工具算得 42。"}}]},
+        ]
+        r_ag = self.client.post("/v1/chat/completions", json={
+            "model": "qwen4-35b-a3b-agent",
+            "messages": [{"role": "user", "content": "算 6*7"}],
+        })
+        self.assertEqual(r_ag.status_code, 200)
+        self.assertIn("42", r_ag.json()["choices"][0]["message"]["content"])
+        self.assertTrue(len(r_ag.json().get("agent_steps", [])) >= 3)
+
+        # Empty messages -> 400
+        self.assertEqual(self.client.post("/v1/chat/completions", json={"messages": []}).status_code, 400)
+
+        # Gateway API key auth guard
+        self.client.post("/api/studio/config", json={"gateway_api_key": "sk-local-test-key"})
+        self.assertEqual(self.client.get("/v1/models").status_code, 401)
+        self.assertEqual(
+            self.client.get("/v1/models", headers={"Authorization": "Bearer sk-local-test-key"}).status_code,
+            200,
+        )
+
+    def test_ollama_gateway_endpoints_and_multimodal_conversion(self):
+        self.client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+        self.assertEqual(self.client.get("/api/version").status_code, 200)
+        tags = self.client.get("/api/tags").json()
+        names = [m["name"] for m in tags["models"]]
+        self.assertIn("qwen4-35b-a3b:latest", names)
+        self.assertIn("qwen4-35b-a3b:agent", names)
+
+        show = self.client.post("/api/show", json={"name": "qwen4-35b-a3b:latest"}).json()
+        self.assertEqual(show["details"]["family"], "qwen4moe")
+        self.assertIn("vision", show["capabilities"])
+
+        ps = self.client.get("/api/ps").json()
+        self.assertEqual(len(ps["models"]), 1)
+
+        # Ollama /api/chat with PNG & JPEG base64 -> accurate MIME OpenAI image_url conversion
+        r_chat = self.client.post("/api/chat", json={
+            "model": "qwen4-35b-a3b:latest",
+            "stream": False,
+            "messages": [{"role": "user", "content": "看图", "images": ["iVBORw0KGgo=", "/9j/4AAQSkZJRg=="]}],
+        })
+        self.assertEqual(r_chat.status_code, 200)
+        self.assertTrue(r_chat.json()["done"])
+        sent_msg = self.upstream.captured_requests[-1]["messages"][0]
+        self.assertIsInstance(sent_msg["content"], list)
+        self.assertEqual(sent_msg["content"][1]["type"], "image_url")
+        self.assertTrue(sent_msg["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
+        self.assertTrue(sent_msg["content"][2]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+
+        # Ollama /api/generate NDJSON stream
+        r_gen = self.client.post("/api/generate", json={
+            "model": "qwen4-35b-a3b:latest",
+            "prompt": "写一行诗",
+            "stream": True,
+        })
+        self.assertEqual(r_gen.status_code, 200)
+        lines = [json.loads(ln) for ln in r_gen.text.strip().splitlines() if ln.strip()]
+        self.assertTrue(lines[-1]["done"])
+        self.assertIn("Qwen4-35B-A3B", "".join(x.get("response", "") for x in lines))
+
+    def test_chat_studio_crud_stream_and_agent_sandbox_api(self):
+        # Create chat & stream message
+        cid = self.client.post("/api/chats", json={"title": "新对话"}).json()["chat"]["id"]
+        r_st = self.client.post(f"/api/chats/{cid}/stream", json={"text": "介绍一下 Qwen4"})
+        self.assertEqual(r_st.status_code, 200)
+        self.assertIn('"type": "done"', r_st.text)
+
+        # Title auto-updated & Markdown export works
+        chat_obj = self.client.get(f"/api/chats/{cid}").json()["chat"]
+        self.assertEqual(len(chat_obj["messages"]), 2)
+        self.assertIn("介绍一下 Qwen4", chat_obj["title"])
+        md = self.client.get(f"/api/chats/{cid}/export?fmt=md").text
+        self.assertIn("Qwen4-35B-A3B", md)
+
+        # Agent sandbox upload & stream run
+        up_r = self.client.post("/api/agent/sandbox/upload", files={"file": ("hello.txt", b"hello sandbox", "text/plain")})
+        self.assertEqual(up_r.status_code, 200)
+        list_r = self.client.get("/api/agent/sandbox").json()
+        self.assertTrue(any(f["path"] == "hello.txt" for f in list_r["result"]["files"]))
+
+        ag_r = self.client.post("/api/agent/run", json={"task": "你好", "enabled_tools": ["get_current_time"]})
+        self.assertEqual(ag_r.status_code, 200)
+        self.assertIn('"type": "final_answer"', ag_r.text)
+
+        # Delete chat
+        self.assertEqual(self.client.delete(f"/api/chats/{cid}").status_code, 200)
+        self.assertEqual(self.client.get(f"/api/chats/{cid}").status_code, 404)
+
+    def test_cross_origin_guard_on_internal_studio_apis(self):
+        # Cross-origin website must be rejected on internal management routes
+        for method, path in [
+            ("GET", "/api/studio/config"),
+            ("POST", "/api/system/shutdown"),
+            ("POST", "/api/runtime/deploy"),
+        ]:
+            resp = self.client.request(method, path, headers={"Origin": "https://evil.example"}, json={})
+            self.assertEqual(resp.status_code, 403, f"{method} {path} should block cross-origin")
+            self.assertNotIn("access-control-allow-origin", resp.headers)
+
+        # Loopback origin is allowed on internal Studio routes
+        ok_local = self.client.get("/api/studio/config", headers={"Origin": "http://127.0.0.1:18795"})
+        self.assertEqual(ok_local.status_code, 200)
+
+        # Public OpenAI/Ollama gateway routes keep CORS open for external web clients
+        ok_gw = self.client.get("/v1/models", headers={"Origin": "https://openwebui.example"})
+        self.assertEqual(ok_gw.status_code, 200)
+        self.assertEqual(ok_gw.headers.get("access-control-allow-origin"), "*")
+
+    def test_gateway_null_params_ollama_tool_calls_agent_stream_and_completions_stream(self):
+        self.client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+
+        # OpenAI agent route with explicit JSON null optional params must not 500
+        self.upstream.responses = [
+            {"choices": [{"message": {"role": "assistant", "content": "空参数正常处理"}}]},
+        ]
+        r_null = self.client.post("/v1/chat/completions", json={
+            "model": "qwen4-35b-a3b-agent",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": None,
+            "max_tokens": None,
+        })
+        self.assertEqual(r_null.status_code, 200)
+        self.assertIn("空参数正常处理", r_null.json()["choices"][0]["message"]["content"])
+
+        # Legacy /v1/completions with stream=True returns SSE
+        r_cmpl_s = self.client.post("/v1/completions", json={
+            "model": "qwen4-35b-a3b",
+            "prompt": "hello",
+            "stream": True,
+        })
+        self.assertEqual(r_cmpl_s.status_code, 200)
+        self.assertIn('"object": "text_completion"', r_cmpl_s.text)
+        self.assertIn("data: [DONE]", r_cmpl_s.text)
+
+        # Ollama /api/chat with num_predict=-1, null temperature, and upstream tool_calls preserved
+        self.upstream.responses = [
+            {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "tc1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city":"Shanghai"}'}}
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }]
+            }
+        ]
+        r_oll = self.client.post("/api/chat", json={
+            "model": "qwen4-35b-a3b:latest",
+            "stream": False,
+            "options": {"num_predict": -1, "temperature": None, "top_p": 0.9},
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            "messages": [{"role": "user", "content": "上海天气"}],
+        })
+        self.assertEqual(r_oll.status_code, 200)
+        self.assertGreater(self.upstream.captured_requests[-1]["max_tokens"], 0)
+        self.assertEqual(self.upstream.captured_requests[-1]["top_p"], 0.9)
+        tcs = r_oll.json()["message"].get("tool_calls") or []
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0]["function"]["name"], "get_weather")
+        self.assertEqual(tcs[0]["function"]["arguments"], {"city": "Shanghai"})
+
+        # Ollama /api/chat agent streaming yields progressive NDJSON frames
+        self.upstream.responses = [
+            {"choices": [{"message": {"role": "assistant", "content": '<tool_call>{"name": "python_calculator", "arguments": {"expression": "7 * 8"}}</tool_call>'}}]},
+            {"choices": [{"message": {"role": "assistant", "content": "结果是 56。"}}]},
+        ]
+        r_oll_ag = self.client.post("/api/chat", json={
+            "model": "qwen4-35b-a3b:agent",
+            "stream": True,
+            "messages": [{"role": "user", "content": "算 7*8"}],
+        })
+        self.assertEqual(r_oll_ag.status_code, 200)
+        nd_lines = [json.loads(ln) for ln in r_oll_ag.text.strip().splitlines() if ln.strip()]
+        self.assertGreaterEqual(len(nd_lines), 3)
+        self.assertTrue(nd_lines[-1]["done"])
+        joined_ag = "".join((x.get("message") or {}).get("content", "") for x in nd_lines)
+        self.assertIn("python_calculator", joined_ag)
+        self.assertIn("56", joined_ag)
+
+    def test_chat_stream_persists_reasoning_and_avoids_orphan_user_msg_on_error(self):
+        cid = self.client.post("/api/chats", json={"title": "推理测试"}).json()["chat"]["id"]
+
+        # 1. UpstreamError on first chunk -> no orphaned user message saved
+        orig_stream = self.upstream.stream_chat_completion
+
+        def _failing_stream(_payload: Dict[str, Any]):
+            raise UpstreamError("后端未连接", status_code=503)
+            yield {}
+
+        self.upstream.stream_chat_completion = _failing_stream  # type: ignore[method-assign]
+        r_err = self.client.post(f"/api/chats/{cid}/stream", json={"text": "不会残留的消息"})
+        self.assertEqual(r_err.status_code, 200)
+        self.assertIn('"type": "error"', r_err.text)
+        self.assertEqual(len(self.client.get(f"/api/chats/{cid}").json()["chat"]["messages"]), 0)
+
+        # 2. Stream with reasoning_content -> reasoning is persisted in assistant meta
+        def _reasoning_stream(_payload: Dict[str, Any]):
+            yield {"choices": [{"delta": {"reasoning_content": "先分析步骤1"}}]}
+            yield {"choices": [{"delta": {"content": "最终答案42"}}]}
+
+        self.upstream.stream_chat_completion = _reasoning_stream  # type: ignore[method-assign]
+        try:
+            r_ok = self.client.post(f"/api/chats/{cid}/stream", json={"text": "带思考的问题"})
+            self.assertEqual(r_ok.status_code, 200)
+            msgs = self.client.get(f"/api/chats/{cid}").json()["chat"]["messages"]
+            self.assertEqual(len(msgs), 2)
+            self.assertEqual(msgs[1]["content"], "最终答案42")
+            self.assertEqual(msgs[1]["meta"]["reasoning"], "先分析步骤1")
+        finally:
+            self.upstream.stream_chat_completion = orig_stream  # type: ignore[method-assign]
+
+    def test_runtime_pro_release_on_failure_free_stage_failover_and_direct_switch(self):
+        class ScriptedDeployAdapter(FakeAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.created: List[str] = []
+                self.fail_upload_for: set[str] = set()
+                self.status_by_acc: Dict[str, Dict[str, Any]] = {}
+
+            def create_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                self.created.append(str(kwargs.get("account")))
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                acc = str(kwargs.get("account"))
+                if acc in self.fail_upload_for:
+                    raise RuntimeError("Simulated upload failure")
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    st = self.status_by_acc.get(account, {"stage": "ready", "transport": "kernel_relay"})
+                    return {"stdout": "__Q4_ST__" + json.dumps(st, ensure_ascii=False) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = ScriptedDeployAdapter()
+            ad.fail_upload_for.add("pro-1")
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 15.0},
+            )
+            try:
+                # 1. Pro upload failure MUST release Pro runtime
+                rt.start_colab_deploy({"mode": "pro", "accounts": ["pro-1"], "gpu": "L4"})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                self.assertEqual(rt.get_public_status()["stage"], "failed")
+                self.assertTrue(any(s.get("account") == "pro-1" for s in ad.stopped))
+
+                # 2. Free stage-level failover: free-1 fails loading -> releases free-1 -> switches to free-2 -> ready
+                ad.stopped.clear()
+                ad.status_by_acc["free-1"] = {"stage": "failed", "error": "OOM on free-1"}
+                ad.status_by_acc["free-2"] = {"stage": "ready", "transport": "kernel_relay", "gpu_name": "Tesla T4"}
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1", "free-2"]})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                st = rt.get_public_status()
+                self.assertTrue(st["ready"])
+                self.assertEqual(st["account"], "free-2")
+                self.assertTrue(any(s.get("account") == "free-1" for s in ad.stopped))
+
+                # 3. Switching to Direct while Colab node is active auto-releases Colab node
+                ad.stopped.clear()
+                rt.connect_direct(base_url="http://127.0.0.1:8081", skip_probe=True)
+                self.assertTrue(any(s.get("account") == "free-2" for s in ad.stopped))
+                self.assertEqual(rt.get_public_status()["mode"], "direct")
+            finally:
+                rt.shutdown()
+
+    def test_real_ffmpeg_mp4_keyframe_extraction_e2e(self):
+        import subprocess
+        from core.storage_utils import find_ffmpeg_binaries
+
+        bins = find_ffmpeg_binaries()
+        if not bins["ok"]:
+            self.skipTest("FFmpeg not installed on test host")
+
+        with tempfile.TemporaryDirectory() as td:
+            mp4_path = Path(td) / "sample.mp4"
+            subprocess.run(
+                [
+                    bins["ffmpeg"], "-y",
+                    "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=1.5",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    str(mp4_path),
+                ],
+                capture_output=True,
+                check=True,
+                timeout=20,
+            )
+            raw_mp4 = mp4_path.read_bytes()
+
+        resp = self.client.post(
+            "/api/media/extract-video-frames?max_frames=3",
+            files={"file": ("sample.mp4", raw_mp4, "video/mp4")},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        frames = resp.json().get("frames") or []
+        self.assertEqual(len(frames), 3)
+        self.assertTrue(all(f["data_url"].startswith("data:image/jpeg;base64,") for f in frames))
+
+    def test_runtime_redeploy_force_replace_cancels_inflight_and_releases_ready_node(self):
+        import threading
+
+        class InteractiveDeployAdapter(FakeAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.pro_polling_entered = threading.Event()
+                self.status_by_acc: Dict[str, Dict[str, Any]] = {
+                    "pro-1": {"stage": "loading_model", "message": "loading..."},
+                    "free-1": {"stage": "ready", "transport": "kernel_relay", "gpu_name": "Tesla T4"},
+                    "free-2": {"stage": "ready", "transport": "kernel_relay", "gpu_name": "Tesla T4"},
+                }
+
+            def create_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    if account == "pro-1":
+                        self.pro_polling_entered.set()
+                    st = self.status_by_acc.get(account, {"stage": "ready", "transport": "kernel_relay"})
+                    return {"stdout": "__Q4_ST__" + json.dumps(st, ensure_ascii=False) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = InteractiveDeployAdapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 15.0},
+            )
+            try:
+                # 1. Start deploying pro-1 (stays in loading_model polling loop)
+                rt.start_colab_deploy({"mode": "pro", "accounts": ["pro-1"], "gpu": "L4"})
+                self.assertTrue(ad.pro_polling_entered.wait(timeout=3.0), "pro-1 deploy should enter polling")
+
+                # 2. Without force_replace -> conflict error, pro-1 must NOT be stopped
+                with self.assertRaises(RuntimeError):
+                    rt.start_colab_deploy({"mode": "free", "accounts": ["free-1"]})
+                self.assertFalse(any(s.get("account") == "pro-1" for s in ad.stopped))
+
+                # 3. With force_replace=True but invalid tier -> validation fails BEFORE cancelling pro-1
+                with self.assertRaises(ValueError):
+                    rt.start_colab_deploy({"mode": "free", "accounts": ["pro-1"], "force_replace": True})
+                self.assertFalse(any(s.get("account") == "pro-1" for s in ad.stopped))
+
+                # 4. Valid force_replace=True -> cancels pro-1, releases pro-1, deploys free-1 to ready
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1"], "force_replace": True})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                st = rt.get_public_status()
+                self.assertTrue(st["ready"])
+                self.assertEqual(st["account"], "free-1")
+                self.assertTrue(any(s.get("account") == "pro-1" for s in ad.stopped))
+
+                # 5. Ready node redeploy -> releases previous ready node before switching to new account
+                ad.stopped.clear()
+                ad.status_by_acc["pro-1"] = {"stage": "ready", "transport": "kernel_relay", "gpu_name": "NVIDIA L4"}
+                rt.start_colab_deploy({"mode": "pro", "accounts": ["pro-1"], "gpu": "L4", "force_replace": True})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                self.assertTrue(any(s.get("account") == "free-1" for s in ad.stopped))
+                self.assertTrue(rt.get_public_status()["ready"])
+                self.assertEqual(rt.get_public_status()["account"], "pro-1")
+
+                # Redeploy from ready pro-1 -> free-2 MUST release pro-1 (no Pro CCU leak)
+                ad.stopped.clear()
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-2"], "force_replace": True})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                self.assertTrue(any(s.get("account") == "pro-1" for s in ad.stopped))
+                self.assertTrue(rt.get_public_status()["ready"])
+                self.assertEqual(rt.get_public_status()["account"], "free-2")
+            finally:
+                rt.shutdown()
+
+        # 6. Verify HTTP /api/runtime/deploy passes force_replace through to RuntimeManager
+        ad_http = InteractiveDeployAdapter()
+        app_http = create_app(
+            config_override={"port": 18795, "deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 15.0},
+            adapter_override=ad_http,
+            upstream_override=FakeUpstream(),
+            data_dir_override=self.tmp_dir / "data_http_deploy",
+            config_file=self.tmp_dir / "config_http_deploy.json",
+        )
+        try:
+            cli = TestClient(app_http)
+            r1 = cli.post("/api/runtime/deploy", json={"mode": "pro", "accounts": ["pro-1"], "gpu": "L4"})
+            self.assertEqual(r1.status_code, 200)
+            self.assertTrue(ad_http.pro_polling_entered.wait(timeout=3.0))
+            r_conflict = cli.post("/api/runtime/deploy", json={"mode": "free", "accounts": ["free-1"]})
+            self.assertEqual(r_conflict.status_code, 400)
+            r_replace = cli.post("/api/runtime/deploy", json={"mode": "free", "accounts": ["free-1"], "force_replace": True})
+            self.assertEqual(r_replace.status_code, 200)
+            if app_http.state.runtime_mgr._deploy_thread:
+                app_http.state.runtime_mgr._deploy_thread.join(timeout=5.0)
+            self.assertTrue(app_http.state.runtime_mgr.get_public_status()["ready"])
+            self.assertEqual(app_http.state.runtime_mgr.get_public_status()["account"], "free-1")
+            self.assertTrue(any(s.get("account") == "pro-1" for s in ad_http.stopped))
+        finally:
+            app_http.state.runtime_mgr.shutdown()
+
+    def test_agent_server_side_cancel_stops_tool_execution_and_next_steps(self):
+        # 1. Server-side /api/agent/cancel cancels in-flight /api/agent/run before tool execution
+        orig_chat = self.upstream.chat_completion
+        call_count = 0
+
+        def _cancelling_chat(payload: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal call_count
+            call_count += 1
+            # Simulate user clicking "停止执行" while step 1 LLM call is in progress
+            c_resp = self.client.post("/api/agent/cancel", json={"run_id": "run-cancel-e2e"})
+            self.assertEqual(c_resp.status_code, 200)
+            self.assertTrue(c_resp.json()["cancelled"])
+            return {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "准备写文件",
+                        "tool_calls": [
+                            {
+                                "id": "call_write_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "workspace_write_note",
+                                    "arguments": json.dumps({"filename": "must_not_exist.md", "content": "leaked"}),
+                                },
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }]
+            }
+
+        self.upstream.chat_completion = _cancelling_chat  # type: ignore[method-assign]
+        try:
+            r = self.client.post("/api/agent/run", json={
+                "run_id": "run-cancel-e2e",
+                "task": "写入一个文件",
+                "enabled_tools": ["workspace_write_note"],
+                "max_steps": 4,
+            })
+            self.assertEqual(r.status_code, 200)
+            events = []
+            for ln in r.text.splitlines():
+                if ln.startswith("data:"):
+                    events.append(json.loads(ln[5:].strip()))
+            types = [e.get("type") for e in events]
+            self.assertIn("agent_start", types)
+            self.assertIn("cancelled", types)
+            self.assertNotIn("tool_call", types)
+            self.assertNotIn("tool_result", types)
+            self.assertNotIn("final_answer", types)
+            self.assertEqual(call_count, 1)
+            sandbox_file = self.app.state.agent_engine.sandbox_dir / "must_not_exist.md"
+            self.assertFalse(sandbox_file.exists(), "Cancelled agent must not execute workspace_write_note")
+        finally:
+            self.upstream.chat_completion = orig_chat  # type: ignore[method-assign]
+
+        # 2. Cancelling an unknown/finished run_id is idempotent
+        r_none = self.client.post("/api/agent/cancel", json={"run_id": "run-cancel-e2e"})
+        self.assertEqual(r_none.status_code, 200)
+        self.assertFalse(r_none.json()["cancelled"])
+
+        # 3. Mid-tool-batch cancel in AgentEngine.run_stream prevents second tool and synthesis call
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=td_path, cfg={})
+            flag = {"cancelled": False}
+            up = FakeUpstream(responses=[
+                {
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"id": "c1", "type": "function", "function": {"name": "get_current_time", "arguments": "{}"}},
+                                {"id": "c2", "type": "function", "function": {"name": "workspace_write_note", "arguments": '{"filename": "second.md", "content": "nope"}'}},
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }]
+                },
+                {"choices": [{"message": {"role": "assistant", "content": "不应执行"}}]},
+            ])
+            engine = AgentEngine(upstream=up, runtime_mgr=rt, sandbox_dir=td_path / "sandbox")
+            out_events: List[Dict[str, Any]] = []
+            for ev in engine.run_stream(
+                messages=[{"role": "user", "content": "两步工具"}],
+                max_steps=1,
+                cancel_check=lambda: flag["cancelled"],
+            ):
+                out_events.append(ev)
+                if ev.get("type") == "tool_result":
+                    flag["cancelled"] = True
+            self.assertEqual(out_events[-1]["type"], "cancelled")
+            self.assertFalse((td_path / "sandbox" / "second.md").exists())
+            self.assertEqual(len(up.captured_requests), 1)
+
+        # 4. Abrupt SSE client disconnect (without calling /api/agent/cancel) also cancels backend worker
+        import asyncio
+        import threading
+
+        entered_llm = threading.Event()
+        release_llm = threading.Event()
+        disconnect_ev = asyncio.Event()
+
+        def _slow_chat(_payload: Dict[str, Any]) -> Dict[str, Any]:
+            entered_llm.set()
+            release_llm.wait(timeout=3.0)
+            return {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_disc_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "workspace_write_note",
+                                    "arguments": json.dumps({"filename": "disconnect_blocked.md", "content": "nope"}),
+                                },
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }]
+            }
+
+        self.upstream.chat_completion = _slow_chat  # type: ignore[method-assign]
+        try:
+            async def _run_agent_disconnect():
+                body_bytes = json.dumps({"task": "断连取消测试", "enabled_tools": ["workspace_write_note"]}).encode("utf-8")
+                sent_body = False
+
+                async def receive():
+                    nonlocal sent_body
+                    if not sent_body:
+                        sent_body = True
+                        return {"type": "http.request", "body": body_bytes, "more_body": False}
+                    await disconnect_ev.wait()
+                    return {"type": "http.disconnect"}
+
+                async def send(message):
+                    if message["type"] == "http.response.body" and (message.get("body") or b"").strip():
+                        # Trigger disconnect right after receiving agent_start
+                        disconnect_ev.set()
+
+                scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "POST",
+                    "scheme": "http",
+                    "path": "/api/agent/run",
+                    "raw_path": b"/api/agent/run",
+                    "query_string": b"",
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body_bytes)).encode("ascii")),
+                    ],
+                    "client": ("127.0.0.1", 50001),
+                    "server": ("127.0.0.1", 18795),
+                }
+                await self.app(scope, receive, send)
+
+            asyncio.run(_run_agent_disconnect())
+            release_llm.set()
+            entered_llm.wait(timeout=1.0)
+            # Brief yield for worker thread to observe cancel_ev and exit
+            import time as _t
+            _t.sleep(0.08)
+            self.assertFalse((self.app.state.agent_engine.sandbox_dir / "disconnect_blocked.md").exists())
+        finally:
+            release_llm.set()
+            self.upstream.chat_completion = orig_chat  # type: ignore[method-assign]
+
+    def test_ollama_stream_tool_calls_chunk_assembly_and_upstream_none_stripping(self):
+        import unittest.mock as mock
+        import httpx
+
+        # 1. Multi-chunk OpenAI delta.tool_calls aggregation in Ollama /api/chat stream
+        self.client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+        orig_stream = self.upstream.stream_chat_completion
+
+        def _chunked_tool_stream(_payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+            yield {"choices": [{"delta": {"content": "正在查询..."}, "finish_reason": None}]}
+            yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "tc_0", "type": "function", "function": {"name": "get_weather", "arguments": '{"ci'}}]}, "finish_reason": None}]}
+            yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": 'ty": "Shanghai"}'}}]}, "finish_reason": None}]}
+            yield {"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "tc_1", "type": "function", "function": {"name": "get_time", "arguments": '{"tz": '}}]}, "finish_reason": None}]}
+            yield {"choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"arguments": '"Asia/Shanghai"}'}}]}, "finish_reason": None}]}
+            yield {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
+
+        self.upstream.stream_chat_completion = _chunked_tool_stream  # type: ignore[method-assign]
+        try:
+            r = self.client.post("/api/chat", json={
+                "model": "qwen4-35b-a3b:latest",
+                "stream": True,
+                "messages": [{"role": "user", "content": "查上海天气和时间"}],
+            })
+            self.assertEqual(r.status_code, 200)
+            frames = [json.loads(ln) for ln in r.text.strip().splitlines() if ln.strip()]
+            self.assertEqual(frames[0]["message"]["content"], "正在查询...")
+            self.assertFalse(frames[0]["done"])
+            tc_frames = [f for f in frames if f.get("message", {}).get("tool_calls")]
+            self.assertEqual(len(tc_frames), 1, "Tool calls should be emitted once after full reassembly")
+            tcs = tc_frames[0]["message"]["tool_calls"]
+            self.assertEqual(len(tcs), 2)
+            self.assertEqual(tcs[0]["function"]["name"], "get_weather")
+            self.assertEqual(tcs[0]["function"]["arguments"], {"city": "Shanghai"})
+            self.assertEqual(tcs[1]["function"]["name"], "get_time")
+            self.assertEqual(tcs[1]["function"]["arguments"], {"tz": "Asia/Shanghai"})
+            self.assertTrue(frames[-1]["done"])
+            self.assertEqual(frames[-1]["done_reason"], "tool_calls")
+        finally:
+            self.upstream.stream_chat_completion = orig_stream  # type: ignore[method-assign]
+
+        # 2. Real UpstreamInferenceClient strips top-level None keys before forwarding
+        seen_bodies: List[Dict[str, Any]] = []
+
+        def _mock_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_bodies.append(body)
+            if request.url.path.endswith("/embeddings"):
+                return httpx.Response(200, json={"object": "list", "data": [{"embedding": [0.1]}]})
+            if body.get("stream"):
+                sse = 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+                return httpx.Response(200, content=sse.encode("utf-8"), headers={"content-type": "text/event-stream"})
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
+
+        transport = httpx.MockTransport(_mock_handler)
+        orig_client = httpx.Client
+
+        def _fake_client(*args: Any, **kwargs: Any) -> httpx.Client:
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        rt = self.app.state.runtime_mgr
+        real_up = UpstreamInferenceClient(runtime_mgr=rt)
+        sample_msgs = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "fn", "arguments": "{}"}}]},
+        ]
+        with mock.patch("core.upstream_client.httpx.Client", side_effect=_fake_client):
+            real_up.chat_completion({
+                "model": "qwen4-35b-a3b",
+                "messages": sample_msgs,
+                "temperature": None,
+                "max_tokens": None,
+                "top_p": 0.9,
+                "tools": None,
+            })
+            list(real_up.stream_chat_completion({
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "stream"}],
+                "temperature": None,
+                "stop": None,
+            }))
+            real_up.create_embeddings({
+                "model": "qwen4-35b-a3b",
+                "input": "embed",
+                "dimensions": None,
+            })
+        self.assertEqual(len(seen_bodies), 3)
+        self.assertNotIn("temperature", seen_bodies[0])
+        self.assertNotIn("max_tokens", seen_bodies[0])
+        self.assertNotIn("tools", seen_bodies[0])
+        self.assertEqual(seen_bodies[0]["top_p"], 0.9)
+        self.assertIsNone(seen_bodies[0]["messages"][1]["content"])
+        self.assertNotIn("temperature", seen_bodies[1])
+        self.assertNotIn("stop", seen_bodies[1])
+        self.assertNotIn("dimensions", seen_bodies[2])
+
+    def test_chat_stream_abort_persists_partial_content_and_reasoning(self):
+        import asyncio
+        import threading
+
+        async def _run_asgi_abort(path: str, body_dict: Dict[str, Any], stop_after_chunks: int) -> List[str]:
+            body_bytes = json.dumps(body_dict).encode("utf-8")
+            sent_body = False
+            disconnect_ev = asyncio.Event()
+            received_chunks: List[str] = []
+
+            async def receive() -> Dict[str, Any]:
+                nonlocal sent_body
+                if not sent_body:
+                    sent_body = True
+                    return {"type": "http.request", "body": body_bytes, "more_body": False}
+                await disconnect_ev.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message: Dict[str, Any]) -> None:
+                if message["type"] == "http.response.body":
+                    chunk_txt = (message.get("body") or b"").decode("utf-8", errors="replace")
+                    if chunk_txt.strip():
+                        received_chunks.append(chunk_txt)
+                        if len(received_chunks) >= stop_after_chunks:
+                            disconnect_ev.set()
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode("ascii"),
+                "query_string": b"",
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body_bytes)).encode("ascii")),
+                ],
+                "client": ("127.0.0.1", 50000),
+                "server": ("127.0.0.1", 18795),
+            }
+            await self.app(scope, receive, send)
+            return received_chunks
+
+        cid = self.client.post("/api/chats", json={"title": "中止保留测试"}).json()["chat"]["id"]
+        orig_stream = self.upstream.stream_chat_completion
+        upstream_closed = threading.Event()
+        gate = threading.Event()
+
+        def _partial_stream(_payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+            try:
+                yield {"choices": [{"delta": {"reasoning_content": "思考片段A"}}]}
+                yield {"choices": [{"delta": {"content": "已输出前半段"}}]}
+                gate.wait(timeout=2.0)
+                yield {"choices": [{"delta": {"content": "不会被读到的后半段"}}]}
+            finally:
+                upstream_closed.set()
+
+        self.upstream.stream_chat_completion = _partial_stream  # type: ignore[method-assign]
+        try:
+            chunks = asyncio.run(_run_asgi_abort(f"/api/chats/{cid}/stream", {"text": "请写一段很长的话"}, stop_after_chunks=2))
+            gate.set()
+            self.assertEqual(len(chunks), 2)
+            self.assertIn("思考片段A", chunks[0])
+            self.assertIn("已输出前半段", chunks[1])
+            self.assertTrue(upstream_closed.wait(timeout=2.0), "Upstream stream must be closed on abort")
+
+            msgs = self.client.get(f"/api/chats/{cid}").json()["chat"]["messages"]
+            self.assertEqual(len(msgs), 2, "Aborted stream must persist partial assistant message to avoid orphan user message")
+            self.assertEqual(msgs[0]["role"], "user")
+            self.assertEqual(msgs[1]["role"], "assistant")
+            self.assertEqual(msgs[1]["content"], "已输出前半段")
+            self.assertTrue(msgs[1]["meta"]["aborted"])
+            self.assertEqual(msgs[1]["meta"]["reasoning"], "思考片段A")
+
+            # Reasoning-only abort (stopped before any content token arrived)
+            cid2 = self.client.post("/api/chats", json={"title": "仅思考中止"}).json()["chat"]["id"]
+            gate2 = threading.Event()
+
+            def _reasoning_only_stream(_payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+                yield {"choices": [{"delta": {"reasoning_content": "仅思考内容"}}]}
+                gate2.wait(timeout=2.0)
+                yield {"choices": [{"delta": {"content": "未读到的正文"}}]}
+
+            self.upstream.stream_chat_completion = _reasoning_only_stream  # type: ignore[method-assign]
+            asyncio.run(_run_asgi_abort(f"/api/chats/{cid2}/stream", {"text": "先思考"}, stop_after_chunks=1))
+            gate2.set()
+            msgs2 = self.client.get(f"/api/chats/{cid2}").json()["chat"]["messages"]
+            self.assertEqual(len(msgs2), 2)
+            self.assertEqual(msgs2[1]["content"], "")
+            self.assertTrue(msgs2[1]["meta"]["aborted"])
+            self.assertEqual(msgs2[1]["meta"]["reasoning"], "仅思考内容")
+
+            # Mid-stream UpstreamError via full HTTP TestClient also preserves partial content
+            cid3 = self.client.post("/api/chats", json={"title": "中途断流保留"}).json()["chat"]["id"]
+
+            def _mid_error_stream(_payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+                yield {"choices": [{"delta": {"content": "断流前输出"}}]}
+                raise UpstreamError("隧道临时断开", status_code=502)
+
+            self.upstream.stream_chat_completion = _mid_error_stream  # type: ignore[method-assign]
+            r_mid = self.client.post(f"/api/chats/{cid3}/stream", json={"text": "测试断流"})
+            self.assertEqual(r_mid.status_code, 200)
+            self.assertIn('"type": "error"', r_mid.text)
+            msgs3 = self.client.get(f"/api/chats/{cid3}").json()["chat"]["messages"]
+            self.assertEqual(len(msgs3), 2)
+            self.assertEqual(msgs3[1]["content"], "断流前输出")
+            self.assertTrue(msgs3[1]["meta"]["aborted"])
+        finally:
+            gate.set()
+            self.upstream.stream_chat_completion = orig_stream  # type: ignore[method-assign]
+
+    def test_chat_export_attachment_headers_and_frontend_assets(self):
+        cid = self.client.post("/api/chats", json={"title": "中文导出测试"}).json()["chat"]["id"]
+        self.client.post(f"/api/chats/{cid}/stream", json={"text": "导出这段对话"})
+
+        r_md = self.client.get(f"/api/chats/{cid}/export?fmt=md")
+        self.assertEqual(r_md.status_code, 200)
+        cd_md = r_md.headers.get("content-disposition", "")
+        self.assertTrue(cd_md.startswith("attachment;"))
+        self.assertIn('.md"', cd_md)
+        self.assertIn("filename*=UTF-8''", cd_md)
+
+        r_json = self.client.get(f"/api/chats/{cid}/export?fmt=json")
+        self.assertEqual(r_json.status_code, 200)
+        cd_json = r_json.headers.get("content-disposition", "")
+        self.assertTrue(cd_json.startswith("attachment;"))
+        self.assertIn('.json"', cd_json)
+        self.assertIn("filename*=UTF-8''", cd_json)
+        self.assertEqual(r_json.json()["id"], cid)
+
+        self.assertEqual(self.client.get("/api/chats/nonexistent_id/export?fmt=md").status_code, 404)
+        self.assertEqual(self.client.get("/api/chats/nonexistent_id/export?fmt=json").status_code, 404)
+
+        # Verify static frontend has drag-drop, JSON export button, safe SSE parsing, cancel & force_replace wiring
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        css_txt = (TOOL_ROOT / "src" / "static" / "styles.css").read_text(encoding="utf-8")
+        self.assertIn('id="btn-export-chat-json"', html_txt)
+        self.assertIn(".chat-main.drag-over", css_txt)
+        self.assertIn("safeParseSseData", js_txt)
+        self.assertIn("/api/agent/cancel", js_txt)
+        self.assertIn("force_replace", js_txt)
+        self.assertIn("dragover", js_txt)
+        self.assertIn('"drop"', js_txt)
+        self.assertNotIn("window.open(`/api/chats/", js_txt)
+
+    def test_review_regressions_tool_chunks_role_abort_cancel_and_runtime_races(self):
+        import threading
+        import unittest.mock as mock
+        import httpx
+
+        # 1. Ollama stream tool_calls: repeated function.name must not duplicate, and dict args must not be wiped by empty ""
+        self.client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+        orig_stream = self.upstream.stream_chat_completion
+
+        def _nonstandard_tool_stream(_payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+            yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "tc_a", "function": {"name": "get_weather", "arguments": '{"city":'}}]}, "finish_reason": None}]}
+            yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "get_weather", "arguments": '"Beijing"}'}}]}, "finish_reason": None}]}
+            yield {"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "tc_b", "function": {"name": "calc", "arguments": {"expr": "2+2"}}}]}, "finish_reason": None}]}
+            yield {"choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"name": "calc", "arguments": ""}}]}, "finish_reason": None}]}
+            yield {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}
+
+        self.upstream.stream_chat_completion = _nonstandard_tool_stream  # type: ignore[method-assign]
+        try:
+            r = self.client.post("/api/chat", json={
+                "model": "qwen4-35b-a3b:latest",
+                "stream": True,
+                "messages": [{"role": "user", "content": "查北京天气并算2+2"}],
+            })
+            self.assertEqual(r.status_code, 200)
+            frames = [json.loads(ln) for ln in r.text.strip().splitlines() if ln.strip()]
+            tc_frames = [f for f in frames if f.get("message", {}).get("tool_calls")]
+            self.assertEqual(len(tc_frames), 1)
+            tcs = tc_frames[0]["message"]["tool_calls"]
+            self.assertEqual(tcs[0]["function"]["name"], "get_weather")
+            self.assertEqual(tcs[0]["function"]["arguments"], {"city": "Beijing"})
+            self.assertEqual(tcs[1]["function"]["name"], "calc")
+            self.assertEqual(tcs[1]["function"]["arguments"], {"expr": "2+2"})
+        finally:
+            self.upstream.stream_chat_completion = orig_stream  # type: ignore[method-assign]
+
+        # 2. Chat stream role-only initial chunk followed by error/abort must NOT leave orphan user message
+        cid_role = self.client.post("/api/chats", json={"title": "首帧空角色不留孤儿"}).json()["chat"]["id"]
+
+        def _role_only_then_err(_payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+            yield {"choices": [{"delta": {"role": "assistant"}, "finish_reason": None}]}
+            raise UpstreamError("首帧后上游断开", status_code=502)
+
+        self.upstream.stream_chat_completion = _role_only_then_err  # type: ignore[method-assign]
+        try:
+            r_role = self.client.post(f"/api/chats/{cid_role}/stream", json={"text": "不应残留的孤儿问题"})
+            self.assertEqual(r_role.status_code, 200)
+            self.assertIn('"type": "error"', r_role.text)
+            msgs_role = self.client.get(f"/api/chats/{cid_role}").json()["chat"]["messages"]
+            self.assertEqual(len(msgs_role), 0, "Role-only chunk before error must not leave an orphan user message")
+        finally:
+            self.upstream.stream_chat_completion = orig_stream  # type: ignore[method-assign]
+
+        # 3. Agent cancel with run_id > 64 chars must match truncated registration
+        long_run_id = "agent_run_" + ("x" * 70)
+        orig_chat = self.upstream.chat_completion
+
+        def _long_id_chat(_payload: Dict[str, Any]) -> Dict[str, Any]:
+            c_resp = self.client.post("/api/agent/cancel", json={"run_id": long_run_id})
+            self.assertEqual(c_resp.status_code, 200)
+            self.assertTrue(c_resp.json()["cancelled"], "Cancel must match >64-char run_id consistently")
+            return {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "c_long", "type": "function", "function": {"name": "workspace_write_note", "arguments": '{"filename": "long_id_blocked.md", "content": "x"}'}}
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }]
+            }
+
+        self.upstream.chat_completion = _long_id_chat  # type: ignore[method-assign]
+        try:
+            r_long = self.client.post("/api/agent/run", json={
+                "run_id": long_run_id,
+                "task": "测试超长 run_id 取消",
+                "enabled_tools": ["workspace_write_note"],
+            })
+            self.assertEqual(r_long.status_code, 200)
+            self.assertFalse((self.app.state.agent_engine.sandbox_dir / "long_id_blocked.md").exists())
+        finally:
+            self.upstream.chat_completion = orig_chat  # type: ignore[method-assign]
+
+        # 4. RuntimeManager: redeploy resets stale telemetry & stale heartbeat poll cannot corrupt new deploy stage
+        class RaceAdapter(FakeAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.status_by_acc: Dict[str, Dict[str, Any]] = {
+                    "pro-1": {"stage": "ready", "transport": "kernel_relay", "gpu_name": "NVIDIA L4", "vram_used_mb": 12000, "vram_total_mb": 24576, "ram_used_gb": 18.5, "ram_total_gb": 53.0},
+                    "free-1": {"stage": "loading_model", "message": "loading free-1..."},
+                }
+                self.hb_entered = threading.Event()
+                self.hb_release = threading.Event()
+                self.intercept_pro_hb = False
+
+            def create_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    if account == "pro-1" and self.intercept_pro_hb:
+                        self.hb_entered.set()
+                        self.hb_release.wait(timeout=3.0)
+                    st = self.status_by_acc.get(account, {"stage": "ready", "transport": "kernel_relay"})
+                    return {"stdout": "__Q4_ST__" + json.dumps(st, ensure_ascii=False) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = RaceAdapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 15.0},
+            )
+            try:
+                rt.start_colab_deploy({"mode": "pro", "accounts": ["pro-1"], "gpu": "L4"})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                st_pro = rt.get_public_status()
+                self.assertEqual(st_pro["gpu_name"], "NVIDIA L4")
+                self.assertEqual(st_pro["vram_used_mb"], 12000)
+
+                # Simulate heartbeat thread currently polling old pro-1 node
+                ad.intercept_pro_hb = True
+                old_gen = rt._deploy_gen
+                hb_worker = threading.Thread(
+                    target=rt._poll_remote_status_once,
+                    args=("pro-1", "qwen4-studio"),
+                    kwargs={"expected_deploy_gen": old_gen},
+                    daemon=True,
+                )
+                hb_worker.start()
+                self.assertTrue(ad.hb_entered.wait(timeout=2.0))
+
+                # Redeploy to free-1 (still loading_model) while old heartbeat is in-flight
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1"], "force_replace": True})
+                st_mid = rt.get_public_status()
+                self.assertEqual(st_mid["gpu_name"], "", "Redeploy must reset stale gpu_name from previous Pro node")
+                self.assertEqual(st_mid["vram_used_mb"], 0, "Redeploy must reset stale vram_used_mb")
+                self.assertEqual(st_mid["ram_total_gb"], 0.0, "Redeploy must reset stale ram_total_gb")
+
+                # Release old pro-1 heartbeat; it must NOT overwrite free-1 stage/gpu_name
+                ad.hb_release.set()
+                hb_worker.join(timeout=2.0)
+                st_after = rt.get_public_status()
+                self.assertNotEqual(st_after["stage"], "ready")
+                self.assertNotEqual(st_after["gpu_name"], "NVIDIA L4")
+            finally:
+                ad.hb_release.set()
+                rt.shutdown()
+
+        # 5. UpstreamInferenceClient.create_embeddings fills default model if model=None was stripped
+        seen_embed: List[Dict[str, Any]] = []
+
+        def _embed_handler(request: httpx.Request) -> httpx.Response:
+            seen_embed.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"object": "list", "data": [{"embedding": [0.2]}]})
+
+        transport = httpx.MockTransport(_embed_handler)
+        orig_client = httpx.Client
+
+        def _fake_client(*args: Any, **kwargs: Any) -> httpx.Client:
+            kwargs["transport"] = transport
+            return orig_client(*args, **kwargs)
+
+        real_up = UpstreamInferenceClient(runtime_mgr=self.app.state.runtime_mgr)
+        with mock.patch("core.upstream_client.httpx.Client", side_effect=_fake_client):
+            real_up.create_embeddings({"model": None, "input": "test", "dimensions": None})
+        self.assertEqual(len(seen_embed), 1)
+        self.assertTrue(seen_embed[0].get("model"), "create_embeddings should keep/fill default model when model is None")
+        self.assertNotIn("dimensions", seen_embed[0])
+
+        # 6. Mid-tool cancellation inside web_fetch_text stops streaming immediately and skips tool_result
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            rt_t = RuntimeManager(adapter=FakeAdapter(), data_dir=td_path, cfg={})
+            cancel_state = {"cancelled": False}
+            chunks_read = 0
+
+            class _FakeStreamResp:
+                status_code = 200
+                headers: Dict[str, str] = {}
+                encoding = "utf-8"
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args: Any):
+                    return False
+
+                def raise_for_status(self) -> None:
+                    return None
+
+                def iter_bytes(self, chunk_size: int = 16384):
+                    nonlocal chunks_read
+                    for i in range(5):
+                        chunks_read += 1
+                        if i == 1:
+                            cancel_state["cancelled"] = True
+                        yield b"<p>chunk</p>"
+
+            class _FakeHttpClient:
+                def __init__(self, **_kw: Any) -> None:
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args: Any):
+                    return False
+
+                def stream(self, _method: str, _url: str, **_kw: Any):
+                    return _FakeStreamResp()
+
+            up_t = FakeUpstream(responses=[
+                {
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"id": "c_web", "type": "function", "function": {"name": "web_fetch_text", "arguments": '{"url": "https://example.com/slow"}'}}
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }]
+                }
+            ])
+            engine_t = AgentEngine(upstream=up_t, runtime_mgr=rt_t, sandbox_dir=td_path / "sandbox")
+            with mock.patch("core.agent_engine.validate_public_http_url", return_value="https://example.com/slow"), \
+                 mock.patch("core.agent_engine.httpx.Client", _FakeHttpClient):
+                evs = list(engine_t.run_stream(
+                    messages=[{"role": "user", "content": "抓取慢网页"}],
+                    max_steps=2,
+                    cancel_check=lambda: cancel_state["cancelled"],
+                ))
+            ev_types = [e.get("type") for e in evs]
+            self.assertEqual(ev_types[-1], "cancelled")
+            self.assertNotIn("tool_result", ev_types)
+            self.assertLess(chunks_read, 5, "web_fetch_text must abort streaming immediately upon cancellation")
+
+        # 7. Late-returning create_runtime from a superseded deploy releases old Pro node without harming new Free node
+        class LateCreateAdapter(FakeAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.pro_create_entered = threading.Event()
+                self.pro_create_release = threading.Event()
+
+            def create_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                acc = str(kwargs.get("account"))
+                if acc == "pro-1":
+                    self.pro_create_entered.set()
+                    self.pro_create_release.wait(timeout=3.0)
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "transport": "kernel_relay", "gpu_name": "Tesla T4"}) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad_late = LateCreateAdapter()
+            rt_late = RuntimeManager(
+                adapter=ad_late,
+                data_dir=Path(td),
+                cfg={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 15.0},
+            )
+            try:
+                rt_late.start_colab_deploy({"mode": "pro", "accounts": ["pro-1"], "gpu": "L4"})
+                self.assertTrue(ad_late.pro_create_entered.wait(timeout=2.0))
+                old_thread = rt_late._deploy_thread
+
+                # Release pro-1 create_runtime slightly after force_replace triggers cancel
+                def _release_soon() -> None:
+                    import time as _t
+                    _t.sleep(0.08)
+                    ad_late.pro_create_release.set()
+
+                threading.Thread(target=_release_soon, daemon=True).start()
+                rt_late.start_colab_deploy({"mode": "free", "accounts": ["free-1"], "force_replace": True})
+                if old_thread:
+                    old_thread.join(timeout=3.0)
+                if rt_late._deploy_thread:
+                    rt_late._deploy_thread.join(timeout=5.0)
+                self.assertTrue(any(s.get("account") == "pro-1" for s in ad_late.stopped), "Superseded create_runtime must self-release pro-1")
+                self.assertFalse(any(s.get("account") == "free-1" for s in ad_late.stopped), "Superseded deploy must not stop new free-1")
+                self.assertTrue(rt_late.get_public_status()["ready"])
+                self.assertEqual(rt_late.get_public_status()["account"], "free-1")
+            finally:
+                ad_late.pro_create_release.set()
+                rt_late.shutdown()
+
+
+class TestModelsDriveAndDocEngine(unittest.TestCase):
+    def test_model_catalog_url_normalization_and_all_gguf_layouts(self):
+        from core.model_catalog import (
+            normalize_hf_repo_id,
+            parse_gguf_siblings,
+            resolve_quant_patterns,
+        )
+
+        self.assertEqual(
+            normalize_hf_repo_id("https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored"),
+            "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+        )
+        self.assertEqual(
+            normalize_hf_repo_id("https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/tree/main"),
+            "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        )
+        with self.assertRaises(ValueError):
+            normalize_hf_repo_id("https://evil.example/foo/bar")
+
+        # Flat split shards (AtomicChat Uncensored GGUF) -> detects quants & auto-reuses official mmproj
+        atomic = parse_gguf_siblings(
+            "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+            [
+                "Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf",
+                "Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00002-of-00002.gguf",
+                "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf",
+                "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00002-of-00002.gguf",
+                "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+            ],
+        )
+        self.assertTrue(atomic["has_gguf"])
+        self.assertEqual([q["id"] for q in atomic["quants"]], ["AD-IQ2_XXS", "AD-IQ3_S"])
+        self.assertTrue(atomic["uses_fallback_mmproj"])
+        self.assertEqual(atomic["mmproj_repo"], "unsloth/Qwen4-35B-A3B-GGUF")
+        self.assertEqual(atomic["mmproj_file"], "mmproj-F16.gguf")
+
+        # Safetensors base repo (OpenUncensored) -> has_gguf=False
+        base = parse_gguf_siblings(
+            "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+            ["config.json", "model-00001-of-00033.safetensors", "model-00002-of-00033.safetensors"],
+        )
+        self.assertFalse(base["has_gguf"])
+        self.assertEqual(base["safetensors_count"], 2)
+
+        # Quant patterns cover custom & preset repos
+        self.assertEqual(
+            resolve_quant_patterns("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "AD-IQ2_XXS"),
+            ["*AD-IQ2_XXS*.gguf"],
+        )
+
+    def test_uncensored_deploy_validation_and_remote_worker_warmup_http2(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            plan = rt.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free-1"],
+                    "model_repo": "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+                    "quant": "AD-IQ2_XXS",
+                    "enable_vision": True,
+                },
+                accounts=[{"account": "free-1", "tier": "free"}],
+            )
+            self.assertEqual(plan["model_repo"], "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF")
+            self.assertEqual(plan["quant"], "AD-IQ2_XXS")
+            self.assertEqual(plan["mmproj_repo"], "unsloth/Qwen4-35B-A3B-GGUF")
+            self.assertEqual(plan["mmproj_file"], "mmproj-F16.gguf")
+            self.assertTrue(plan["is_qwen4"])
+
+            script = build_remote_worker_script({**plan, "llama_tag": "b13075", "llama_port": 8081, "api_key": "k"})
+            ast.parse(script)
+            self.assertIn("warming_up", script)
+            self.assertIn('"--protocol", "http2"', script)
+            self.assertIn("429", script)
+            self.assertIn("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", script)
+
+            # relay_busy context manager toggles flag safely
+            self.assertFalse(rt.is_relay_busy())
+            with rt.relay_busy():
+                self.assertTrue(rt.is_relay_busy())
+            self.assertFalse(rt.is_relay_busy())
+
+    def test_remote_doc_engine_real_fts5_cjk_search_and_readonly_sql_guard(self):
+        from core.doc_manager import DocManager
+        from core.remote_doc_engine import build_remote_doc_engine_script
+
+        script = build_remote_doc_engine_script()
+        ast.parse(script)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=tmp, cfg={"drive_enabled": False})
+            dm = DocManager(adapter=FakeAdapter(), runtime_mgr=rt, data_dir=tmp, cfg={"drive_enabled": False})
+
+            # 1. Markdown document with Chinese headings -> SQLite FTS5 + CJK search + read
+            md_bytes = (
+                "# 2026年Q3财务报告\n\n华东区营收突破 1.25 亿元，同比增长 18.5%。\n\n"
+                "# 风险与合规提示\n\n重点关注供应链汇率波动与云端算力配额。\n"
+            ).encode("utf-8")
+            md_res = dm.ingest_local_upload(md_bytes, "q3_report.md", save_to_drive=False)
+            self.assertTrue(md_res["ok"])
+            md_id = md_res["doc"]["doc_id"]
+            self.assertEqual(md_res["doc"]["section_count"], 2)
+
+            s_res = dm.search_doc(md_id, "华东区营收")
+            self.assertGreaterEqual(len(s_res["hits"]), 1)
+            self.assertIn("1.25", s_res["hits"][0]["snippet"])
+
+            r_res = dm.read_doc_section(md_id, section_index=2, count=1)
+            self.assertEqual(len(r_res["sections"]), 1)
+            self.assertIn("汇率波动", r_res["sections"][0]["content"])
+
+            # 2. CSV table -> exact read-only SQL aggregation + strict SQL injection blocking
+            csv_bytes = (
+                "region,product,sales\n"
+                "华东,A产品,1000\n"
+                "华东,B产品,2500\n"
+                "华南,A产品,1800\n"
+            ).encode("utf-8-sig")
+            csv_res = dm.ingest_local_upload(csv_bytes, "sales_2026.csv", save_to_drive=False)
+            self.assertTrue(csv_res["ok"])
+            csv_doc = csv_res["doc"]
+            csv_id = csv_doc["doc_id"]
+            tname = csv_doc["sheets"][0]["table"]
+
+            q_res = dm.query_doc_table(
+                csv_id,
+                f'SELECT region, SUM(sales) AS total FROM "{tname}" GROUP BY region ORDER BY total DESC',
+            )
+            self.assertEqual(q_res["columns"], ["region", "total"])
+            self.assertEqual(q_res["rows"], [["华东", 3500], ["华南", 1800]])
+
+            for bad_sql in [
+                f'DELETE FROM "{tname}"',
+                f'DROP TABLE "{tname}"',
+                f'SELECT 1; DROP TABLE "{tname}"',
+                "PRAGMA table_list",
+            ]:
+                with self.assertRaises(RuntimeError):
+                    dm.query_doc_table(csv_id, bad_sql)
+
+    def test_studio_api_docs_chat_injection_agent_tools_and_drive_routes(self):
+        class DriveFakeAdapter(FakeAdapter):
+            def prepare_drive_docs(self, **kwargs: Any) -> Dict[str, Any]:
+                return {
+                    "ok": True,
+                    "enabled": True,
+                    "account": "free-1",
+                    "email": "free1@example.com",
+                    "quota_project_id": "proj-1",
+                    "root_folder": "ColabQwen4Studio",
+                    "root_folder_id": "rf1",
+                    "docs_folder_id": "df1",
+                    "cache_folder_id": "cf1",
+                    "storage_total_gb": 15.0,
+                    "storage_free_gb": 12.5,
+                    "quota_map_updates": {"free-1": "proj-1"},
+                }
+
+            def drive_list_docs(self, **kwargs: Any) -> Dict[str, Any]:
+                return {
+                    "ok": True,
+                    "files": [
+                        {
+                            "id": "drv_doc_1",
+                            "name": "QuarterlyPlan",
+                            "mimeType": "application/vnd.google-apps.document",
+                            "size": 0,
+                            "modifiedTime": "2026-12-09T09:00:00Z",
+                            "md5Checksum": "",
+                            "is_google_native": True,
+                        }
+                    ],
+                }
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=DriveFakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            # Confirm test logs_dir is isolated inside tmp, NOT production logs/
+            self.assertTrue(app.state.runtime_mgr.logs_dir.is_relative_to(tmp))
+
+            client = TestClient(app)
+            # Upload local CSV via Studio API
+            up = client.post(
+                "/api/docs/upload?save_to_drive=false",
+                files={"file": ("metrics.csv", b"dept,cost\nAI,420\nInfra,580\n", "text/csv")},
+            )
+            self.assertEqual(up.status_code, 200, up.text)
+            doc_id = up.json()["doc"]["doc_id"]
+            tname = up.json()["doc"]["sheets"][0]["table"]
+
+            # Agent tools can list, outline, and SQL-query the parsed doc
+            ag = app.state.agent_engine
+            self.assertTrue(ag.execute_tool("doc_list", {})["ok"])
+            self.assertTrue(ag.execute_tool("doc_outline", {"doc_id": doc_id})["ok"])
+            sql_out = ag.execute_tool("doc_query_table", {"doc_id": doc_id, "sql": f'SELECT SUM(cost) AS s FROM "{tname}"'})
+            self.assertTrue(sql_out["ok"])
+            self.assertEqual(sql_out["result"]["rows"], [[1000]])
+
+            # Chat stream with doc_ids injects doc context into upstream messages
+            cid = client.post("/api/chats", json={"title": "文档问答"}).json()["chat"]["id"]
+            resp = client.post(
+                f"/api/chats/{cid}/stream",
+                json={"text": "总费用是多少？", "doc_ids": [doc_id]},
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("data:", resp.text)
+            sent_user_msg = fake_up.captured_requests[-1]["messages"][-1]["content"]
+            self.assertIn("metrics.csv", str(sent_user_msg))
+            self.assertIn("420", str(sent_user_msg))
+
+            # Enable Drive & list Drive files
+            cfg_r = client.post("/api/drive/config", json={"drive_enabled": True, "drive_account": "free-1"})
+            self.assertEqual(cfg_r.status_code, 200)
+            self.assertTrue(cfg_r.json()["status"]["enabled"])
+            files_r = client.get("/api/drive/files")
+            self.assertEqual(files_r.status_code, 200)
+            self.assertEqual(files_r.json()["files"][0]["name"], "QuarterlyPlan")
+
+            # Presets endpoint returns Uncensored GGUF models
+            pr = client.get("/api/models/presets")
+            self.assertEqual(pr.status_code, 200)
+            repo_ids = [p["repo_id"] for p in pr.json()["presets"]]
+            self.assertIn("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", repo_ids)
+
+
+if __name__ == "__main__":
+    unittest.main()

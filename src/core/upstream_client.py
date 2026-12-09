@@ -1,0 +1,281 @@
+"""Unified upstream inference client supporting Direct HTTP, Cloudflared Tunnel, and Colab Kernel Relay."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import json
+import time
+import uuid
+from typing import Any, Dict, Iterator, List
+
+import httpx
+
+try:
+    from .storage_utils import create_safe_httpx_client
+except (ImportError, ValueError):
+    from core.storage_utils import create_safe_httpx_client  # type: ignore
+
+
+class UpstreamError(RuntimeError):
+    def __init__(self, message: str, status_code: int = 502) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+
+
+def normalize_base_url(url: str) -> str:
+    cleaned = (url or "").strip().rstrip("/")
+    if cleaned.endswith("/v1"):
+        cleaned = cleaned[:-3]
+    return cleaned
+
+
+def _clean_upstream_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Drop optional keys with explicit None values before forwarding to strict OpenAI/llama-server upstreams."""
+    return {k: v for k, v in payload.items() if v is not None}
+
+
+class UpstreamInferenceClient:
+    """Routes OpenAI-style chat/completion/embedding calls to the active Qwen4 backend."""
+
+    def __init__(self, runtime_mgr: Any, http_proxy: str = "") -> None:
+        self.runtime_mgr = runtime_mgr
+        self.http_proxy = (http_proxy or "").strip()
+
+    def _new_client(self, timeout: float = 180.0) -> httpx.Client:
+        return create_safe_httpx_client(
+            http_proxy=self.http_proxy,
+            timeout=httpx.Timeout(timeout, connect=15.0),
+            follow_redirects=True,
+        )
+
+    def _resolve_target(self) -> Dict[str, Any]:
+        target = self.runtime_mgr.get_active_upstream()
+        if not target or not target.get("ready"):
+            raise UpstreamError(
+                "尚未连接可用的 Qwen4 推理后端。请先在「算力与部署」页启动 Colab 运行时或连接外部/本地端点。",
+                status_code=503,
+            )
+        return target
+
+    def _build_headers(self, api_key: str) -> Dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+
+    def probe_http_endpoint(self, base_url: str, api_key: str = "") -> Dict[str, Any]:
+        root = normalize_base_url(base_url)
+        if not root:
+            return {"ok": False, "error": "URL 不能为空"}
+        headers = self._build_headers(api_key)
+        models: List[str] = []
+        health_ok = False
+        err_msg = ""
+        try:
+            with self._new_client(timeout=12.0) as cli:
+                try:
+                    r_h = cli.get(f"{root}/health", headers=headers)
+                    if r_h.status_code == 200:
+                        health_ok = True
+                except Exception:
+                    pass
+                r_m = cli.get(f"{root}/v1/models", headers=headers)
+                if r_m.status_code == 200:
+                    data = r_m.json()
+                    if isinstance(data, dict) and isinstance(data.get("data"), list):
+                        models = [str(m.get("id") or "") for m in data["data"] if isinstance(m, dict) and m.get("id")]
+                    health_ok = True
+                else:
+                    err_msg = f"/v1/models 返回 HTTP {r_m.status_code}"
+        except Exception as exc:
+            return {"ok": False, "error": f"连接失败: {exc}", "models": []}
+        return {
+            "ok": health_ok,
+            "base_url": root,
+            "models": models,
+            "error": "" if health_ok else (err_msg or "无法识别为 OpenAI / llama-server 端点"),
+        }
+
+    def list_upstream_models(self) -> List[str]:
+        target = self.runtime_mgr.get_active_upstream()
+        if not target or not target.get("ready"):
+            return []
+        default_model = str(target.get("model") or "qwen4-35b-a3b")
+        if target.get("transport") == "kernel_relay":
+            return [default_model]
+        base_url = normalize_base_url(str(target.get("base_url") or ""))
+        if not base_url:
+            return [default_model]
+        probe = self.probe_http_endpoint(base_url, str(target.get("api_key") or ""))
+        return probe.get("models") or [default_model]
+
+    def _relay_via_colab_kernel(self, target: Dict[str, Any], path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        adapter = self.runtime_mgr.adapter
+        account = str(target.get("account") or "")
+        session_name = str(target.get("session_name") or "")
+        port = int(target.get("llama_port") or 8081)
+        api_key = str(target.get("api_key") or "")
+        req_b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        code = (
+            "import base64, json, urllib.request, urllib.error\n"
+            f"_body = base64.b64decode({req_b64!r})\n"
+            f"_req = urllib.request.Request('http://127.0.0.1:{port}{path}', data=_body, method='POST')\n"
+            "_req.add_header('Content-Type', 'application/json')\n"
+            + (f"_req.add_header('Authorization', 'Bearer ' + {api_key!r})\n" if api_key else "")
+            + "try:\n"
+            "    with urllib.request.urlopen(_req, timeout=240) as _r:\n"
+            "        _raw = _r.read().decode('utf-8', errors='replace')\n"
+            "        print('__QWEN4_RELAY_OK__' + base64.b64encode(_raw.encode('utf-8')).decode('ascii'))\n"
+            "except urllib.error.HTTPError as _e:\n"
+            "    _eb = _e.read().decode('utf-8', errors='replace')\n"
+            "    print('__QWEN4_RELAY_ERR__' + json.dumps({'status': _e.code, 'body': _eb}, ensure_ascii=False))\n"
+        )
+        busy_ctx = getattr(self.runtime_mgr, "relay_busy", contextlib.nullcontext)
+        with busy_ctx():
+            res = adapter.exec_code(
+                code=code,
+                account=account,
+                session_name=session_name,
+                timeout_sec=260.0,
+                auto_create=False,
+            )
+        stdout = str(res.get("stdout") or "")
+        for line in stdout.splitlines():
+            if line.startswith("__QWEN4_RELAY_OK__"):
+                b64_part = line[len("__QWEN4_RELAY_OK__"):].strip()
+                return json.loads(base64.b64decode(b64_part).decode("utf-8"))
+            if line.startswith("__QWEN4_RELAY_ERR__"):
+                err_info = json.loads(line[len("__QWEN4_RELAY_ERR__"):].strip())
+                raise UpstreamError(
+                    f"Colab 内核中继返回错误: {err_info.get('body', '')}",
+                    status_code=int(err_info.get("status") or 502),
+                )
+        raise UpstreamError(f"Colab 内核中继未收到有效响应: {stdout[-400:]}", status_code=502)
+
+    def chat_completion(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        target = self._resolve_target()
+        self.runtime_mgr.mark_activity()
+        body = _clean_upstream_payload(payload)
+        body["stream"] = False
+        if not body.get("model"):
+            body["model"] = str(target.get("model") or "qwen4-35b-a3b")
+        elif target.get("upstream_model_override"):
+            body["model"] = str(target["upstream_model_override"])
+
+        if target.get("transport") == "kernel_relay":
+            return self._relay_via_colab_kernel(target, "/v1/chat/completions", body)
+
+        base_url = normalize_base_url(str(target.get("base_url") or ""))
+        headers = self._build_headers(str(target.get("api_key") or ""))
+        try:
+            with self._new_client(timeout=240.0) as cli:
+                resp = cli.post(f"{base_url}/v1/chat/completions", headers=headers, json=body)
+                if resp.status_code >= 400:
+                    raise UpstreamError(f"上游返回 HTTP {resp.status_code}: {resp.text[:500]}", status_code=resp.status_code)
+                return resp.json()
+        except UpstreamError:
+            raise
+        except Exception as exc:
+            raise UpstreamError(f"请求上游推理服务失败: {exc}", status_code=502) from exc
+
+    def stream_chat_completion(self, payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+        """Yield parsed OpenAI SSE chunk dicts from the active backend."""
+        target = self._resolve_target()
+        self.runtime_mgr.mark_activity()
+        body = _clean_upstream_payload(payload)
+        if not body.get("model"):
+            body["model"] = str(target.get("model") or "qwen4-35b-a3b")
+        elif target.get("upstream_model_override"):
+            body["model"] = str(target["upstream_model_override"])
+
+        if target.get("transport") == "kernel_relay":
+            body["stream"] = False
+            full = self._relay_via_colab_kernel(target, "/v1/chat/completions", body)
+            choice = (full.get("choices") or [{}])[0]
+            msg = choice.get("message") if isinstance(choice, dict) else {}
+            content = str((msg or {}).get("content") or "")
+            tool_calls = (msg or {}).get("tool_calls")
+            cid = str(full.get("id") or f"chatcmpl-{uuid.uuid4().hex[:12]}")
+            created = int(full.get("created") or time.time())
+            model_name = str(full.get("model") or body["model"])
+            if content:
+                step = 24
+                for idx in range(0, len(content), step):
+                    yield {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {"content": content[idx:idx + step]}, "finish_reason": None}],
+                    }
+            if tool_calls:
+                yield {
+                    "id": cid,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {"tool_calls": tool_calls}, "finish_reason": None}],
+                }
+            yield {
+                "id": cid,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model_name,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": choice.get("finish_reason") or "stop"}],
+                "usage": full.get("usage"),
+                "timings": full.get("timings"),
+            }
+            return
+
+        body["stream"] = True
+        base_url = normalize_base_url(str(target.get("base_url") or ""))
+        headers = self._build_headers(str(target.get("api_key") or ""))
+        try:
+            with self._new_client(timeout=300.0) as cli:
+                with cli.stream("POST", f"{base_url}/v1/chat/completions", headers=headers, json=body) as resp:
+                    if resp.status_code >= 400:
+                        err_txt = resp.read().decode("utf-8", errors="replace")
+                        raise UpstreamError(f"上游流式请求返回 HTTP {resp.status_code}: {err_txt[:500]}", status_code=resp.status_code)
+                    for line in resp.iter_lines():
+                        if not line:
+                            continue
+                        text = line.strip()
+                        if not text.startswith("data:"):
+                            continue
+                        data_str = text[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                            if isinstance(chunk, dict):
+                                yield chunk
+                        except json.JSONDecodeError:
+                            continue
+        except UpstreamError:
+            raise
+        except Exception as exc:
+            raise UpstreamError(f"流式连接上游推理服务失败: {exc}", status_code=502) from exc
+
+    def create_embeddings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        target = self._resolve_target()
+        self.runtime_mgr.mark_activity()
+        body = _clean_upstream_payload(payload)
+        if not body.get("model"):
+            body["model"] = str(target.get("model") or "qwen4-35b-a3b")
+        elif target.get("upstream_model_override"):
+            body["model"] = str(target["upstream_model_override"])
+        if target.get("transport") == "kernel_relay":
+            return self._relay_via_colab_kernel(target, "/v1/embeddings", body)
+        base_url = normalize_base_url(str(target.get("base_url") or ""))
+        headers = self._build_headers(str(target.get("api_key") or ""))
+        try:
+            with self._new_client(timeout=60.0) as cli:
+                resp = cli.post(f"{base_url}/v1/embeddings", headers=headers, json=body)
+                if resp.status_code >= 400:
+                    raise UpstreamError(f"上游 Embeddings 返回 HTTP {resp.status_code}: {resp.text[:300]}", status_code=resp.status_code)
+                return resp.json()
+        except UpstreamError:
+            raise
+        except Exception as exc:
+            raise UpstreamError(f"请求上游 Embeddings 失败: {exc}", status_code=502) from exc

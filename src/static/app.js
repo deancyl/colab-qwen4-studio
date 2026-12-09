@@ -1,0 +1,2222 @@
+(() => {
+  "use strict";
+
+  const state = {
+    activeTab: "chat",
+    runtimeMode: "free",
+    config: {
+      port: 18795,
+      openai_base_url: "http://127.0.0.1:18795/v1",
+      ollama_base_url: "http://127.0.0.1:18795",
+      gateway_api_key: "",
+      system_presets: [],
+    },
+    accounts: [],
+    runtime: null,
+    chats: [],
+    activeChatId: null,
+    pendingImages: [],
+    pendingDocs: [],
+    parsedDocs: [],
+    modelPresets: [],
+    inspectedRepo: null,
+    driveStatus: null,
+    chatAbort: null,
+    agentTools: [],
+    agentRunning: false,
+    agentAbort: null,
+    agentRunId: null,
+    logSeq: 0,
+    logMode: "plain",
+    logPaused: false,
+    logEntries: [],
+    loginFlowId: "",
+  };
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  function toast(msg) {
+    const host = $("#toast-container");
+    if (!host) return;
+    const node = document.createElement("div");
+    node.className = "toast";
+    node.textContent = msg;
+    host.appendChild(node);
+    setTimeout(() => node.remove(), 3200);
+  }
+
+  async function apiJson(url, opts = {}) {
+    const resp = await fetch(url, opts);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const detail = typeof data.detail === "string" ? data.detail : (data.error || `HTTP ${resp.status}`);
+      throw new Error(detail);
+    }
+    return data;
+  }
+
+  async function copyText(text, label = "已复制") {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(label);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+      toast(label);
+    }
+  }
+
+  // ==================== Native Dialog Light-Dismiss Fallback & Confirm ====================
+  function initDialogPolyfillFallback() {
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const isOutside = (e, dialog) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      for (const dialog of $$('dialog[closedby="any"]')) {
+        let pressedOutside = false;
+        dialog.addEventListener("pointerdown", (e) => {
+          pressedOutside = isOutside(e, dialog);
+        });
+        dialog.addEventListener("pointerup", (e) => {
+          if (pressedOutside && isOutside(e, dialog)) dialog.close("");
+          pressedOutside = false;
+        });
+      }
+    }
+  }
+
+  function confirmAction(title, bodyText) {
+    return new Promise((resolve) => {
+      const dlg = $("#confirm-dialog");
+      $("#confirm-dialog-title").textContent = title;
+      $("#confirm-dialog-body").textContent = bodyText;
+      const onClose = () => {
+        const chosen = dlg.returnValue;
+        dlg.returnValue = "";
+        dlg.removeEventListener("close", onClose);
+        resolve(chosen === "confirm");
+      };
+      dlg.addEventListener("close", onClose);
+      dlg.showModal();
+    });
+  }
+
+  // ==================== Safe Markdown & <think> Rendering (Zero Unsanitized innerHTML) ====================
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function renderInlineSafe(container, rawLine) {
+    // Convert **bold** and `code` cleanly; use native Sanitizer API if available, otherwise pure DOM nodes.
+    const tokens = [];
+    const regex = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    let lastIdx = 0;
+    let match;
+    while ((match = regex.exec(rawLine)) !== null) {
+      if (match.index > lastIdx) tokens.push({ type: "text", val: rawLine.slice(lastIdx, match.index) });
+      const tok = match[0];
+      if (tok.startsWith("**") && tok.endsWith("**")) {
+        tokens.push({ type: "strong", val: tok.slice(2, -2) });
+      } else if (tok.startsWith("`") && tok.endsWith("`")) {
+        tokens.push({ type: "code", val: tok.slice(1, -1) });
+      }
+      lastIdx = regex.lastIndex;
+    }
+    if (lastIdx < rawLine.length) tokens.push({ type: "text", val: rawLine.slice(lastIdx) });
+
+    if ("setHTML" in Element.prototype) {
+      try {
+        const html = tokens
+          .map((t) => {
+            if (t.type === "strong") return `<strong>${escapeHtml(t.val)}</strong>`;
+            if (t.type === "code") return `<code class="inline-code">${escapeHtml(t.val)}</code>`;
+            return escapeHtml(t.val);
+          })
+          .join("");
+        container.setHTML(html, { sanitizer: { elements: ["strong", "code"], attributes: ["class"] } });
+        return;
+      } catch {
+        // Fall back to pure DOM construction if browser implements an older Sanitizer signature
+        container.replaceChildren();
+      }
+    }
+
+    for (const t of tokens) {
+      if (t.type === "strong") {
+        const el = document.createElement("strong");
+        el.textContent = t.val;
+        container.appendChild(el);
+      } else if (t.type === "code") {
+        const el = document.createElement("code");
+        el.className = "inline-code";
+        el.textContent = t.val;
+        container.appendChild(el);
+      } else {
+        container.appendChild(document.createTextNode(t.val));
+      }
+    }
+  }
+
+  function renderMarkdownBlocks(rootEl, text) {
+    const lines = String(text || "").split("\n");
+    let i = 0;
+    const isTableSep = (ln) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(ln || "");
+    const splitRow = (ln) => {
+      let s = String(ln || "").trim();
+      if (s.startsWith("|")) s = s.slice(1);
+      if (s.endsWith("|")) s = s.slice(0, -1);
+      return s.split("|").map((c) => c.trim());
+    };
+    while (i < lines.length) {
+      const ln = lines[i];
+      const trimmed = ln.trim();
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+      if (/^([-*_])\1{2,}$/.test(trimmed)) {
+        const hr = document.createElement("hr");
+        hr.className = "md-hr";
+        rootEl.appendChild(hr);
+        i += 1;
+        continue;
+      }
+      const hMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+      if (hMatch) {
+        const lvl = Math.min(4, hMatch[1].length);
+        const h = document.createElement(`h${lvl + 1}`);
+        h.className = `md-heading md-h${lvl}`;
+        renderInlineSafe(h, hMatch[2]);
+        rootEl.appendChild(h);
+        i += 1;
+        continue;
+      }
+      if (trimmed.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        const headers = splitRow(ln);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+          bodyRows.push(splitRow(lines[i]));
+          i += 1;
+        }
+        const wrap = document.createElement("div");
+        wrap.className = "md-table-wrap";
+        const tbl = document.createElement("table");
+        tbl.className = "md-table";
+        const thead = document.createElement("thead");
+        const htr = document.createElement("tr");
+        for (const hc of headers) {
+          const th = document.createElement("th");
+          renderInlineSafe(th, hc);
+          htr.appendChild(th);
+        }
+        thead.appendChild(htr);
+        tbl.appendChild(thead);
+        const tbody = document.createElement("tbody");
+        for (const rcells of bodyRows) {
+          const tr = document.createElement("tr");
+          for (let c = 0; c < headers.length; c += 1) {
+            const td = document.createElement("td");
+            renderInlineSafe(td, rcells[c] || "");
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        tbl.appendChild(tbody);
+        wrap.appendChild(tbl);
+        rootEl.appendChild(wrap);
+        continue;
+      }
+      if (trimmed.startsWith("> ")) {
+        const bq = document.createElement("blockquote");
+        bq.className = "md-quote";
+        const qLines = [];
+        while (i < lines.length && lines[i].trim().startsWith("> ")) {
+          qLines.push(lines[i].trim().slice(2));
+          i += 1;
+        }
+        qLines.forEach((ql, idx) => {
+          const sp = document.createElement("span");
+          renderInlineSafe(sp, ql);
+          bq.appendChild(sp);
+          if (idx < qLines.length - 1) bq.appendChild(document.createElement("br"));
+        });
+        rootEl.appendChild(bq);
+        continue;
+      }
+      if (/^[-*+]\s+/.test(trimmed)) {
+        const ul = document.createElement("ul");
+        ul.className = "md-list";
+        while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+          const li = document.createElement("li");
+          renderInlineSafe(li, lines[i].trim().replace(/^[-*+]\s+/, ""));
+          ul.appendChild(li);
+          i += 1;
+        }
+        rootEl.appendChild(ul);
+        continue;
+      }
+      if (/^\d+\.\s+/.test(trimmed)) {
+        const ol = document.createElement("ol");
+        ol.className = "md-list";
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+          const li = document.createElement("li");
+          renderInlineSafe(li, lines[i].trim().replace(/^\d+\.\s+/, ""));
+          ol.appendChild(li);
+          i += 1;
+        }
+        rootEl.appendChild(ol);
+        continue;
+      }
+      const pLines = [];
+      while (
+        i < lines.length
+        && lines[i].trim()
+        && !/^([-*_])\1{2,}$/.test(lines[i].trim())
+        && !/^(#{1,4})\s+/.test(lines[i].trim())
+        && !/^[-*+]\s+/.test(lines[i].trim())
+        && !/^\d+\.\s+/.test(lines[i].trim())
+        && !lines[i].trim().startsWith("> ")
+        && !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1]))
+      ) {
+        pLines.push(lines[i]);
+        i += 1;
+      }
+      const p = document.createElement("div");
+      p.style.marginBottom = "6px";
+      pLines.forEach((pl, idx) => {
+        const span = document.createElement("span");
+        renderInlineSafe(span, pl);
+        p.appendChild(span);
+        if (idx < pLines.length - 1) p.appendChild(document.createElement("br"));
+      });
+      rootEl.appendChild(p);
+    }
+  }
+
+  function renderMarkdownInto(rootEl, rawText, extraReasoning = "") {
+    rootEl.replaceChildren();
+    let text = String(rawText || "");
+    const thinkChunks = [];
+    if (extraReasoning) thinkChunks.push(extraReasoning);
+
+    const thinkRe = /<think>([\s\S]*?)(?:<\/think>|$)/g;
+    text = text.replace(thinkRe, (_m, inner) => {
+      if (inner && inner.trim()) thinkChunks.push(inner.trim());
+      return "";
+    }).trim();
+
+    if (thinkChunks.length > 0) {
+      const details = document.createElement("details");
+      details.className = "think-box";
+      const sum = document.createElement("summary");
+      sum.textContent = `💭 思考过程（${thinkChunks.join("\n").length} 字，点击展开）`;
+      const body = document.createElement("div");
+      body.className = "think-body";
+      body.textContent = thinkChunks.join("\n\n");
+      details.append(sum, body);
+      rootEl.appendChild(details);
+    }
+
+    if (!text) return;
+    const parts = text.split(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g);
+    for (let i = 0; i < parts.length; i += 3) {
+      const normalText = parts[i] || "";
+      if (normalText.trim()) {
+        renderMarkdownBlocks(rootEl, normalText);
+      }
+      if (i + 2 < parts.length) {
+        const lang = parts[i + 1] || "code";
+        const codeBody = parts[i + 2] || "";
+        const wrap = document.createElement("div");
+        wrap.className = "code-block-wrap";
+        const head = document.createElement("div");
+        head.className = "code-block-head";
+        const lbl = document.createElement("span");
+        lbl.textContent = lang;
+        const cpBtn = document.createElement("button");
+        cpBtn.type = "button";
+        cpBtn.className = "btn btn-ghost btn-xs";
+        cpBtn.textContent = "复制代码";
+        cpBtn.addEventListener("click", () => copyText(codeBody, "代码已复制"));
+        head.append(lbl, cpBtn);
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = codeBody;
+        pre.appendChild(code);
+        wrap.append(head, pre);
+        rootEl.appendChild(wrap);
+      }
+    }
+  }
+
+  // ==================== Tabs ====================
+  function switchTab(tabName) {
+    state.activeTab = tabName;
+    for (const btn of $$(".tab-btn")) {
+      const active = btn.dataset.tab === tabName;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    }
+    for (const panel of $$(".tab-panel")) {
+      const active = panel.id === `tab-${tabName}`;
+      panel.hidden = !active;
+      panel.classList.toggle("active", active);
+    }
+    if (tabName === "agent") {
+      refreshSandboxFiles();
+      refreshParsedDocs();
+    }
+    if (tabName === "gateway") renderSnippets();
+  }
+
+  // ==================== Runtime & Telemetry ====================
+  function setRuntimeModeUI(mode) {
+    state.runtimeMode = mode;
+    for (const btn of $$(".mode-btn")) {
+      btn.classList.toggle("active", btn.dataset.mode === mode);
+    }
+    const isDirect = mode === "direct";
+    $("#panel-colab-deploy").hidden = isDirect;
+    $("#panel-direct-connect").hidden = !isDirect;
+
+    if (!isDirect) {
+      const isPro = mode === "pro";
+      $("#colab-panel-title").textContent = isPro
+        ? "2. 选择 Pro 账号与高配显卡（完事/闲置自动止费）"
+        : "2. 选择 Free 账号与 T4 量化参数（零费用）";
+      const costBadge = $("#colab-cost-badge");
+      costBadge.textContent = isPro ? "Pro 付费模式 · 消耗 CCU" : "零费用模式 · 绝不触碰 Pro";
+      costBadge.className = `badge ${isPro ? "badge-pro" : "badge-free"}`;
+
+      const gpuSel = $("#deploy-gpu");
+      gpuSel.replaceChildren();
+      const gpuOpts = isPro
+        ? [
+            ["L4", "L4 (24GB VRAM · 推荐)"],
+            ["T4", "T4 (16GB VRAM)"],
+            ["A100", "A100 (40/80GB · 高 CCU)"],
+            ["H100", "H100 (80GB · 极高 CCU)"],
+          ]
+        : [["T4", "T4 (16GB VRAM · Free 锁定)"]];
+      for (const [val, label] of gpuOpts) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = label;
+        gpuSel.appendChild(opt);
+      }
+      $("#deploy-ctx").value = isPro ? "16384" : "8192";
+      $("#deploy-vision").checked = isPro;
+      $("#wrap-high-mem").hidden = !isPro;
+      $("#wrap-pro-idle").hidden = !isPro;
+      $("#free-ram-warning").hidden = isPro;
+      syncQuantDefaultForMode();
+      renderAccountList();
+    }
+  }
+
+  function populateQuantOptions(quants, preferredId = "") {
+    const sel = $("#deploy-quant");
+    if (!sel) return;
+    sel.replaceChildren();
+    const list = Array.isArray(quants) && quants.length > 0
+      ? quants
+      : [
+          { id: "UD-IQ2_XXS", label: "UD-IQ2_XXS (~11GB VRAM · T4 首选)" },
+          { id: "UD-IQ3_XXS", label: "UD-IQ3_XXS (~16GB VRAM · L4 推荐)" },
+        ];
+    for (const q of list) {
+      const opt = document.createElement("option");
+      opt.value = q.id;
+      opt.textContent = q.label || q.id;
+      if (Array.isArray(q.patterns) && q.patterns.length > 0) {
+        opt.dataset.patterns = JSON.stringify(q.patterns);
+      }
+      sel.appendChild(opt);
+    }
+    if (preferredId && list.some((q) => q.id === preferredId)) {
+      sel.value = preferredId;
+    }
+  }
+
+  function syncQuantDefaultForMode() {
+    const presetSel = $("#deploy-model-preset");
+    if (!presetSel) return;
+    const preset = state.modelPresets.find((p) => p.id === presetSel.value);
+    if (preset) {
+      const defQ = state.runtimeMode === "pro" ? preset.default_quant_pro : preset.default_quant_free;
+      populateQuantOptions(preset.quants || [], defQ);
+    }
+  }
+
+  function initModelCatalogUI() {
+    const sel = $("#deploy-model-preset");
+    if (!sel) return;
+    sel.replaceChildren();
+    for (const p of state.modelPresets) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.label;
+      sel.appendChild(opt);
+    }
+    const customOpt = document.createElement("option");
+    customOpt.value = "__custom__";
+    customOpt.textContent = "➕ 自定义 HuggingFace 模型仓库 (粘贴 URL 或 owner/repo)";
+    sel.appendChild(customOpt);
+
+    const savedRepo = String(state.config.default_model_repo || "").toLowerCase();
+    const matched = state.modelPresets.find((p) => p.repo_id.toLowerCase() === savedRepo);
+    if (matched) {
+      sel.value = matched.id;
+      $("#deploy-model-repo").value = matched.repo_id;
+      const defQ = state.runtimeMode === "pro" ? matched.default_quant_pro : matched.default_quant_free;
+      populateQuantOptions(matched.quants || [], defQ);
+    } else if (state.config.default_model_repo) {
+      sel.value = "__custom__";
+      $("#deploy-model-repo").value = state.config.default_model_repo;
+    } else if (state.modelPresets.length > 0) {
+      sel.value = state.modelPresets[0].id;
+      $("#deploy-model-repo").value = state.modelPresets[0].repo_id;
+      syncQuantDefaultForMode();
+    }
+  }
+
+  async function inspectModelRepo(repoOverride = "") {
+    const inputEl = $("#deploy-model-repo");
+    const box = $("#model-inspect-result");
+    const raw = (repoOverride || inputEl.value || "").trim();
+    if (!raw) {
+      toast("请先输入 HuggingFace 模型链接或 owner/repo");
+      return;
+    }
+    if (repoOverride) inputEl.value = repoOverride;
+    box.hidden = false;
+    box.className = "notice-box";
+    box.textContent = `正在探测 HuggingFace 仓库 ${raw} ...`;
+    try {
+      const res = await apiJson("/api/models/inspect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repo: raw }),
+      });
+      const info = res.repo;
+      state.inspectedRepo = info;
+      inputEl.value = info.repo_id;
+      const presetMatch = state.modelPresets.find((p) => p.repo_id.toLowerCase() === info.repo_id.toLowerCase());
+      $("#deploy-model-preset").value = presetMatch ? presetMatch.id : "__custom__";
+
+      box.replaceChildren();
+      if (info.has_gguf) {
+        box.className = "notice-box";
+        const msg = document.createElement("div");
+        const mmNote = info.uses_fallback_mmproj
+          ? ` · 自动复用官方 ${info.mmproj_file} 支持多模态视觉`
+          : (info.mmproj_file ? ` · 自带视觉投影 ${info.mmproj_file}` : " · 纯文本模型");
+        msg.textContent = `✅ 探测成功：${info.repo_id} 共发现 ${info.quants.length} 个 GGUF 量化档位${mmNote}`;
+        box.appendChild(msg);
+        populateQuantOptions(info.quants, info.quants[0]?.id || "");
+        toast(`已加载 ${info.quants.length} 个量化档位`);
+      } else {
+        box.className = "notice-box notice-warn";
+        const warn = document.createElement("div");
+        warn.textContent = info.warning || "该仓库不含 GGUF 文件，请改用对应 GGUF 量化仓。";
+        box.appendChild(warn);
+        if (Array.isArray(info.suggested_gguf_repos) && info.suggested_gguf_repos.length > 0) {
+          const list = document.createElement("div");
+          list.className = "suggest-repo-list";
+          for (const sg of info.suggested_gguf_repos) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn btn-primary btn-xs";
+            btn.textContent = `一键切换：${sg.repo_id}`;
+            btn.addEventListener("click", () => inspectModelRepo(sg.repo_id));
+            list.appendChild(btn);
+          }
+          box.appendChild(list);
+        }
+      }
+    } catch (err) {
+      box.className = "notice-box notice-warn";
+      box.textContent = `❌ 探测失败：${err.message}`;
+    }
+  }
+
+  // ==================== Google Drive & Cloud Document Helpers ====================
+  function syncDriveAccountOptions() {
+    const sel = $("#drive-account-select");
+    if (!sel) return;
+    const prev = state.config.drive_account || sel.value || "auto";
+    sel.replaceChildren();
+    const autoOpt = document.createElement("option");
+    autoOpt.value = "auto";
+    autoOpt.textContent = "自动优选可用账号 (auto)";
+    sel.appendChild(autoOpt);
+    for (const acc of state.accounts || []) {
+      const opt = document.createElement("option");
+      opt.value = acc.account;
+      opt.textContent = `${acc.account} (${String(acc.tier || "free").toUpperCase()})`;
+      sel.appendChild(opt);
+    }
+    sel.value = Array.from(sel.options).some((o) => o.value === prev) ? prev : "auto";
+  }
+
+  function renderDriveStatusUI(st) {
+    state.driveStatus = st;
+    const badge = $("#drive-status-badge");
+    const detail = $("#drive-status-detail");
+    const actBox = $("#drive-action-box");
+    if (!badge || !detail || !actBox) return;
+
+    actBox.hidden = true;
+    actBox.replaceChildren();
+    if (!st) {
+      badge.textContent = "未检测";
+      badge.className = "badge badge-idle";
+      return;
+    }
+    if (st.enabled) {
+      badge.textContent = `已连接 (${st.account})`;
+      badge.className = "badge badge-ready";
+      const quotaTxt = st.storage_total_gb > 0
+        ? `剩余 ${st.storage_free_gb} / ${st.storage_total_gb} GB`
+        : "空间充足";
+      detail.textContent = `✅ 账号 ${st.account} (${st.email || "-"}) · 目录 ${st.root_folder}/Docs & ParsedCache · ${quotaTxt}`;
+    } else {
+      badge.textContent = st.drive_enabled_setting === false ? "已暂停" : "需授权/启用";
+      badge.className = "badge badge-idle";
+      detail.textContent = st.reason || "Google Drive 暂不可用";
+      if (st.action_required && st.action_required.url) {
+        actBox.hidden = false;
+        const p = document.createElement("div");
+        p.textContent = st.action_required.message || "需要在浏览器中完成一次前置授权。";
+        const row = document.createElement("div");
+        row.className = "btn-row";
+        row.style.marginTop = "6px";
+        const link = document.createElement("a");
+        link.href = st.action_required.url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.className = "btn btn-primary btn-xs";
+        link.textContent = st.action_required.button_label || "打开浏览器完成设置";
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "btn btn-ghost btn-xs";
+        retryBtn.textContent = "我已完成，重新检测";
+        retryBtn.addEventListener("click", () => checkDriveStatus(true));
+        row.append(link, retryBtn);
+        actBox.append(p, row);
+      }
+    }
+  }
+
+  async function checkDriveStatus(autoEnable = false) {
+    try {
+      const st = await apiJson(`/api/drive/status?auto_enable=${autoEnable ? "true" : "false"}`);
+      renderDriveStatusUI(st);
+      return st;
+    } catch (err) {
+      renderDriveStatusUI({ enabled: false, reason: err.message });
+      return null;
+    }
+  }
+
+  function renderPendingDocChips() {
+    const strip = $("#chat-doc-attachments");
+    if (!strip) return;
+    strip.replaceChildren();
+    strip.hidden = state.pendingDocs.length === 0;
+    state.pendingDocs.forEach((doc, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "doc-chip";
+      const scanNote = Array.isArray(doc.scanned_pages) && doc.scanned_pages.length > 0 ? " · 含扫描页" : "";
+      const txt = document.createElement("span");
+      txt.textContent = `📄 ${doc.name} (${doc.page_count || 1}页/表${scanNote})`;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.textContent = "×";
+      rm.title = "移除文档附件";
+      rm.addEventListener("click", () => {
+        state.pendingDocs.splice(idx, 1);
+        renderPendingDocChips();
+      });
+      chip.append(txt, rm);
+      strip.appendChild(chip);
+    });
+  }
+
+  function attachDocToChat(doc) {
+    if (!doc || !doc.doc_id) return;
+    if (!state.pendingDocs.some((d) => d.doc_id === doc.doc_id)) {
+      if (state.pendingDocs.length >= 4) {
+        toast("单条消息最多附加 4 份文档");
+        return;
+      }
+      state.pendingDocs.push(doc);
+      renderPendingDocChips();
+    }
+  }
+
+  async function refreshParsedDocs() {
+    const host = $("#agent-docs-list");
+    if (!host) return;
+    try {
+      const res = await apiJson("/api/docs");
+      state.parsedDocs = res.docs || [];
+      host.replaceChildren();
+      if (state.parsedDocs.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "muted-text";
+        empty.textContent = "暂无已解析文档（支持 PDF/Word/Excel/PPT）";
+        host.appendChild(empty);
+        return;
+      }
+      for (const d of state.parsedDocs) {
+        const row = document.createElement("div");
+        row.className = "sandbox-file-row";
+        const info = document.createElement("span");
+        info.title = `${d.doc_id} · ${d.parser || d.kind}`;
+        info.textContent = `${d.name} (${d.page_count || 1})`;
+        const acts = document.createElement("span");
+        acts.className = "toolbar-actions";
+        const attBtn = document.createElement("button");
+        attBtn.type = "button";
+        attBtn.className = "btn btn-ghost btn-xs";
+        attBtn.textContent = "+对话";
+        attBtn.addEventListener("click", () => {
+          attachDocToChat(d);
+          toast(`已附加到对话：${d.name}`);
+        });
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger-ghost btn-xs";
+        delBtn.textContent = "删";
+        delBtn.addEventListener("click", async () => {
+          await apiJson(`/api/docs/${encodeURIComponent(d.doc_id)}`, { method: "DELETE" });
+          state.pendingDocs = state.pendingDocs.filter((x) => x.doc_id !== d.doc_id);
+          renderPendingDocChips();
+          refreshParsedDocs();
+        });
+        acts.append(attBtn, delBtn);
+        row.append(info, acts);
+        host.appendChild(row);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function isDocFile(file) {
+    if (!file) return false;
+    return /\.(pdf|docx?|xlsx?|xlsm|pptx?|csv|txt|md|json|ya?ml|xml|html?|py|js|ts|log)$/i.test(file.name || "");
+  }
+
+  async function handleDocumentFile(file, attachChat = true) {
+    if (!file) return;
+    const hint = $("#media-hint");
+    if (hint) hint.textContent = `正在解析文档 ${file.name}（Colab/Drive 零显存引擎）...`;
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await apiJson("/api/docs/upload?save_to_drive=true", { method: "POST", body: fd });
+      const doc = res.doc;
+      if (attachChat && doc) attachDocToChat(doc);
+      refreshParsedDocs();
+      const cacheNote = res.cache_hit ? "（命中 Drive 缓存）" : "";
+      if (hint) hint.textContent = `已解析 ${doc.name}${cacheNote}`;
+      toast(`文档解析完成：${doc.name}（${doc.page_count || 1} 页/片段）`);
+    } catch (err) {
+      if (hint) hint.textContent = "";
+      toast(`文档解析失败：${err.message}`);
+    }
+  }
+
+  async function loadDriveFilesInModal() {
+    const listEl = $("#drive-file-list");
+    const statusEl = $("#drive-modal-status");
+    const acctEl = $("#drive-modal-acct");
+    if (!listEl || !statusEl) return;
+    statusEl.textContent = "正在从 Google Drive 拉取文件列表...";
+    listEl.replaceChildren();
+    try {
+      const incAll = $("#drive-include-all")?.checked ? "true" : "false";
+      const q = encodeURIComponent(($("#drive-search-input")?.value || "").trim());
+      const res = await apiJson(`/api/drive/files?include_my_drive=${incAll}&q=${q}`);
+      if (acctEl) acctEl.textContent = `${res.account} (${res.email || ""})`;
+      const files = res.files || [];
+      statusEl.textContent = files.length > 0 ? `共找到 ${files.length} 个文件` : "当前目录暂无文件，可点击右上角「⬆️ 上传到 Drive」或勾选「搜索整个 My Drive」。";
+      for (const f of files) {
+        const row = document.createElement("div");
+        row.className = "drive-file-row";
+        const meta = document.createElement("div");
+        meta.className = "drive-file-meta";
+        const name = document.createElement("strong");
+        name.textContent = f.name;
+        const sub = document.createElement("span");
+        sub.className = "muted-text";
+        const sz = f.size > 0 ? `${(f.size / 1024).toFixed(1)} KB` : (f.is_google_native ? "Google 在线文档" : "-");
+        sub.textContent = `${sz} · ${(f.modifiedTime || "").slice(0, 16).replace("T", " ")}`;
+        meta.append(name, sub);
+
+        const acts = document.createElement("div");
+        acts.className = "toolbar-actions";
+        const parseBtn = document.createElement("button");
+        parseBtn.type = "button";
+        parseBtn.className = "btn btn-primary btn-xs";
+        parseBtn.textContent = "⚡ 解析并附加";
+        parseBtn.addEventListener("click", async () => {
+          parseBtn.disabled = true;
+          parseBtn.textContent = "解析中...";
+          try {
+            const resIng = await apiJson("/api/docs/ingest-drive", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                file_id: f.id,
+                name: f.name,
+                mime_type: f.mimeType,
+                md5: f.md5Checksum || "",
+              }),
+            });
+            attachDocToChat(resIng.doc);
+            refreshParsedDocs();
+            toast(`已解析 Drive 文档：${f.name}${resIng.cache_hit ? "（缓存秒中）" : ""}`);
+            $("#drive-dialog")?.close();
+          } catch (err) {
+            toast(`解析失败：${err.message}`);
+          } finally {
+            parseBtn.disabled = false;
+            parseBtn.textContent = "⚡ 解析并附加";
+          }
+        });
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger-ghost btn-xs";
+        delBtn.textContent = "删除";
+        delBtn.addEventListener("click", async () => {
+          const ok = await confirmAction("移入 Drive 回收站", `确定将 Google Drive 中的「${f.name}」移入回收站吗？`);
+          if (!ok) return;
+          try {
+            await apiJson(`/api/drive/files/${encodeURIComponent(f.id)}`, { method: "DELETE" });
+            toast(`已移入回收站：${f.name}`);
+            loadDriveFilesInModal();
+          } catch (err) {
+            toast(`删除失败：${err.message}`);
+          }
+        });
+        acts.append(parseBtn, delBtn);
+        row.append(meta, acts);
+        listEl.appendChild(row);
+      }
+    } catch (err) {
+      statusEl.textContent = `❌ ${err.message}`;
+    }
+  }
+
+  function openDriveDialog() {
+    const dlg = $("#drive-dialog");
+    if (!dlg) return;
+    dlg.showModal();
+    loadDriveFilesInModal();
+  }
+
+  function renderAccountList() {
+    const host = $("#account-list");
+    host.replaceChildren();
+    const targetTier = state.runtimeMode === "pro" ? "pro" : "free";
+    const filtered = state.accounts.filter((a) => (a.tier || "free").toLowerCase() === targetTier);
+
+    if (filtered.length === 0) {
+      const box = document.createElement("div");
+      box.className = "notice-box";
+      box.textContent = `当前未找到 ${targetTier.toUpperCase()} 级别账号。请点击右上角「+ 绑定 Google 账号」或刷新账号列表。`;
+      host.appendChild(box);
+      return;
+    }
+
+    for (const acc of filtered) {
+      const row = document.createElement("div");
+      row.className = "account-item";
+
+      const left = document.createElement("label");
+      left.className = "account-left";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.name = "deploy-account";
+      cb.value = acc.account;
+      cb.checked = true;
+      const nameEl = document.createElement("strong");
+      nameEl.textContent = acc.account;
+      const tierBadge = document.createElement("span");
+      tierBadge.className = `badge ${targetTier === "pro" ? "badge-pro" : "badge-free"}`;
+      const ccuTxt = acc.ccu_balance != null ? ` · ${Number(acc.ccu_balance).toFixed(1)} CCU` : "";
+      tierBadge.textContent = `${targetTier.toUpperCase()}${ccuTxt}`;
+      left.append(cb, nameEl, tierBadge);
+
+      const right = document.createElement("div");
+      right.className = "toolbar-actions";
+      const activeCount = Array.isArray(acc.active_runtimes) ? acc.active_runtimes.length : 0;
+      if (activeCount > 0) {
+        const runSpan = document.createElement("span");
+        runSpan.className = "badge badge-busy";
+        runSpan.textContent = `${activeCount} 运行中`;
+        const stopBtn = document.createElement("button");
+        stopBtn.type = "button";
+        stopBtn.className = "btn btn-danger-ghost btn-xs";
+        stopBtn.textContent = "释放";
+        stopBtn.addEventListener("click", async () => {
+          const ok = await confirmAction("释放 Colab 运行时", `确定停止账号 ${acc.account} 上的所有运行实例？`);
+          if (!ok) return;
+          try {
+            await apiJson("/api/runtimes/stop", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ account: acc.account, stop_all_for_account: true }),
+            });
+            toast(`已释放 ${acc.account} 运行时`);
+            refreshAccounts(true);
+          } catch (err) {
+            toast(`释放失败: ${err.message}`);
+          }
+        });
+        right.append(runSpan, stopBtn);
+      } else {
+        const idleSpan = document.createElement("span");
+        idleSpan.className = "muted-text";
+        idleSpan.textContent = "空闲";
+        right.appendChild(idleSpan);
+      }
+
+      row.append(left, right);
+      host.appendChild(row);
+    }
+  }
+
+  function updateRuntimeUI(rt) {
+    if (!rt) return;
+    state.runtime = rt;
+    const badge = $("#status-badge");
+    const hwBadge = $("#hw-badge");
+    const stageBadge = $("#telemetry-stage");
+
+    if (rt.ready) {
+      badge.textContent = `● 在线 (${rt.mode.toUpperCase()})`;
+      badge.className = "badge badge-ready";
+      stageBadge.textContent = "运行中";
+      stageBadge.className = "badge badge-ready";
+      hwBadge.hidden = false;
+      hwBadge.textContent = `${rt.gpu_name || rt.gpu} · ${rt.quant} · ${rt.transport}`;
+    } else if (["provisioning", "uploading", "downloading_engine", "downloading_model", "starting_server", "loading_model", "warming_up", "starting_tunnel"].includes(rt.stage)) {
+      badge.textContent = "◐ 部署中...";
+      badge.className = "badge badge-busy";
+      stageBadge.textContent = rt.stage;
+      stageBadge.className = "badge badge-busy";
+      hwBadge.hidden = true;
+    } else if (rt.stage === "failed") {
+      badge.textContent = "✕ 部署失败";
+      badge.className = "badge badge-error";
+      stageBadge.textContent = "失败";
+      stageBadge.className = "badge badge-error";
+      hwBadge.hidden = true;
+    } else {
+      badge.textContent = "未连接算力";
+      badge.className = "badge badge-idle";
+      stageBadge.textContent = "待机";
+      stageBadge.className = "badge badge-idle";
+      hwBadge.hidden = true;
+    }
+
+    $("#telemetry-message").textContent = rt.message || rt.plain_stage || "";
+
+    const vUsed = Number(rt.vram_used_mb || 0);
+    const vTot = Number(rt.vram_total_mb || 0);
+    $("#vram-text").textContent = `${vUsed} / ${vTot} MiB`;
+    $("#vram-fill").style.width = vTot > 0 ? `${Math.min(100, Math.round((vUsed / vTot) * 100))}%` : "0%";
+
+    const rUsed = Number(rt.ram_used_gb || 0);
+    const rTot = Number(rt.ram_total_gb || 0);
+    $("#ram-text").textContent = `${rUsed.toFixed(1)} / ${rTot.toFixed(1)} GB`;
+    $("#ram-fill").style.width = rTot > 0 ? `${Math.min(100, Math.round((rUsed / rTot) * 100))}%` : "0%";
+
+    const meta = $("#telemetry-meta");
+    meta.replaceChildren();
+    const pairs = [
+      ["运行模式", rt.mode || "-"],
+      ["传输通道", rt.transport || "-"],
+      ["账号 / 端点", rt.account || rt.base_url || "-"],
+      ["模型别名", rt.model || "qwen4-35b-a3b"],
+      ["多模态视觉", rt.enable_vision ? "已启用" : "仅文本"],
+      ["Pro 自动止费", rt.pro_auto_stop_remaining_sec != null ? `${Math.ceil(rt.pro_auto_stop_remaining_sec / 60)} 分钟后` : "不适用"],
+    ];
+    for (const [k, v] of pairs) {
+      const box = document.createElement("div");
+      box.className = "meta-kv";
+      const kEl = document.createElement("div");
+      kEl.className = "muted-text";
+      kEl.textContent = k;
+      const vEl = document.createElement("strong");
+      vEl.textContent = String(v);
+      box.append(kEl, vEl);
+      meta.appendChild(box);
+    }
+  }
+
+  function hasSelectionInside(box) {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) return false;
+    return box.contains(sel.anchorNode) || box.contains(sel.focusNode);
+  }
+
+  function isNearBottom(box, threshold = 40) {
+    return box.scrollHeight - box.scrollTop - box.clientHeight < threshold;
+  }
+
+  function appendRuntimeLogs(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    const box = $("#runtime-log-box");
+    const nearBottom = isNearBottom(box, 36);
+
+    for (const item of entries) {
+      state.logEntries.push(item);
+      const line = document.createElement("div");
+      line.className = `log-line ${item.level || "info"}`;
+      line.dataset.plain = `[${item.ts}] ${item.plain}`;
+      line.dataset.raw = `[${item.ts}] ${item.raw}`;
+      line.textContent = state.logMode === "plain" ? line.dataset.plain : line.dataset.raw;
+      box.appendChild(line);
+    }
+    while (state.logEntries.length > 600) {
+      state.logEntries.shift();
+      if (box.firstElementChild) box.firstElementChild.remove();
+    }
+    if (!state.logPaused && nearBottom && !hasSelectionInside(box)) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  async function pollRuntimeAndLogs() {
+    try {
+      const [stRes, logRes] = await Promise.all([
+        apiJson("/api/runtime/status"),
+        apiJson(`/api/runtime/logs?since=${state.logSeq}`),
+      ]);
+      if (stRes.status) updateRuntimeUI(stRes.status);
+      if (logRes.last_seq > state.logSeq) {
+        state.logSeq = logRes.last_seq;
+        appendRuntimeLogs(logRes.logs || []);
+      }
+    } catch {
+      // ignore transient poll errors
+    }
+  }
+
+  async function refreshAccounts(refreshRemote = false) {
+    try {
+      const res = await apiJson(`/api/accounts?refresh=${refreshRemote ? "true" : "false"}`);
+      state.accounts = res.accounts || [];
+      renderAccountList();
+      syncDriveAccountOptions();
+    } catch (err) {
+      const host = $("#account-list");
+      host.replaceChildren();
+      const box = document.createElement("div");
+      box.className = "notice-box";
+      box.textContent = `Colab Bridge 暂不可用：${err.message}（你仍可切换「本地 / 云端直连」模式）`;
+      host.appendChild(box);
+    }
+  }
+
+  // ==================== Chat Studio ====================
+  async function loadChats() {
+    const res = await apiJson("/api/chats");
+    state.chats = res.chats || [];
+    if (state.chats.length === 0) {
+      const created = await apiJson("/api/chats", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      state.chats = [created.chat];
+      state.activeChatId = created.chat.id;
+    } else if (!state.activeChatId || !state.chats.some((c) => c.id === state.activeChatId)) {
+      state.activeChatId = state.chats[0].id;
+    }
+    renderChatList();
+    await loadActiveChat();
+  }
+
+  function renderChatList() {
+    const host = $("#chat-list");
+    host.replaceChildren();
+    for (const c of state.chats) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `chat-item ${c.id === state.activeChatId ? "active" : ""}`;
+      const title = document.createElement("div");
+      title.className = "chat-item-title";
+      title.textContent = c.title || "未命名对话";
+      const meta = document.createElement("div");
+      meta.className = "chat-item-meta";
+      meta.textContent = `${c.message_count || 0} 条消息`;
+      btn.append(title, meta);
+      btn.addEventListener("click", () => {
+        if (state.chatAbort) {
+          state.chatAbort.abort();
+        }
+        state.activeChatId = c.id;
+        renderChatList();
+        loadActiveChat();
+      });
+      host.appendChild(btn);
+    }
+  }
+
+  function createMessageNode(role, content, meta = null) {
+    const row = document.createElement("div");
+    row.className = `msg-row ${role}`;
+    const lbl = document.createElement("div");
+    lbl.className = "msg-role";
+    lbl.textContent = role === "user" ? "👤 你" : "🤖 Qwen4-35B-A3B";
+
+    const bubble = document.createElement("div");
+    bubble.className = "msg-bubble";
+
+    if (Array.isArray(content)) {
+      const imgWrap = document.createElement("div");
+      imgWrap.className = "msg-images";
+      const texts = [];
+      for (const part of content) {
+        if (part.type === "image_url" && part.image_url?.url) {
+          const img = document.createElement("img");
+          img.src = part.image_url.url;
+          img.alt = "附件图片";
+          imgWrap.appendChild(img);
+        } else if (part.type === "text") {
+          texts.push(part.text || "");
+        }
+      }
+      if (imgWrap.childElementCount > 0) bubble.appendChild(imgWrap);
+      const txtBox = document.createElement("div");
+      if (role === "user") txtBox.textContent = texts.join("\n");
+      else renderMarkdownInto(txtBox, texts.join("\n"), meta?.reasoning || "");
+      bubble.appendChild(txtBox);
+    } else if (role === "user") {
+      bubble.style.whiteSpace = "pre-wrap";
+      bubble.textContent = String(content || "");
+    } else {
+      renderMarkdownInto(bubble, String(content || ""), meta?.reasoning || "");
+    }
+
+    row.append(lbl, bubble);
+    if (meta && meta.aborted) {
+      const ab = document.createElement("div");
+      ab.className = "muted-text";
+      ab.textContent = "⏹ 已中止生成（已保留部分输出）";
+      row.appendChild(ab);
+    }
+    if (meta && meta.timings && meta.timings.predicted_per_second) {
+      const sp = document.createElement("div");
+      sp.className = "muted-text";
+      sp.textContent = `Prefill ${Number(meta.timings.prompt_per_second || 0).toFixed(1)} tok/s · Decode ${Number(meta.timings.predicted_per_second).toFixed(1)} tok/s`;
+      row.appendChild(sp);
+    }
+    return { row, bubble };
+  }
+
+  async function loadActiveChat() {
+    if (!state.activeChatId) return;
+    const res = await apiJson(`/api/chats/${encodeURIComponent(state.activeChatId)}`);
+    const chat = res.chat;
+    $("#active-chat-title").textContent = chat.title || "新对话";
+    $("#chat-system-prompt").value = chat.system_prompt || "";
+
+    const msgBox = $("#chat-messages");
+    msgBox.replaceChildren();
+    if (!chat.messages || chat.messages.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      const h2 = document.createElement("h2");
+      h2.textContent = "开始与 Qwen4-35B-A3B 对话";
+      const p = document.createElement("p");
+      p.textContent = "支持文本流式推理、图片视觉理解、以及短视频自动关键帧分析。";
+      empty.append(h2, p);
+      msgBox.appendChild(empty);
+      return;
+    }
+    for (const m of chat.messages) {
+      msgBox.appendChild(createMessageNode(m.role, m.content, m.meta).row);
+    }
+    msgBox.scrollTop = msgBox.scrollHeight;
+  }
+
+  function renderPendingAttachments() {
+    const strip = $("#chat-attachments");
+    strip.replaceChildren();
+    strip.hidden = state.pendingImages.length === 0;
+    state.pendingImages.forEach((url, idx) => {
+      const box = document.createElement("div");
+      box.className = "att-thumb";
+      const img = document.createElement("img");
+      img.src = url;
+      img.alt = `待发送图片 ${idx + 1}`;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "att-remove";
+      rm.textContent = "×";
+      rm.addEventListener("click", () => {
+        state.pendingImages.splice(idx, 1);
+        renderPendingAttachments();
+      });
+      box.append(img, rm);
+      strip.appendChild(box);
+    });
+  }
+
+  function safeParseSseData(rawLine) {
+    const ln = String(rawLine || "").trim();
+    if (!ln.startsWith("data:")) return null;
+    const raw = ln.slice(5).trim();
+    if (!raw || raw === "[DONE]") return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function isImageFile(file) {
+    if (!file) return false;
+    if (file.type && file.type.startsWith("image/")) return true;
+    return /\.(png|jpe?g|webp|gif)$/i.test(file.name || "");
+  }
+
+  function isVideoFile(file) {
+    if (!file) return false;
+    if (file.type && file.type.startsWith("video/")) return true;
+    return /\.(mp4|mov|webm|mkv|avi)$/i.test(file.name || "");
+  }
+
+  function addImageFile(file, quietCap = false) {
+    if (!isImageFile(file)) return false;
+    if (state.pendingImages.length >= 8) {
+      if (!quietCap) toast("单条消息最多附加 8 张图片");
+      return false;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string" && state.pendingImages.length < 8) {
+        state.pendingImages.push(reader.result);
+        renderPendingAttachments();
+      }
+    };
+    reader.readAsDataURL(file);
+    return true;
+  }
+
+  async function handleVideoFile(file) {
+    if (!file) return;
+    $("#media-hint").textContent = "正在通过 FFmpeg 抽取视频关键帧...";
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await apiJson("/api/media/extract-video-frames?max_frames=4", { method: "POST", body: fd });
+      for (const fr of res.frames || []) {
+        if (fr.data_url && state.pendingImages.length < 8) state.pendingImages.push(fr.data_url);
+      }
+      renderPendingAttachments();
+      $("#media-hint").textContent = `已抽取 ${(res.frames || []).length} 帧关键帧`;
+    } catch (err) {
+      $("#media-hint").textContent = "";
+      toast(`抽帧失败：${err.message}`);
+    }
+  }
+
+  async function handleDroppedChatFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+    let handled = 0;
+    let skipped = 0;
+    let hitCap = false;
+    for (const file of files) {
+      if (isImageFile(file)) {
+        if (addImageFile(file, true)) handled += 1;
+        else hitCap = true;
+      } else if (isVideoFile(file)) {
+        handled += 1;
+        await handleVideoFile(file);
+      } else if (isDocFile(file)) {
+        handled += 1;
+        await handleDocumentFile(file, true);
+      } else {
+        skipped += 1;
+      }
+    }
+    if (hitCap) {
+      toast("单条消息最多附加 8 张图片，超出部分已忽略");
+    }
+    if (handled === 0 && !hitCap) {
+      toast("仅支持拖入图片、短视频或 PDF/Word/Excel/PPT/文本文件");
+    } else if (skipped > 0) {
+      toast(`已忽略 ${skipped} 个暂不支持的文件`);
+    }
+  }
+
+  function extractFilenameFromDisposition(disposition, fallbackName) {
+    const raw = String(disposition || "");
+    const starMatch = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(raw);
+    if (starMatch && starMatch[1]) {
+      try {
+        return decodeURIComponent(starMatch[1].trim());
+      } catch {
+        // fall through to ASCII filename
+      }
+    }
+    const basicMatch = /filename\s*=\s*"([^"]+)"/i.exec(raw) || /filename\s*=\s*([^;\r\n]+)/i.exec(raw);
+    if (basicMatch && basicMatch[1]) {
+      return basicMatch[1].trim();
+    }
+    return fallbackName;
+  }
+
+  async function triggerChatExport(fmt) {
+    if (!state.activeChatId) return;
+    const ext = fmt === "json" ? "json" : "md";
+    const url = `/api/chats/${encodeURIComponent(state.activeChatId)}/export?fmt=${encodeURIComponent(ext)}`;
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.detail || `HTTP ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      const filename = extractFilenameFromDisposition(
+        resp.headers.get("content-disposition"),
+        `${state.activeChatId}.${ext}`,
+      );
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = filename;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+      toast(`已导出 ${ext.toUpperCase()}：${filename}`);
+    } catch (err) {
+      toast(`导出失败：${err.message}`);
+    }
+  }
+
+  async function sendChatMessage(ev) {
+    ev.preventDefault();
+    if (state.chatAbort) return;
+    const inputEl = $("#chat-input");
+    const text = inputEl.value.trim();
+    const images = [...state.pendingImages];
+    const docs = [...state.pendingDocs];
+    const docIds = docs.map((d) => d.doc_id);
+    if (!text && images.length === 0 && docIds.length === 0) return;
+
+    if (!state.activeChatId) await loadChats();
+    const msgBox = $("#chat-messages");
+    const empty = msgBox.querySelector(".empty-state");
+    if (empty) empty.remove();
+
+    const docLabel = docs.length > 0 ? `[📎 附件文档: ${docs.map((d) => d.name).join(", ")}]\n` : "";
+    const displayText = (docLabel + text).trim();
+    const userContent = images.length > 0
+      ? [
+          ...(displayText ? [{ type: "text", text: displayText }] : []),
+          ...images.map((url) => ({ type: "image_url", image_url: { url } })),
+        ]
+      : displayText;
+    msgBox.appendChild(createMessageNode("user", userContent).row);
+
+    const { row: aRow, bubble: aBubble } = createMessageNode("assistant", "思考中...");
+    msgBox.appendChild(aRow);
+    msgBox.scrollTop = msgBox.scrollHeight;
+
+    inputEl.value = "";
+    state.pendingImages = [];
+    state.pendingDocs = [];
+    renderPendingAttachments();
+    renderPendingDocChips();
+
+    const ctrl = new AbortController();
+    state.chatAbort = ctrl;
+    $("#btn-send-chat").hidden = true;
+    $("#btn-stop-chat").hidden = false;
+
+    let accText = "";
+    let accReasoning = "";
+    try {
+      const resp = await fetch(`/api/chats/${encodeURIComponent(state.activeChatId)}/stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          text,
+          images,
+          doc_ids: docIds,
+          system_prompt: $("#chat-system-prompt").value,
+          temperature: Number($("#chat-temp").value || 0.7),
+          max_tokens: Number($("#chat-max-tokens").value || 2048),
+        }),
+      });
+      if (!resp.ok || !resp.body) {
+        const errObj = await resp.json().catch(() => ({}));
+        throw new Error(errObj.detail || `HTTP ${resp.status}`);
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      const handleSseLine = (rawLine) => {
+        const payload = safeParseSseData(rawLine);
+        if (!payload) return;
+        const shouldScroll = isNearBottom(msgBox, 48) && !hasSelectionInside(msgBox);
+        if (payload.type === "reasoning") {
+          accReasoning += payload.delta || "";
+          renderMarkdownInto(aBubble, accText, accReasoning);
+          if (shouldScroll) msgBox.scrollTop = msgBox.scrollHeight;
+        } else if (payload.type === "delta") {
+          accText += payload.delta || "";
+          renderMarkdownInto(aBubble, accText, accReasoning);
+          if (shouldScroll) msgBox.scrollTop = msgBox.scrollHeight;
+        } else if (payload.type === "error") {
+          throw new Error(payload.error || "流式推理异常");
+        } else if (payload.type === "done" && payload.meta?.timings?.predicted_per_second) {
+          $("#chat-speed-badge").textContent = `${Number(payload.meta.timings.predicted_per_second).toFixed(1)} tok/s`;
+        }
+      };
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          buf += decoder.decode();
+          break;
+        }
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const rawLine of lines) handleSseLine(rawLine);
+      }
+      if (buf.trim()) {
+        for (const rawLine of buf.split("\n")) handleSseLine(rawLine);
+      }
+      const listRes = await apiJson("/api/chats");
+      state.chats = listRes.chats || [];
+      renderChatList();
+      const activeMeta = state.chats.find((c) => c.id === state.activeChatId);
+      if (activeMeta) $("#active-chat-title").textContent = activeMeta.title;
+    } catch (err) {
+      if (err.name === "AbortError") {
+        const hasPartial = Boolean(accText || accReasoning);
+        if (!hasPartial) {
+          aBubble.textContent = "⏹ 已中止生成";
+          toast("已中止生成");
+        } else {
+          toast("已中止生成（已保留当前输出）");
+          const abNote = document.createElement("div");
+          abNote.className = "muted-text";
+          abNote.textContent = "⏹ 已中止生成（已保留部分输出）";
+          aRow.appendChild(abNote);
+        }
+        setTimeout(() => {
+          apiJson("/api/chats")
+            .then((listRes) => {
+              state.chats = listRes.chats || [];
+              renderChatList();
+              const activeMeta = state.chats.find((c) => c.id === state.activeChatId);
+              if (activeMeta) $("#active-chat-title").textContent = activeMeta.title;
+            })
+            .catch(() => {});
+        }, 250);
+      } else {
+        aBubble.textContent = `❌ ${err.message}`;
+      }
+    } finally {
+      state.chatAbort = null;
+      $("#btn-send-chat").hidden = false;
+      $("#btn-stop-chat").hidden = true;
+    }
+  }
+
+  // ==================== Agent Workbench ====================
+  async function loadAgentTools() {
+    const res = await apiJson("/api/agent/tools");
+    state.agentTools = res.tools || [];
+    const host = $("#agent-tools-list");
+    host.replaceChildren();
+    for (const t of state.agentTools) {
+      const label = document.createElement("label");
+      label.className = "tool-toggle";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.name = "agent-tool";
+      cb.value = t.name;
+      cb.checked = t.default_enabled !== false;
+      const info = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = `${t.label} (${t.name})`;
+      const desc = document.createElement("div");
+      desc.className = "muted-text";
+      desc.textContent = t.description;
+      info.append(title, desc);
+      label.append(cb, info);
+      host.appendChild(label);
+    }
+  }
+
+  async function refreshSandboxFiles() {
+    try {
+      const res = await apiJson("/api/agent/sandbox");
+      const host = $("#sandbox-file-list");
+      host.replaceChildren();
+      const files = res.result?.files || [];
+      if (files.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "muted-text";
+        empty.textContent = "沙箱暂无文件（可上传文本或让 Agent 写入笔记）";
+        host.appendChild(empty);
+        return;
+      }
+      for (const f of files) {
+        const row = document.createElement("div");
+        row.className = "sandbox-file-row";
+        const name = document.createElement("span");
+        name.textContent = f.path;
+        const size = document.createElement("span");
+        size.className = "muted-text";
+        size.textContent = `${f.size_bytes} B`;
+        row.append(name, size);
+        host.appendChild(row);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function appendAgentCard(cls, title, bodyText, isMarkdown = false) {
+    const host = $("#agent-timeline");
+    const shouldScroll = isNearBottom(host, 48) && !hasSelectionInside(host);
+    const empty = host.querySelector(".empty-state");
+    if (empty) empty.remove();
+    const card = document.createElement("div");
+    card.className = `panel-card step-card ${cls}`;
+    const head = document.createElement("strong");
+    head.textContent = title;
+    card.appendChild(head);
+    if (isMarkdown) {
+      const mdBox = document.createElement("div");
+      renderMarkdownInto(mdBox, bodyText);
+      card.appendChild(mdBox);
+    } else {
+      const pre = document.createElement("pre");
+      pre.className = "step-pre";
+      pre.textContent = bodyText;
+      card.appendChild(pre);
+    }
+    host.appendChild(card);
+    if (shouldScroll) host.scrollTop = host.scrollHeight;
+  }
+
+  async function runAgentTask() {
+    if (state.agentRunning) return;
+    const task = $("#agent-task-input").value.trim();
+    if (!task) {
+      toast("请先输入 Agent 任务指令");
+      return;
+    }
+    const enabledTools = $$('input[name="agent-tool"]:checked').map((el) => el.value);
+    const ctrl = new AbortController();
+    const runId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `agent_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
+    state.agentRunning = true;
+    state.agentAbort = ctrl;
+    state.agentRunId = runId;
+    $("#btn-run-agent").disabled = true;
+    $("#btn-stop-agent").hidden = false;
+    appendAgentCard("", `🎯 任务开始（已启用 ${enabledTools.length} 个工具）`, task);
+
+    let sawCancelled = false;
+    try {
+      const resp = await fetch("/api/agent/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          run_id: runId,
+          task,
+          enabled_tools: enabledTools,
+          max_steps: Number($("#agent-max-steps").value || 6),
+          temperature: Number($("#agent-temp").value || 0.4),
+        }),
+      });
+      if (!resp.ok || !resp.body) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.detail || `HTTP ${resp.status}`);
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      const handleAgentLine = (rawLine) => {
+        const ev = safeParseSseData(rawLine);
+        if (!ev) return;
+        if (ev.type === "agent_start" && ev.run_id) {
+          state.agentRunId = ev.run_id;
+        } else if (ev.type === "thought") {
+          appendAgentCard("", `💭 第 ${ev.step} 步思考`, ev.content || "");
+        } else if (ev.type === "tool_call") {
+          appendAgentCard("tool", `🛠️ 第 ${ev.step} 步调用工具：${ev.name}`, JSON.stringify(ev.arguments || {}, null, 2));
+        } else if (ev.type === "tool_result") {
+          appendAgentCard("result", `📦 工具返回：${ev.name}`, JSON.stringify(ev.output || {}, null, 2));
+          refreshSandboxFiles();
+        } else if (ev.type === "final_answer") {
+          appendAgentCard("answer", "✅ Agent 最终结论", ev.content || "", true);
+        } else if (ev.type === "cancelled") {
+          sawCancelled = true;
+          appendAgentCard("error", "⏹ 已中止执行", ev.message || "用户手动停止了本次 Agent 任务。");
+          toast("已停止 Agent 执行");
+        } else if (ev.type === "error") {
+          appendAgentCard("error", "❌ 执行出错", ev.error || "未知错误");
+        }
+      };
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          buf += decoder.decode();
+          break;
+        }
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const rawLine of lines) handleAgentLine(rawLine);
+      }
+      if (buf.trim()) {
+        for (const rawLine of buf.split("\n")) handleAgentLine(rawLine);
+      }
+    } catch (err) {
+      if (err.name === "AbortError") {
+        if (!sawCancelled) {
+          appendAgentCard("error", "⏹ 已中止执行", "用户手动停止了本次 Agent 任务。");
+          toast("已停止 Agent 执行");
+        }
+      } else {
+        appendAgentCard("error", "❌ 请求失败", err.message);
+      }
+    } finally {
+      state.agentRunning = false;
+      state.agentAbort = null;
+      state.agentRunId = null;
+      $("#btn-run-agent").disabled = false;
+      $("#btn-stop-agent").hidden = true;
+    }
+  }
+
+  // ==================== API Gateway Snippets ====================
+  function renderSnippets() {
+    const oai = state.config.openai_base_url;
+    const oll = state.config.ollama_base_url;
+    const key = state.config.gateway_api_key || "not-needed";
+    $("#gw-openai-url").textContent = oai;
+    $("#gw-ollama-url").textContent = oll;
+    $("#gw-api-key").value = state.config.gateway_api_key || "";
+
+    const snippets = [
+      {
+        title: "Python OpenAI SDK（对话 & Agent）",
+        code: `from openai import OpenAI\n\nclient = OpenAI(base_url="${oai}", api_key="${key}")\nresp = client.chat.completions.create(\n    model="qwen4-35b-a3b",  # 改为 qwen4-35b-a3b-agent 可直接触发工具 Agent\n    messages=[{"role": "user", "content": "用三句话介绍 Qwen4-35B-A3B"}],\n)\nprint(resp.choices[0].message.content)`,
+      },
+      {
+        title: "cURL (OpenAI 兼容流式)",
+        code: `curl ${oai}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${key}" \\\n  -d '{"model":"qwen4-35b-a3b","stream":true,"messages":[{"role":"user","content":"你好"}]}'`,
+      },
+      {
+        title: "Ollama 原生 API（兼容 Open WebUI / Continue）",
+        code: `# 探测模型列表\ncurl ${oll}/api/tags\n\n# Ollama Chat 调用\ncurl ${oll}/api/chat -d '{"model":"qwen4-35b-a3b:latest","stream":false,"messages":[{"role":"user","content":"你好"}]}'`,
+      },
+      {
+        title: "Cline / Roo Code / Cherry Studio 填入参数",
+        code: `Provider / API 类型 : OpenAI Compatible (或 Ollama)\nOpenAI Base URL    : ${oai}\nOllama Base URL    : ${oll}\nAPI Key            : ${key}\n普通模型 ID        : qwen4-35b-a3b\n内置 Agent 模型 ID : qwen4-35b-a3b-agent`,
+      },
+    ];
+
+    const host = $("#snippet-grid");
+    host.replaceChildren();
+    for (const s of snippets) {
+      const card = document.createElement("div");
+      card.className = "snippet-card";
+      const head = document.createElement("div");
+      head.className = "snippet-head";
+      const title = document.createElement("span");
+      title.textContent = s.title;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-ghost btn-xs";
+      btn.textContent = "复制";
+      btn.addEventListener("click", () => copyText(s.code, `已复制：${s.title}`));
+      head.append(title, btn);
+      const pre = document.createElement("pre");
+      pre.className = "snippet-code";
+      pre.textContent = s.code;
+      card.append(head, pre);
+      host.appendChild(card);
+    }
+  }
+
+  // ==================== Bind Events & Bootstrap ====================
+  function bindEvents() {
+    for (const btn of $$(".tab-btn")) {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    }
+    for (const btn of $$(".mode-btn")) {
+      btn.addEventListener("click", () => setRuntimeModeUI(btn.dataset.mode));
+    }
+
+    $("#btn-copy-oai-quick").addEventListener("click", () => copyText(state.config.openai_base_url, "已复制 OpenAI /v1 地址"));
+    for (const btn of $$("[data-copy-target]")) {
+      btn.addEventListener("click", () => {
+        const el = document.getElementById(btn.dataset.copyTarget);
+        if (el) copyText(el.textContent.trim(), "已复制网关地址");
+      });
+    }
+
+    // Chat events
+    $("#btn-new-chat").addEventListener("click", async () => {
+      const res = await apiJson("/api/chats", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ system_prompt: $("#chat-system-prompt").value }),
+      });
+      state.activeChatId = res.chat.id;
+      await loadChats();
+    });
+    $("#btn-delete-chat").addEventListener("click", async () => {
+      if (!state.activeChatId) return;
+      const ok = await confirmAction("删除当前会话", "确定永久删除当前对话记录吗？此操作无法撤销。");
+      if (!ok) return;
+      await apiJson(`/api/chats/${encodeURIComponent(state.activeChatId)}`, { method: "DELETE" });
+      state.activeChatId = null;
+      await loadChats();
+      toast("会话已删除");
+    });
+    $("#btn-export-chat").addEventListener("click", () => triggerChatExport("md"));
+    $("#btn-export-chat-json").addEventListener("click", () => triggerChatExport("json"));
+    $("#chat-preset-select").addEventListener("change", (e) => {
+      const found = (state.config.system_presets || []).find((p) => p.id === e.target.value);
+      if (found) $("#chat-system-prompt").value = found.prompt;
+    });
+    $("#chat-form").addEventListener("submit", sendChatMessage);
+    $("#btn-stop-chat").addEventListener("click", () => state.chatAbort?.abort());
+    $("#chat-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        $("#chat-form").requestSubmit();
+      }
+    });
+    $("#chat-input").addEventListener("paste", (e) => {
+      for (const item of e.clipboardData?.items || []) {
+        if (item.type.startsWith("image/")) addImageFile(item.getAsFile());
+      }
+    });
+    $("#chat-img-input").addEventListener("change", (e) => {
+      for (const f of e.target.files || []) addImageFile(f);
+      e.target.value = "";
+    });
+    $("#chat-vid-input").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      await handleVideoFile(file);
+    });
+    $("#chat-doc-input")?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      await handleDocumentFile(file, true);
+    });
+    $("#btn-open-drive-chat")?.addEventListener("click", openDriveDialog);
+    $("#btn-open-drive-agent")?.addEventListener("click", openDriveDialog);
+    $("#btn-open-drive-runtime")?.addEventListener("click", openDriveDialog);
+    $("#btn-refresh-docs")?.addEventListener("click", refreshParsedDocs);
+    $("#agent-doc-upload-input")?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      await handleDocumentFile(file, false);
+    });
+
+    // Model selector & HF repo inspector
+    $("#deploy-model-preset")?.addEventListener("change", (e) => {
+      const pid = e.target.value;
+      const preset = state.modelPresets.find((p) => p.id === pid);
+      const box = $("#model-inspect-result");
+      if (box) box.hidden = true;
+      state.inspectedRepo = null;
+      if (preset) {
+        $("#deploy-model-repo").value = preset.repo_id;
+        const defQ = state.runtimeMode === "pro" ? preset.default_quant_pro : preset.default_quant_free;
+        populateQuantOptions(preset.quants || [], defQ);
+      } else {
+        $("#deploy-model-repo").focus();
+      }
+    });
+    $("#btn-inspect-model")?.addEventListener("click", () => inspectModelRepo());
+    $("#deploy-model-repo")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        inspectModelRepo();
+      }
+    });
+
+    // Drive config & modal controls
+    const saveDriveConfig = async (autoEnable = false) => {
+      try {
+        const res = await apiJson("/api/drive/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            drive_enabled: Boolean($("#drive-enabled-toggle")?.checked),
+            drive_account: $("#drive-account-select")?.value || "auto",
+            drive_root_folder: ($("#drive-root-folder")?.value || "ColabQwen4Studio").trim() || "ColabQwen4Studio",
+            auto_enable: autoEnable,
+          }),
+        });
+        if (res.saved) Object.assign(state.config, res.saved);
+        if (res.status) renderDriveStatusUI(res.status);
+        toast(autoEnable ? "Drive 状态检测完成" : "Drive 配置已保存");
+      } catch (err) {
+        toast(`保存 Drive 配置失败：${err.message}`);
+      }
+    };
+    $("#drive-enabled-toggle")?.addEventListener("change", () => saveDriveConfig(false));
+    $("#drive-account-select")?.addEventListener("change", () => saveDriveConfig(false));
+    $("#btn-check-drive")?.addEventListener("click", () => saveDriveConfig(true));
+    $("#btn-drive-refresh-files")?.addEventListener("click", loadDriveFilesInModal);
+    $("#drive-include-all")?.addEventListener("change", loadDriveFilesInModal);
+    $("#drive-search-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        loadDriveFilesInModal();
+      }
+    });
+    $("#drive-upload-input")?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file);
+      $("#drive-modal-status").textContent = `正在上传 ${file.name} 到 Google Drive...`;
+      try {
+        await apiJson("/api/drive/upload", { method: "POST", body: fd });
+        toast(`已上传至 Google Drive：${file.name}`);
+        loadDriveFilesInModal();
+      } catch (err) {
+        $("#drive-modal-status").textContent = `❌ 上传失败：${err.message}`;
+        toast(`上传失败：${err.message}`);
+      }
+    });
+
+    const hasDraggedFiles = (ev) => Array.from(ev.dataTransfer?.types || []).includes("Files");
+    window.addEventListener("dragover", (e) => {
+      if (hasDraggedFiles(e)) e.preventDefault();
+    });
+    window.addEventListener("drop", (e) => {
+      if (hasDraggedFiles(e)) e.preventDefault();
+    });
+
+    const chatMainEl = $(".chat-main");
+    if (chatMainEl) {
+      let dragDepth = 0;
+      const clearDragState = () => {
+        dragDepth = 0;
+        chatMainEl.classList.remove("drag-over");
+      };
+      chatMainEl.addEventListener("dragenter", (e) => {
+        if (!hasDraggedFiles(e)) return;
+        e.preventDefault();
+        dragDepth += 1;
+        chatMainEl.classList.add("drag-over");
+      });
+      chatMainEl.addEventListener("dragover", (e) => {
+        if (!hasDraggedFiles(e)) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        chatMainEl.classList.add("drag-over");
+      });
+      chatMainEl.addEventListener("dragleave", (e) => {
+        if (!hasDraggedFiles(e)) return;
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0 || !e.relatedTarget || !chatMainEl.contains(e.relatedTarget)) {
+          clearDragState();
+        }
+      });
+      chatMainEl.addEventListener("drop", async (e) => {
+        if (!hasDraggedFiles(e)) return;
+        e.preventDefault();
+        clearDragState();
+        await handleDroppedChatFiles(e.dataTransfer?.files);
+      });
+      window.addEventListener("dragend", clearDragState);
+    }
+
+    // Agent events
+    for (const chip of $$("[data-agent-sample]")) {
+      chip.addEventListener("click", () => {
+        $("#agent-task-input").value = chip.dataset.agentSample;
+      });
+    }
+    $("#btn-run-agent").addEventListener("click", runAgentTask);
+    $("#btn-stop-agent").addEventListener("click", () => {
+      const runId = state.agentRunId;
+      if (runId) {
+        fetch("/api/agent/cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ run_id: runId }),
+        }).catch(() => {});
+      }
+      state.agentAbort?.abort();
+    });
+    $("#btn-clear-agent").addEventListener("click", () => {
+      $("#agent-timeline").replaceChildren();
+    });
+    $("#btn-refresh-sandbox").addEventListener("click", refreshSandboxFiles);
+    $("#btn-open-sandbox").addEventListener("click", () => apiJson("/api/agent/sandbox/open", { method: "POST" }).catch(() => {}));
+    $("#sandbox-upload-input").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file);
+      try {
+        const res = await apiJson("/api/agent/sandbox/upload", { method: "POST", body: fd });
+        toast(`已上传至沙箱：${res.path}`);
+        refreshSandboxFiles();
+      } catch (err) {
+        toast(`上传失败：${err.message}`);
+      }
+    });
+
+    // Runtime deploy & direct events
+    const isRuntimeBusyOrReady = () => {
+      const rt = state.runtime;
+      if (!rt) return false;
+      return Boolean(rt.ready) || ["stopping", "provisioning", "uploading", "downloading_engine", "downloading_model", "starting_server", "loading_model", "warming_up", "starting_tunnel"].includes(rt.stage);
+    };
+
+    $("#btn-refresh-accounts").addEventListener("click", () => refreshAccounts(true));
+    const deployBtn = $("#btn-deploy-colab");
+    deployBtn.addEventListener("click", async () => {
+      if (deployBtn.disabled) return;
+      const selected = $$('input[name="deploy-account"]:checked').map((el) => el.value);
+      if (selected.length === 0) {
+        toast("请至少勾选一个 Colab 账号");
+        return;
+      }
+      const needsReplace = isRuntimeBusyOrReady();
+      if (needsReplace) {
+        const ok = await confirmAction("切换算力部署", "当前已有运行中或部署中的推理后端，确定重新部署吗？");
+        if (!ok) return;
+      }
+      if (state.runtimeMode === "pro") {
+        const gpuName = $("#deploy-gpu").value;
+        const okPro = await confirmAction(
+          "确认启动 Colab Pro 付费算力",
+          `即将使用 Pro 账号 [${selected.join(", ")}] 申请 ${gpuName} 显卡（会消耗 CCU，闲置 ${$("#deploy-pro-idle").value || 30} 分钟或退出时自动停机释放）。确定继续？`,
+        );
+        if (!okPro) return;
+      }
+      deployBtn.disabled = true;
+      try {
+        const quantSel = $("#deploy-quant");
+        const selOpt = quantSel?.selectedOptions?.[0];
+        let dlPatterns = undefined;
+        if (selOpt?.dataset?.patterns) {
+          try {
+            dlPatterns = JSON.parse(selOpt.dataset.patterns);
+          } catch {
+            dlPatterns = undefined;
+          }
+        }
+        const repoVal = ($("#deploy-model-repo")?.value || "").trim();
+        const deployBody = {
+          mode: state.runtimeMode,
+          accounts: selected,
+          gpu: $("#deploy-gpu").value,
+          model_repo: repoVal || undefined,
+          quant: quantSel.value,
+          download_patterns: dlPatterns,
+          ctx_size: Number($("#deploy-ctx").value || 8192),
+          high_mem: $("#deploy-high-mem").checked,
+          enable_vision: $("#deploy-vision").checked,
+          enable_tunnel: $("#deploy-tunnel").checked,
+          pro_idle_stop_minutes: Number($("#deploy-pro-idle").value || 30),
+          force_replace: needsReplace,
+        };
+        if (state.inspectedRepo && state.inspectedRepo.repo_id === repoVal) {
+          deployBody.mmproj_repo = state.inspectedRepo.mmproj_repo || "";
+          deployBody.mmproj_file = state.inspectedRepo.mmproj_file || "";
+          deployBody.is_qwen4 = Boolean(state.inspectedRepo.is_qwen4);
+          deployBody.model_alias = state.inspectedRepo.model_alias || undefined;
+        }
+        const res = await apiJson("/api/runtime/deploy", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(deployBody),
+        });
+        updateRuntimeUI(res.status);
+        toast("已提交云端部署任务，请查看右侧实时日志");
+      } catch (err) {
+        toast(`部署启动失败：${err.message}`);
+      } finally {
+        deployBtn.disabled = false;
+      }
+    });
+    $("#btn-stop-runtime").addEventListener("click", async () => {
+      const ok = await confirmAction("停止并释放算力", "确定停止当前 Qwen4 服务并释放对应 Colab 节点？");
+      if (!ok) return;
+      const res = await apiJson("/api/runtime/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ release_colab: true }),
+      });
+      updateRuntimeUI(res.status);
+      toast("已释放算力");
+    });
+
+    $("#btn-probe-direct").addEventListener("click", async () => {
+      $("#direct-probe-result").textContent = "正在探测端点...";
+      try {
+        const res = await apiJson("/api/runtime/probe-direct", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ base_url: $("#direct-url").value, api_key: $("#direct-key").value }),
+        });
+        $("#direct-probe-result").textContent = res.ok
+          ? `✅ 探测成功！发现模型：${(res.models || []).join(", ") || "默认模型"}`
+          : `❌ 探测失败：${res.error}`;
+      } catch (err) {
+        $("#direct-probe-result").textContent = `❌ ${err.message}`;
+      }
+    });
+    $("#btn-connect-direct").addEventListener("click", async () => {
+      if (isRuntimeBusyOrReady() && ["free", "pro"].includes(state.runtime?.mode)) {
+        const ok = await confirmAction(
+          "切换至外部直连",
+          `当前正在运行 Colab ${String(state.runtime.mode).toUpperCase()} 节点（${state.runtime.account || ""}），切换至直连将自动释放该云端节点。确定继续？`,
+        );
+        if (!ok) return;
+      }
+      try {
+        const res = await apiJson("/api/runtime/connect-direct", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            base_url: $("#direct-url").value,
+            api_key: $("#direct-key").value,
+            model: $("#direct-model").value,
+            enable_vision: $("#direct-vision").checked,
+          }),
+        });
+        updateRuntimeUI(res.status);
+        toast("已成功直连外部推理端点！");
+      } catch (err) {
+        toast(`连接失败：${err.message}`);
+      }
+    });
+    $("#btn-disconnect-direct").addEventListener("click", async () => {
+      const res = await apiJson("/api/runtime/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ release_colab: false }),
+      });
+      updateRuntimeUI(res.status);
+      toast("已断开外部直连");
+    });
+
+    // Log controls (non-destructive)
+    $("#btn-log-mode").addEventListener("click", () => {
+      state.logMode = state.logMode === "plain" ? "raw" : "plain";
+      $("#btn-log-mode").textContent = state.logMode === "plain" ? "切换：大白话" : "切换：原始日志";
+      for (const el of $$("#runtime-log-box .log-line")) {
+        el.textContent = state.logMode === "plain" ? el.dataset.plain : el.dataset.raw;
+      }
+    });
+    $("#btn-log-pause").addEventListener("click", () => {
+      state.logPaused = !state.logPaused;
+      $("#btn-log-pause").textContent = state.logPaused ? "恢复滚底" : "暂停滚底";
+    });
+    $("#btn-log-copy").addEventListener("click", () => {
+      const all = state.logEntries
+        .map((e) => `[${e.ts}] ${state.logMode === "plain" ? e.plain : e.raw}`)
+        .join("\n");
+      copyText(all || "(暂无日志)", "已复制全部日志");
+    });
+
+    // Gateway controls
+    $("#btn-save-gw-key").addEventListener("click", async () => {
+      const val = $("#gw-api-key").value.trim();
+      await apiJson("/api/studio/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gateway_api_key: val }),
+      });
+      state.config.gateway_api_key = val;
+      renderSnippets();
+      toast(val ? "网关 API Key 已生效" : "已切换为本机免密访问");
+    });
+    $("#btn-gen-gw-key").addEventListener("click", async () => {
+      const res = await apiJson("/api/studio/gateway-key/generate", { method: "POST" });
+      state.config.gateway_api_key = res.gateway_api_key;
+      renderSnippets();
+      toast("已生成并保存新的本地 API Key");
+    });
+    $("#btn-test-gateway").addEventListener("click", async () => {
+      const box = $("#gateway-selftest-result");
+      box.hidden = false;
+      box.textContent = "正在执行 OpenAI /v1/models + Ollama /api/tags + /api/health 联调自检...";
+      try {
+        const headers = state.config.gateway_api_key ? { Authorization: `Bearer ${state.config.gateway_api_key}` } : {};
+        const [oai, oll, health] = await Promise.all([
+          apiJson("/v1/models", { headers }),
+          apiJson("/api/tags"),
+          apiJson("/api/health"),
+        ]);
+        const oaiIds = (oai.data || []).map((m) => m.id).join(", ");
+        const ollIds = (oll.models || []).map((m) => m.name).join(", ");
+        box.textContent = `✅ 自检全部通过！OpenAI 模型: [${oaiIds}] | Ollama 模型: [${ollIds}] | 后端就绪: ${health.runtime?.ready ? "是" : "否（请先在算力页启动或直连）"}`;
+      } catch (err) {
+        box.textContent = `❌ 自检异常：${err.message}`;
+      }
+    });
+
+    // Account login dialog
+    const loginDlg = $("#login-dialog");
+    loginDlg.addEventListener("close", () => {
+      loginDlg.returnValue = "";
+    });
+    $("#btn-open-login").addEventListener("click", () => {
+      $("#login-step2").hidden = true;
+      $("#login-status").textContent = "";
+      loginDlg.showModal();
+    });
+    $("#btn-login-start").addEventListener("click", async () => {
+      $("#login-status").textContent = "正在生成 Google OAuth 链接...";
+      try {
+        const res = await apiJson("/api/accounts/login/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ account_hint: $("#login-hint").value.trim() }),
+        });
+        state.loginFlowId = res.data?.flow_id || "";
+        $("#login-step2").hidden = false;
+        $("#login-status").textContent = "请在弹出的浏览器完成 Google 授权并粘贴授权码。";
+      } catch (err) {
+        $("#login-status").textContent = `失败：${err.message}`;
+      }
+    });
+    $("#btn-login-finish").addEventListener("click", async () => {
+      try {
+        await apiJson("/api/accounts/login/finish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            flow_id: state.loginFlowId,
+            code: $("#login-code").value.trim(),
+            account: $("#login-hint").value.trim() || undefined,
+          }),
+        });
+        toast("Google 账号绑定成功！");
+        loginDlg.close();
+        refreshAccounts(true);
+      } catch (err) {
+        $("#login-status").textContent = `绑定失败：${err.message}`;
+      }
+    });
+
+    // Shutdown
+    $("#btn-shutdown").addEventListener("click", async () => {
+      const ok = await confirmAction("退出 Colab Qwen4 Studio", "确定关闭本地服务与 API 网关？（如当前运行 Pro 节点将自动释放止费）");
+      if (!ok) return;
+      await apiJson("/api/system/shutdown", { method: "POST" }).catch(() => {});
+      toast("服务正在退出...");
+    });
+  }
+
+  async function bootstrap() {
+    initDialogPolyfillFallback();
+    bindEvents();
+
+    const cfgRes = await apiJson("/api/studio/config");
+    state.config = cfgRes.config || state.config;
+    state.modelPresets = state.config.model_presets || [];
+    $("#direct-url").value = state.config.direct_base_url || "http://127.0.0.1:8081";
+    $("#direct-model").value = state.config.direct_model || "qwen4-35b-a3b";
+    if (state.config.pro_idle_stop_minutes) {
+      $("#deploy-pro-idle").value = String(state.config.pro_idle_stop_minutes);
+    }
+    if ($("#drive-enabled-toggle")) {
+      $("#drive-enabled-toggle").checked = state.config.drive_enabled !== false;
+    }
+    if ($("#drive-root-folder") && state.config.drive_root_folder) {
+      $("#drive-root-folder").value = state.config.drive_root_folder;
+    }
+
+    const presetSel = $("#chat-preset-select");
+    presetSel.replaceChildren();
+    for (const p of state.config.system_presets || []) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.name;
+      presetSel.appendChild(opt);
+    }
+
+    initModelCatalogUI();
+    setRuntimeModeUI(state.config.preferred_mode || "free");
+    renderSnippets();
+
+    await Promise.all([
+      loadChats(),
+      loadAgentTools(),
+      refreshSandboxFiles(),
+      refreshParsedDocs(),
+      refreshAccounts(false),
+      pollRuntimeAndLogs(),
+      checkDriveStatus(false),
+    ]);
+    setInterval(pollRuntimeAndLogs, 4000);
+  }
+
+  function reportClientError(kind, message, source = "", stack = "") {
+    try {
+      fetch("/api/debug/client-error", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind, message: String(message || ""), source: String(source || ""), stack: String(stack || "") }),
+        keepalive: true,
+      }).catch(() => {});
+    } catch {
+      // ignore telemetry failures
+    }
+  }
+
+  window.addEventListener("error", (ev) => {
+    reportClientError("error", ev.message, `${ev.filename || ""}:${ev.lineno || 0}:${ev.colno || 0}`, ev.error?.stack || "");
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    const r = ev.reason;
+    reportClientError("unhandledrejection", r?.message || String(r), "", r?.stack || "");
+  });
+
+  bootstrap().catch((err) => {
+    reportClientError("bootstrap", err?.message || String(err), "", err?.stack || "");
+    toast(`初始化失败：${err.message}`);
+  });
+})();

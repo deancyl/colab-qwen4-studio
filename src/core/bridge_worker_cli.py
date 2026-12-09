@@ -1,0 +1,590 @@
+"""Subprocess JSON-RPC helper executed inside colab-bridge's Python runtime.
+
+Works identically with sibling `tools/colab-bridge` without modifying it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict
+
+
+def _setup_sys_path() -> Path:
+    src_override = (os.environ.get("COLAB_BRIDGE_SRC") or "").strip()
+    bridge_home = Path(os.environ.get("COLAB_BRIDGE_HOME", "")).resolve()
+    src_dir = Path(src_override).resolve() if src_override else (bridge_home / "src")
+    if not src_dir.is_dir():
+        raise FileNotFoundError(f"colab-bridge src directory not found: {src_dir}")
+    if str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
+    return bridge_home
+
+
+def _patch_bridge_storage_retries(storage_mod: Any) -> None:
+    orig: Callable[[Path, bytes], None] | None = getattr(storage_mod, "atomic_write_bytes", None)
+    if orig is None or getattr(orig, "_qwen4_win_retry_patched", False):
+        return
+
+    def _retrying_atomic_write_bytes(path: Path, payload: bytes) -> None:
+        delay = 0.04
+        for attempt in range(8):
+            try:
+                orig(path, payload)
+                return
+            except PermissionError:
+                if attempt >= 7:
+                    raise
+                time.sleep(delay)
+                delay = min(0.5, delay * 1.5)
+
+    setattr(_retrying_atomic_write_bytes, "_qwen4_win_retry_patched", True)
+    storage_mod.atomic_write_bytes = _retrying_atomic_write_bytes
+
+
+def _parse_env_ws_proxy() -> Dict[str, Any]:
+    raw = (
+        os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("HTTP_PROXY")
+        or os.environ.get("http_proxy")
+        or ""
+    ).strip()
+    if not raw:
+        return {}
+    from urllib.parse import unquote, urlparse
+
+    url_s = raw if "://" in raw else f"http://{raw}"
+    parsed = urlparse(url_s)
+    if not parsed.hostname or not parsed.port:
+        return {}
+    scheme = (parsed.scheme or "http").lower()
+    ptype = "http" if scheme in {"http", "https"} else (
+        scheme if scheme in {"socks5h", "socks5", "socks4", "socks4a"} else "http"
+    )
+    opts: Dict[str, Any] = {
+        "http_proxy_host": parsed.hostname,
+        "http_proxy_port": int(parsed.port),
+        "proxy_type": ptype,
+    }
+    if parsed.username is not None:
+        opts["http_proxy_auth"] = (unquote(parsed.username), unquote(parsed.password or ""))
+    no_raw = (os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "").strip()
+    if no_raw:
+        no_list = [item.strip() for item in no_raw.split(",") if item.strip()]
+        if no_list:
+            opts["http_no_proxy"] = no_list
+    return opts
+
+
+def _patch_websocket_env_proxy() -> bool:
+    proxy_opts = _parse_env_ws_proxy()
+    if not proxy_opts:
+        return False
+    try:
+        import websocket as ws_mod
+    except Exception:
+        return False
+
+    def _inject(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        if kwargs.get("http_proxy_host"):
+            return kwargs
+        merged = dict(kwargs)
+        for k, v in proxy_opts.items():
+            merged.setdefault(k, v)
+        return merged
+
+    ws_app = getattr(ws_mod, "WebSocketApp", None)
+    orig_rf = getattr(ws_app, "run_forever", None) if ws_app is not None else None
+    if callable(orig_rf) and not getattr(orig_rf, "_qwen4_ws_proxy_patched", False):
+        def _patched_run_forever(self_app: Any, *args: Any, **kwargs: Any) -> Any:
+            return orig_rf(self_app, *args, **_inject(kwargs))
+        setattr(_patched_run_forever, "_qwen4_ws_proxy_patched", True)
+        ws_app.run_forever = _patched_run_forever
+
+    ws_cls = getattr(ws_mod, "WebSocket", None)
+    orig_conn = getattr(ws_cls, "connect", None) if ws_cls is not None else None
+    if callable(orig_conn) and not getattr(orig_conn, "_qwen4_ws_proxy_patched", False):
+        def _patched_connect(self_ws: Any, url: str, **options: Any) -> Any:
+            return orig_conn(self_ws, url, **_inject(options))
+        setattr(_patched_connect, "_qwen4_ws_proxy_patched", True)
+        ws_cls.connect = _patched_connect
+
+    orig_create = getattr(ws_mod, "create_connection", None)
+    if callable(orig_create) and not getattr(orig_create, "_qwen4_ws_proxy_patched", False):
+        def _patched_create_connection(url: str, *args: Any, **options: Any) -> Any:
+            return orig_create(url, *args, **_inject(options))
+        setattr(_patched_create_connection, "_qwen4_ws_proxy_patched", True)
+        ws_mod.create_connection = _patched_create_connection
+    return True
+
+
+def _build_local_service(bridge_home: Path) -> Any:
+    _patch_websocket_env_proxy()
+    import storage as _bridge_storage
+    _patch_bridge_storage_retries(_bridge_storage)
+
+    from auth_manager import AuthManager
+    from colab_service import ColabService
+    from router import AccountRouter
+    from storage import BridgePaths, StateRepository, TokenStore, load_config, setup_logging
+
+    paths = BridgePaths(home=bridge_home)
+    paths.ensure_dirs()
+    setup_logging(paths.logs_dir, log_to_stderr=False)
+    config = load_config(paths)
+    repo = StateRepository(paths)
+    token_store = TokenStore(paths.tokens_dir)
+    auth_manager = AuthManager(paths, repo, token_store, config)
+    router = AccountRouter()
+    return ColabService(paths, repo, token_store, config, auth_manager, router)
+
+
+def _dispatch(action: str, params: Dict[str, Any]) -> Any:
+    bridge_home = _setup_sys_path()
+    if action in {"create_runtime", "exec_code", "exec_file"}:
+        os.environ["COLAB_CLI_ASSIGN_RETRIES"] = str(int(params.get("assign_retries", 1)))
+        os.environ.setdefault("COLAB_CLI_RETRY_BACKOFF", "5")
+    svc = _build_local_service(bridge_home)
+
+    if action == "list_accounts":
+        return svc.list_accounts(refresh_usage=bool(params.get("refresh_usage", False)))
+
+    if action == "list_runtimes":
+        return svc.sync_and_list_runtimes(
+            account=params.get("account") or None,
+            sync_remote=bool(params.get("sync_remote", True)),
+        )
+
+    if action == "create_runtime":
+        return svc.create_runtime(
+            account=params.get("account") or None,
+            session_name=params.get("session_name") or None,
+            gpu=params.get("gpu") or None,
+            tpu=params.get("tpu") or None,
+            high_mem=bool(params.get("high_mem", False)),
+            auto_failover=bool(params.get("auto_failover", False)),
+            fallback_gpus=params.get("fallback_gpus") or None,
+        )
+
+    if action == "stop_runtime":
+        return svc.stop_runtime(
+            account=params.get("account") or None,
+            session_name=params.get("session_name") or None,
+            endpoint=params.get("endpoint") or None,
+            stop_all_for_account=bool(params.get("stop_all_for_account", False)),
+        )
+
+    if action == "upload_file":
+        return svc.upload_file(
+            local_path=str(params["local_path"]),
+            remote_path=str(params["remote_path"]),
+            account=str(params["account"]),
+            session_name=params.get("session_name") or None,
+        )
+
+    if action == "download_file":
+        return svc.download_file(
+            remote_path=str(params["remote_path"]),
+            local_path=str(params["local_path"]),
+            account=params.get("account") or None,
+            session_name=params.get("session_name") or None,
+        )
+
+    if action == "exec_code":
+        return svc.exec_code(
+            code=str(params["code"]),
+            account=params.get("account") or None,
+            session_name=params.get("session_name") or None,
+            gpu=params.get("gpu") or None,
+            high_mem=bool(params.get("high_mem", False)),
+            auto_create=bool(params.get("auto_create", False)),
+            timeout_sec=float(params.get("timeout_sec", 120.0)),
+            env=params.get("env") or None,
+            save_images=False,
+        )
+
+    if action == "login_start":
+        return svc.auth_manager.start_login(
+            account_hint=params.get("account_hint") or None,
+            label=params.get("label") or None,
+            open_browser=bool(params.get("open_browser", True)),
+        )
+
+    if action == "login_finish":
+        return svc.auth_manager.finish_login(
+            flow_id=str(params["flow_id"]),
+            code=str(params["code"]),
+            account=params.get("account") or None,
+            label=params.get("label") or None,
+        )
+
+    if action in {"prepare_drive_docs", "drive_list_docs", "drive_upload_doc", "drive_delete_doc"}:
+        import mimetypes as _mimetypes
+        import urllib.error as _uerr
+        import urllib.parse as _uparse
+        import urllib.request as _ureq
+
+        def _http_json(
+            url: str,
+            token: str,
+            *,
+            qp: str = "",
+            method: str = "GET",
+            payload: Any = None,
+            timeout: float = 25.0,
+        ):
+            hdrs = {"Authorization": f"Bearer {token}"}
+            if qp:
+                hdrs["X-Goog-User-Project"] = qp
+            data_b = None
+            if payload is not None:
+                data_b = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                hdrs["Content-Type"] = "application/json; charset=UTF-8"
+            req = _ureq.Request(url, data=data_b, headers=hdrs, method=method)
+            try:
+                with _ureq.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    return resp.status, (json.loads(raw) if raw else {})
+            except _uerr.HTTPError as he:
+                raw = he.read().decode("utf-8", errors="replace")
+                try:
+                    return he.code, json.loads(raw)
+                except Exception:
+                    return he.code, {"error": raw[:300]}
+
+        def _ensure_folder(token: str, qp: str, name: str, parent_id: str = "") -> str:
+            esc = name.replace("\\", "\\\\").replace("'", "\\'")
+            clauses = [f"name = '{esc}'", "mimeType = 'application/vnd.google-apps.folder'", "trashed = false"]
+            if parent_id:
+                clauses.append(f"'{parent_id}' in parents")
+            q = _uparse.quote(" and ".join(clauses))
+            st_l, d_l = _http_json(
+                f"https://www.googleapis.com/drive/v3/files?q={q}&fields=files(id,name)&pageSize=5",
+                token,
+                qp=qp,
+            )
+            if st_l == 200:
+                files = d_l.get("files") or []
+                if files and files[0].get("id"):
+                    return str(files[0]["id"])
+            meta: Dict[str, Any] = {"name": name, "mimeType": "application/vnd.google-apps.folder"}
+            if parent_id:
+                meta["parents"] = [parent_id]
+            st_c, d_c = _http_json(
+                "https://www.googleapis.com/drive/v3/files?fields=id,name",
+                token,
+                qp=qp,
+                method="POST",
+                payload=meta,
+            )
+            if st_c not in (200, 201) or not d_c.get("id"):
+                raise RuntimeError(f"创建 Drive 目录 {name} 失败 (HTTP {st_c}): {str(d_c)[:200]}")
+            return str(d_c["id"])
+
+        if action == "prepare_drive_docs":
+            def _resolve_qp(aname: str, token: str, preferred_pid: str, auto_enable: bool):
+                pid = (preferred_pid or "").strip()
+                if not pid:
+                    st_p, d_p = _http_json("https://cloudresourcemanager.googleapis.com/v1/projects", token)
+                    if st_p != 200:
+                        return "", f"列出 GCP 项目失败 (HTTP {st_p})", None
+                    projs = [
+                        p.get("projectId")
+                        for p in (d_p.get("projects") or [])
+                        if p.get("lifecycleState") == "ACTIVE" and p.get("projectId")
+                    ]
+                    if not projs:
+                        return "", "该账号暂无 ACTIVE GCP 项目", {
+                            "code": "CREATE_GCP_PROJECT",
+                            "account": aname,
+                            "project_id": "",
+                            "url": "https://console.cloud.google.com/projectcreate",
+                            "button_label": f"打开浏览器为 {aname} 创建免费 GCP 项目",
+                            "message": f"账号 {aname} 尚未创建 GCP 项目，请点击按钮新建免费项目后再点「重新检测」。",
+                        }
+                    pid = str(projs[0])
+                svc_url = f"https://serviceusage.googleapis.com/v1/projects/{_uparse.quote(pid)}/services/drive.googleapis.com"
+                st_s, d_s = _http_json(svc_url, token)
+                if st_s != 200:
+                    return "", f"检查 drive.googleapis.com 状态失败 (HTTP {st_s})", None
+                if d_s.get("state") == "ENABLED":
+                    return pid, "", None
+                if not auto_enable:
+                    return "", f"项目 {pid} 尚未启用 drive.googleapis.com", {
+                        "code": "ENABLE_DRIVE_API",
+                        "account": aname,
+                        "project_id": pid,
+                        "url": "https://console.developers.google.com/terms/universal",
+                        "enable_url": f"https://console.cloud.google.com/apis/library/drive.googleapis.com?project={_uparse.quote(pid)}",
+                        "button_label": f"打开浏览器启用 Drive API（{aname}）",
+                        "message": f"账号 {aname}（项目 {pid}）尚未启用 Google Drive API，请同意条款或手动启用后点「重新检测」。",
+                    }
+                st_en, d_en = _http_json(f"{svc_url}:enable", token, method="POST", payload={})
+                if st_en not in (200, 201, 202):
+                    err_txt = json.dumps(d_en, ensure_ascii=False)
+                    if "UREQ_TOS_NOT_ACCEPTED" in err_txt or "terms/universal" in err_txt:
+                        return "", f"项目 {pid} 需先同意 Google Cloud 服务条款", {
+                            "code": "ACCEPT_GCP_TOS",
+                            "account": aname,
+                            "project_id": pid,
+                            "url": "https://console.developers.google.com/terms/universal",
+                            "enable_url": f"https://console.cloud.google.com/apis/library/drive.googleapis.com?project={_uparse.quote(pid)}",
+                            "button_label": f"打开浏览器同意条款（{aname}）",
+                            "message": f"账号 {aname}（项目 {pid}）需先在浏览器点击一次「同意条款」，完成后点「重新检测」。",
+                        }
+                    return "", f"自动启用 drive.googleapis.com 失败 (HTTP {st_en})", {
+                        "code": "ENABLE_DRIVE_API",
+                        "account": aname,
+                        "project_id": pid,
+                        "url": f"https://console.cloud.google.com/apis/library/drive.googleapis.com?project={_uparse.quote(pid)}",
+                        "button_label": f"打开浏览器手动启用 Drive API（{aname}）",
+                        "message": f"账号 {aname}（项目 {pid}）自动启用 Drive API 返回 HTTP {st_en}，请点按钮手动启用。",
+                    }
+                op_name = d_en.get("name")
+                if op_name and not d_en.get("done"):
+                    deadline = time.monotonic() + 25.0
+                    while time.monotonic() < deadline:
+                        st_o, d_o = _http_json(f"https://serviceusage.googleapis.com/v1/{op_name}", token)
+                        if st_o == 200 and d_o.get("done"):
+                            break
+                        time.sleep(1.5)
+                time.sleep(1.0)
+                return pid, "", None
+
+            req_acc = str(params.get("account") or "auto").strip()
+            pref_acc = str(params.get("preferred_account") or "").strip()
+            cached_qp = params.get("cached_quota_projects") if isinstance(params.get("cached_quota_projects"), dict) else {}
+            include_token = bool(params.get("include_token", False))
+            auto_enable = bool(params.get("auto_enable", True))
+            root_name = str(params.get("root_folder") or "ColabQwen4Studio").strip() or "ColabQwen4Studio"
+
+            all_accts = svc.repo.list_accounts()
+            if req_acc and req_acc.lower() != "auto":
+                cand_accts = [a for a in all_accts if a.account == req_acc]
+            else:
+                cand_accts = sorted(
+                    all_accts,
+                    key=lambda a: (
+                        0 if (pref_acc and a.account == pref_acc) else 1,
+                        0 if cached_qp.get(a.account) else 1,
+                        0 if a.effective_tier == "free" else 1,
+                    ),
+                )
+
+            quota_updates: Dict[str, str] = {}
+            reasons: List[str] = []
+            action_by_acc: Dict[str, Dict[str, Any]] = {}
+            passes = [False, True] if (req_acc.lower() == "auto" and auto_enable) else [auto_enable]
+            for allow_en in passes:
+                for acc_rec in cand_accts:
+                    aname = acc_rec.account
+                    allow_en_acc = True if (auto_enable and pref_acc and aname == pref_acc) else allow_en
+                    try:
+                        creds = svc.auth_manager.get_credentials(aname)
+                        tok = str(creds.token or "")
+                        if not tok:
+                            reasons.append(f"{aname}: 缺少有效 OAuth 令牌")
+                            continue
+                        pref_pid = str(cached_qp.get(aname) or "")
+                        pid = ""
+                        about_d: Dict[str, Any] = {}
+                        if pref_pid:
+                            st_fast, d_fast = _http_json(
+                                "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress),storageQuota(limit,usage)",
+                                tok,
+                                qp=pref_pid,
+                            )
+                            if st_fast == 200:
+                                pid = pref_pid
+                                about_d = d_fast
+                        if not pid:
+                            pid, err_r, act_info = _resolve_qp(aname, tok, pref_pid, allow_en_acc)
+                            if act_info:
+                                action_by_acc[aname] = act_info
+                            if not pid:
+                                reasons.append(f"{aname}: {err_r}")
+                                continue
+                            st_fast, about_d = _http_json(
+                                "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress),storageQuota(limit,usage)",
+                                tok,
+                                qp=pid,
+                            )
+                            if st_fast != 200:
+                                reasons.append(f"{aname}: Drive 访问失败 (HTTP {st_fast})")
+                                continue
+
+                        sq = about_d.get("storageQuota") or {}
+                        lim_gb = int(sq.get("limit", 0)) / (1024 ** 3) if sq.get("limit") else 0.0
+                        use_gb = int(sq.get("usage", 0)) / (1024 ** 3) if sq.get("usage") else 0.0
+                        free_gb = max(0.0, lim_gb - use_gb) if lim_gb > 0 else 0.0
+                        quota_updates[aname] = pid
+                        root_fid = _ensure_folder(tok, pid, root_name)
+                        docs_fid = _ensure_folder(tok, pid, "Docs", parent_id=root_fid)
+                        cache_fid = _ensure_folder(tok, pid, "ParsedCache", parent_id=root_fid)
+                        out_res: Dict[str, Any] = {
+                            "ok": True,
+                            "enabled": True,
+                            "account": aname,
+                            "email": str((about_d.get("user") or {}).get("emailAddress") or ""),
+                            "quota_project_id": pid,
+                            "root_folder": root_name,
+                            "root_folder_id": root_fid,
+                            "docs_folder_id": docs_fid,
+                            "cache_folder_id": cache_fid,
+                            "storage_total_gb": round(lim_gb, 1),
+                            "storage_free_gb": round(free_gb, 1),
+                            "quota_map_updates": quota_updates,
+                        }
+                        if include_token:
+                            out_res["access_token"] = tok
+                        return out_res
+                    except Exception as exc:
+                        reasons.append(f"{aname}: {exc}")
+                        continue
+
+            first_action = action_by_acc.get(req_acc) or action_by_acc.get(pref_acc) or next(iter(action_by_acc.values()), None)
+            fail_res: Dict[str, Any] = {
+                "ok": True,
+                "enabled": False,
+                "reason": "；".join(reasons[:4]) or "未找到已启用 Drive API 的账号",
+                "quota_map_updates": quota_updates,
+            }
+            if first_action:
+                fail_res["action_required"] = first_action
+            return fail_res
+
+        if action == "drive_list_docs":
+            aname = str(params["account"]).strip()
+            qp = str(params.get("quota_project_id") or "").strip()
+            docs_fid = str(params.get("docs_folder_id") or "").strip()
+            include_all = bool(params.get("include_my_drive", False))
+            query_txt = str(params.get("query") or "").strip()
+            creds = svc.auth_manager.get_credentials(aname)
+            tok = str(creds.token or "")
+            clauses = ["trashed = false", "mimeType != 'application/vnd.google-apps.folder'"]
+            if docs_fid and not include_all:
+                clauses.append(f"'{docs_fid}' in parents")
+            if query_txt:
+                esc_q = query_txt.replace("\\", "\\\\").replace("'", "\\'")
+                clauses.append(f"name contains '{esc_q}'")
+            q = _uparse.quote(" and ".join(clauses))
+            fields = _uparse.quote("files(id,name,mimeType,size,modifiedTime,md5Checksum,parents)")
+            st, data = _http_json(
+                f"https://www.googleapis.com/drive/v3/files?q={q}&fields={fields}&orderBy=modifiedTime+desc&pageSize=60",
+                tok,
+                qp=qp,
+            )
+            if st != 200:
+                raise RuntimeError(f"列出 Google Drive 文件失败 (HTTP {st}): {str(data)[:240]}")
+            files_out = []
+            for f in (data.get("files") or []):
+                if not isinstance(f, dict) or not f.get("id"):
+                    continue
+                mime = str(f.get("mimeType") or "")
+                files_out.append({
+                    "id": str(f["id"]),
+                    "name": str(f.get("name") or "untitled"),
+                    "mimeType": mime,
+                    "size": int(f.get("size") or 0),
+                    "modifiedTime": str(f.get("modifiedTime") or ""),
+                    "md5Checksum": str(f.get("md5Checksum") or ""),
+                    "is_google_native": mime.startswith("application/vnd.google-apps."),
+                })
+            return {"ok": True, "files": files_out}
+
+        if action == "drive_upload_doc":
+            aname = str(params["account"]).strip()
+            qp = str(params.get("quota_project_id") or "").strip()
+            docs_fid = str(params["docs_folder_id"]).strip()
+            local_p = Path(str(params["local_path"])).resolve()
+            display_name = str(params.get("name") or local_p.name).strip() or local_p.name
+            convert_legacy = bool(params.get("convert_legacy_office", False))
+            if not local_p.is_file():
+                raise FileNotFoundError(f"本地待上传文档不存在: {local_p}")
+            creds = svc.auth_manager.get_credentials(aname)
+            tok = str(creds.token or "")
+            raw_bytes = local_p.read_bytes()
+            src_mime = _mimetypes.guess_type(display_name)[0] or "application/octet-stream"
+            meta: Dict[str, Any] = {"name": display_name, "parents": [docs_fid]}
+            ext = local_p.suffix.lower()
+            if convert_legacy:
+                if ext == ".doc":
+                    meta["mimeType"] = "application/vnd.google-apps.document"
+                elif ext == ".xls":
+                    meta["mimeType"] = "application/vnd.google-apps.spreadsheet"
+                elif ext == ".ppt":
+                    meta["mimeType"] = "application/vnd.google-apps.presentation"
+            boundary = f"----ColabQwen4Boundary{int(time.time() * 1000)}"
+            meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+            body = (
+                f"--{boundary}\r\n"
+                "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+            ).encode("utf-8") + meta_bytes + (
+                f"\r\n--{boundary}\r\n"
+                f"Content-Type: {src_mime}\r\n\r\n"
+            ).encode("utf-8") + raw_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            hdrs = {
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": f"multipart/related; boundary={boundary}",
+                "Content-Length": str(len(body)),
+            }
+            if qp:
+                hdrs["X-Goog-User-Project"] = qp
+            req = _ureq.Request(
+                "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size,modifiedTime,md5Checksum",
+                data=body,
+                headers=hdrs,
+                method="POST",
+            )
+            with _ureq.urlopen(req, timeout=180.0) as resp:
+                created = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return {"ok": True, "file": created}
+
+        if action == "drive_delete_doc":
+            aname = str(params["account"]).strip()
+            qp = str(params.get("quota_project_id") or "").strip()
+            file_id = str(params["file_id"]).strip()
+            creds = svc.auth_manager.get_credentials(aname)
+            tok = str(creds.token or "")
+            st, data = _http_json(
+                f"https://www.googleapis.com/drive/v3/files/{_uparse.quote(file_id)}",
+                tok,
+                qp=qp,
+                method="PATCH",
+                payload={"trashed": True},
+            )
+            if st not in (200, 204):
+                raise RuntimeError(f"移入回收站失败 (HTTP {st}): {str(data)[:240]}")
+            return {"ok": True, "file_id": file_id}
+
+    raise ValueError(f"Unsupported bridge RPC action: {action!r}")
+
+
+def main() -> int:
+    raw = sys.stdin.buffer.read().decode("utf-8-sig").strip()
+    if not raw:
+        sys.stdout.write(json.dumps({"ok": False, "error": "Empty RPC request", "code": "EMPTY_REQUEST"}))
+        return 1
+    try:
+        req = json.loads(raw)
+        action = str(req.get("action") or "").strip()
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        data = _dispatch(action, params)
+        sys.stdout.write(json.dumps({"ok": True, "data": data}, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        code = getattr(exc, "code", type(exc).__name__)
+        details = getattr(exc, "details", None)
+        payload = {"ok": False, "error": str(exc), "code": str(code)}
+        if details is not None:
+            payload["details"] = details
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

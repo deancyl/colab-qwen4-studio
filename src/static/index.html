@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Colab Qwen4 Studio</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">Q4</div>
+      <div>
+        <div class="brand-title">Colab Qwen4 Studio</div>
+        <div class="brand-sub">Qwen4-35B-A3B 多模态对话 · ReAct Agent · OpenAI &amp; Ollama 网关</div>
+      </div>
+    </div>
+
+    <div class="topbar-status">
+      <span id="status-badge" class="badge badge-idle">未连接算力</span>
+      <span id="hw-badge" class="badge badge-muted" hidden></span>
+      <button type="button" id="btn-copy-oai-quick" class="btn btn-ghost btn-sm" title="复制本地 OpenAI Base URL">
+        复制 /v1 地址
+      </button>
+      <button type="button" id="btn-open-login" class="btn btn-ghost btn-sm">+ 绑定 Google 账号</button>
+      <button type="button" id="btn-shutdown" class="btn btn-danger-ghost btn-sm">退出服务</button>
+    </div>
+  </header>
+
+  <nav class="tabbar" role="tablist" aria-label="主工作区导航">
+    <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="chat">
+      💬 对话工作台
+    </button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="agent">
+      🤖 Agent 智能体
+    </button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="runtime">
+      ☁️ 算力与部署
+    </button>
+    <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="gateway">
+      🔗 OpenAI / Ollama 网关
+    </button>
+  </nav>
+
+  <main class="workspace">
+    <!-- ==================== TAB 1: CHAT STUDIO ==================== -->
+    <section id="tab-chat" class="tab-panel active" role="tabpanel">
+      <div class="split-layout">
+        <aside class="sidebar scroller">
+          <div class="sidebar-head">
+            <button type="button" id="btn-new-chat" class="btn btn-primary full-width">+ 新建对话</button>
+          </div>
+          <div id="chat-list" class="chat-list" aria-label="会话列表"></div>
+
+          <div class="panel-card compact-card">
+            <div class="card-label">角色预设（System Prompt）</div>
+            <select id="chat-preset-select" class="input-ctrl"></select>
+            <textarea id="chat-system-prompt" class="input-ctrl" rows="3" placeholder="自定义系统提示词..."></textarea>
+            <div class="param-grid">
+              <label>
+                <span>Temperature</span>
+                <input id="chat-temp" type="number" min="0" max="2" step="0.1" value="0.7" class="input-ctrl">
+              </label>
+              <label>
+                <span>Max Tokens</span>
+                <input id="chat-max-tokens" type="number" min="128" max="16384" step="128" value="2048" class="input-ctrl">
+              </label>
+            </div>
+          </div>
+        </aside>
+
+        <div class="chat-main">
+          <div class="chat-toolbar">
+            <div class="chat-title-wrap">
+              <strong id="active-chat-title">新对话</strong>
+              <span id="chat-speed-badge" class="muted-text"></span>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" id="btn-export-chat" class="btn btn-ghost btn-sm">导出 Markdown</button>
+              <button type="button" id="btn-export-chat-json" class="btn btn-ghost btn-sm">导出 JSON</button>
+              <button type="button" id="btn-delete-chat" class="btn btn-danger-ghost btn-sm">删除会话</button>
+            </div>
+          </div>
+
+          <div id="chat-messages" class="chat-messages scroller">
+            <div class="empty-state">
+              <h2>欢迎使用 Colab Qwen4 Studio</h2>
+              <p>类似 Ollama / Open-WebUI 的多模态流式对话工作台。支持文本、图片（PNG/JPG/WEBP）及短视频自动抽帧理解。</p>
+              <p class="muted-text">提示：如右上角显示「未连接算力」，请先切换到「☁️ 算力与部署」启动 Colab T4/L4 或直连本地/云端 llama-server。</p>
+            </div>
+          </div>
+
+          <div id="chat-attachments" class="attachment-strip" hidden></div>
+          <div id="chat-doc-attachments" class="doc-chip-strip" hidden></div>
+
+          <form id="chat-form" class="composer">
+            <div class="composer-tools">
+              <label class="btn btn-ghost btn-sm file-btn">
+                🖼️ 上传图片
+                <input id="chat-img-input" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden>
+              </label>
+              <label class="btn btn-ghost btn-sm file-btn">
+                🎬 上传短视频抽帧
+                <input id="chat-vid-input" type="file" accept="video/mp4,video/quicktime,video/webm" hidden>
+              </label>
+              <label class="btn btn-ghost btn-sm file-btn">
+                📎 上传文档 (PDF/Office)
+                <input id="chat-doc-input" type="file" accept=".pdf,.docx,.xlsx,.xlsm,.pptx,.csv,.doc,.xls,.ppt,.txt,.md,.json,.py,.log" hidden>
+              </label>
+              <button type="button" id="btn-open-drive-chat" class="btn btn-ghost btn-sm">☁️ Drive 文档库</button>
+              <span id="media-hint" class="muted-text"></span>
+            </div>
+            <div class="composer-row">
+              <textarea id="chat-input" class="composer-input" rows="2" placeholder="输入消息...（Enter 发送，Shift+Enter 换行，支持粘贴或拖拽图片/短视频/PDF/Word/Excel/PPT）"></textarea>
+              <button type="submit" id="btn-send-chat" class="btn btn-primary">发送</button>
+              <button type="button" id="btn-stop-chat" class="btn btn-danger" hidden>停止</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: AGENT WORKBENCH ==================== -->
+    <section id="tab-agent" class="tab-panel" role="tabpanel" hidden>
+      <div class="split-layout">
+        <aside class="sidebar scroller">
+          <div class="panel-card">
+            <div class="card-header-row">
+              <strong>🛠️ 内置安全工具</strong>
+              <span class="badge badge-free">沙箱隔离</span>
+            </div>
+            <div id="agent-tools-list" class="tool-toggle-list"></div>
+            <div class="param-grid">
+              <label>
+                <span>最大步数</span>
+                <input id="agent-max-steps" type="number" min="1" max="10" value="6" class="input-ctrl">
+              </label>
+              <label>
+                <span>Temperature</span>
+                <input id="agent-temp" type="number" min="0" max="1.5" step="0.1" value="0.4" class="input-ctrl">
+              </label>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header-row">
+              <strong>📁 Agent 沙箱目录</strong>
+              <button type="button" id="btn-refresh-sandbox" class="btn btn-ghost btn-xs">刷新</button>
+            </div>
+            <p class="muted-text small-note">Agent 仅允许读写此目录，无法越界访问本机其他文件。</p>
+            <div class="btn-row">
+              <label class="btn btn-ghost btn-sm file-btn">
+                上传文本文件
+                <input id="sandbox-upload-input" type="file" accept=".txt,.md,.json,.csv,.py,.js,.ts,.yaml,.yml,.log" hidden>
+              </label>
+              <button type="button" id="btn-open-sandbox" class="btn btn-ghost btn-sm">打开目录</button>
+            </div>
+            <div id="sandbox-file-list" class="sandbox-files"></div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header-row">
+              <strong>📄 云端已解析文档</strong>
+              <button type="button" id="btn-refresh-docs" class="btn btn-ghost btn-xs">刷新</button>
+            </div>
+            <p class="muted-text small-note">PDF / Word / Excel / PPT 在 Colab 端零显存解析（FTS5 检索 + 表格 SQL 精算 + 扫描页视觉）。</p>
+            <div class="btn-row">
+              <label class="btn btn-ghost btn-sm file-btn">
+                上传解析
+                <input id="agent-doc-upload-input" type="file" accept=".pdf,.docx,.xlsx,.xlsm,.pptx,.csv,.doc,.xls,.ppt,.txt,.md,.json,.py,.log" hidden>
+              </label>
+              <button type="button" id="btn-open-drive-agent" class="btn btn-ghost btn-sm">☁️ Drive 库</button>
+            </div>
+            <div id="agent-docs-list" class="sandbox-files"></div>
+          </div>
+        </aside>
+
+        <div class="agent-main">
+          <div class="panel-card agent-prompt-card">
+            <div class="card-header-row">
+              <strong>🤖 ReAct 智能体任务执行入口</strong>
+              <span class="muted-text">外部 OpenAI 客户端选模型 <code>qwen4-35b-a3b-agent</code> 同样可触发</span>
+            </div>
+            <div class="chip-row">
+              <button type="button" class="chip-btn" data-agent-sample="检查当前 Qwen4 运行时显存与硬件状态，计算 T4 16GB 剩余显存占比，并将诊断报告保存为 runtime_report.md。">
+                示例：硬件诊断并写报告
+              </button>
+              <button type="button" class="chip-btn" data-agent-sample="读取沙箱目录里的所有文件，总结要点并生成一个带当前时间戳的 summary.md。">
+                示例：读取沙箱并总结
+              </button>
+              <button type="button" class="chip-btn" data-agent-sample="帮我精确计算 (15360 - 11035) / 15360 * 100 和 sqrt(2048) 的值，并说明当前时间。">
+                示例：精确计算与时间
+              </button>
+              <button type="button" class="chip-btn" data-agent-sample="查看当前已解析的文档列表与目录结构，如含 Excel/CSV 表格请用只读 SQL 做关键汇总统计，如含 PDF 请检索核心要点，并把结论写入 doc_report.md。">
+                示例：分析云端文档/表格并出报告
+              </button>
+            </div>
+            <textarea id="agent-task-input" class="input-ctrl" rows="3" placeholder="输入需要 Agent 自主规划并调用工具完成的复杂任务..."></textarea>
+            <div class="btn-row end-align">
+              <button type="button" id="btn-clear-agent" class="btn btn-ghost">清空时间线</button>
+              <button type="button" id="btn-stop-agent" class="btn btn-danger" hidden>停止执行</button>
+              <button type="button" id="btn-run-agent" class="btn btn-primary">🚀 启动 Agent 执行</button>
+            </div>
+          </div>
+
+          <div id="agent-timeline" class="agent-timeline scroller">
+            <div class="empty-state">
+              <h2>Agent 推理与工具调用时间线</h2>
+              <p>执行任务后，这里会实时流式展示每一步的 <strong>思考过程 → 工具入参 → 沙箱执行结果 → 最终结论</strong>。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: RUNTIME & DEPLOY ==================== -->
+    <section id="tab-runtime" class="tab-panel" role="tabpanel" hidden>
+      <div class="runtime-grid">
+        <div class="runtime-col scroller">
+          <div class="panel-card">
+            <div class="card-header-row">
+              <strong>1. 选择算力运行模式（Free / Pro 物理隔离）</strong>
+              <button type="button" id="btn-refresh-accounts" class="btn btn-ghost btn-sm">刷新 Colab 账号</button>
+            </div>
+            <div class="mode-switch" role="group" aria-label="运行模式切换">
+              <button type="button" class="mode-btn active" data-mode="free">
+                🆓 Colab Free 免费模式
+                <small>零费用 · T4 16GB · UD-IQ2_XXS · 多号轮换</small>
+              </button>
+              <button type="button" class="mode-btn" data-mode="pro">
+                ⚡ Colab Pro 付费模式
+                <small>L4 24GB High-RAM · UD-IQ3_XXS · 闲置自动止费</small>
+              </button>
+              <button type="button" class="mode-btn" data-mode="direct">
+                🔌 本地 / 云端直连
+                <small>直连 run_qwen4_t4.sh / Ollama / 任意 OpenAI API</small>
+              </button>
+            </div>
+          </div>
+
+          <!-- Colab Free / Pro Panel -->
+          <div id="panel-colab-deploy" class="panel-card">
+            <div class="card-header-row">
+              <strong id="colab-panel-title">2. 选择 Free 账号与量化参数</strong>
+              <span id="colab-cost-badge" class="badge badge-free">零费用模式</span>
+            </div>
+
+            <div id="account-list" class="account-list"></div>
+
+            <div class="model-picker-box">
+              <label>
+                <span>选择部署模型（支持官方原版 / OpenUncensored / 任意 HuggingFace GGUF 仓）</span>
+                <select id="deploy-model-preset" class="input-ctrl"></select>
+              </label>
+              <div class="model-repo-row">
+                <input id="deploy-model-repo" type="text" class="input-ctrl" placeholder="粘贴 HuggingFace 链接或 owner/repo，例如 OpenUncensored/Qwen4-35B-A3B-Uncensored">
+                <button type="button" id="btn-inspect-model" class="btn btn-ghost btn-sm">🔍 探测量化</button>
+              </div>
+              <div id="model-inspect-result" class="notice-box" hidden></div>
+            </div>
+
+            <div class="form-grid">
+              <label>
+                <span>GPU 显卡</span>
+                <select id="deploy-gpu" class="input-ctrl">
+                  <option value="T4">T4 (16GB VRAM)</option>
+                </select>
+              </label>
+              <label>
+                <span>GGUF 量化档位</span>
+                <select id="deploy-quant" class="input-ctrl">
+                  <option value="UD-IQ2_XXS">UD-IQ2_XXS (~11GB VRAM · T4 首选)</option>
+                  <option value="UD-IQ3_XXS">UD-IQ3_XXS (精度更高 · L4/32GB RAM 推荐)</option>
+                  <option value="UD-Q2_K_XL">UD-Q2_K_XL</option>
+                  <option value="UD-Q3_K_XL">UD-Q3_K_XL</option>
+                </select>
+              </label>
+              <label>
+                <span>上下文长度 (Context)</span>
+                <input id="deploy-ctx" type="number" min="2048" max="65536" step="1024" value="8192" class="input-ctrl">
+              </label>
+              <label id="wrap-pro-idle" hidden>
+                <span>Pro 闲置自动停机（分钟）</span>
+                <input id="deploy-pro-idle" type="number" min="5" max="240" value="30" class="input-ctrl">
+              </label>
+            </div>
+
+            <div class="checkbox-row">
+              <label class="check-item">
+                <input id="deploy-vision" type="checkbox">
+                <span>启用多模态视觉（加载 mmproj-F16.gguf）</span>
+              </label>
+              <label class="check-item" id="wrap-high-mem" hidden>
+                <input id="deploy-high-mem" type="checkbox" checked>
+                <span>启用 High-RAM（推荐 53GB 内存防 mmap OOM）</span>
+              </label>
+              <label class="check-item">
+                <input id="deploy-tunnel" type="checkbox" checked>
+                <span>开启加密 Cloudflared 流式隧道（关闭则走内核中继兜底）</span>
+              </label>
+            </div>
+
+            <div id="free-ram-warning" class="notice-box notice-warn">
+              实测提醒：Colab Free 仅 12.7 GB 系统内存。纯文本对话请保持关闭视觉投影（最稳）；若需长期稳定多模态图像/视频分析，建议切换 <strong>Pro L4 High-RAM</strong> 或直连 32GB+ 内存服务器。
+            </div>
+
+            <div class="btn-row">
+              <button type="button" id="btn-deploy-colab" class="btn btn-primary">🚀 一键部署选中模型</button>
+              <button type="button" id="btn-stop-runtime" class="btn btn-danger-ghost">⏹ 停止并释放云端算力</button>
+            </div>
+          </div>
+
+          <!-- Google Drive Document Library & ParsedCache Panel -->
+          <div id="panel-drive-config" class="panel-card">
+            <div class="card-header-row">
+              <strong>☁️ Google Drive 文档库与解析缓存（跨账号持久化）</strong>
+              <span id="drive-status-badge" class="badge badge-idle">未检测</span>
+            </div>
+            <div class="form-grid">
+              <label>
+                <span>共享网盘账号（复用 colab-bridge OAuth）</span>
+                <select id="drive-account-select" class="input-ctrl">
+                  <option value="auto">自动优选可用账号 (auto)</option>
+                </select>
+              </label>
+              <label>
+                <span>Drive 根目录名</span>
+                <input id="drive-root-folder" type="text" class="input-ctrl" value="ColabQwen4Studio">
+              </label>
+            </div>
+            <div class="checkbox-row">
+              <label class="check-item">
+                <input id="drive-enabled-toggle" type="checkbox" checked>
+                <span>启用 Google Drive 持久化（Docs 存原件 + ParsedCache 秒速复用解析索引）</span>
+              </label>
+            </div>
+            <div id="drive-status-detail" class="muted-text small-note"></div>
+            <div id="drive-action-box" class="notice-box notice-warn" hidden></div>
+            <div class="btn-row">
+              <button type="button" id="btn-check-drive" class="btn btn-ghost btn-sm">🔍 检测 / 启用 Drive</button>
+              <button type="button" id="btn-open-drive-runtime" class="btn btn-primary btn-sm">📂 管理 Drive 文档库</button>
+            </div>
+          </div>
+
+          <!-- Direct Endpoint Panel -->
+          <div id="panel-direct-connect" class="panel-card" hidden>
+            <div class="card-header-row">
+              <strong>2. 连接本地或外部 OpenAI / llama-server 端点</strong>
+              <span class="badge badge-muted">即连即用</span>
+            </div>
+            <div class="form-grid">
+              <label class="full-span">
+                <span>服务端点 Base URL（支持 llama-server / Ollama / vLLM / 云端 T4 脚本）</span>
+                <input id="direct-url" type="url" class="input-ctrl" value="http://127.0.0.1:8081" placeholder="http://127.0.0.1:8081 或 https://xxxx.trycloudflare.com">
+              </label>
+              <label>
+                <span>API Key（可选）</span>
+                <input id="direct-key" type="password" class="input-ctrl" placeholder="留空表示免密">
+              </label>
+              <label>
+                <span>目标模型 ID</span>
+                <input id="direct-model" type="text" class="input-ctrl" value="qwen4-35b-a3b">
+              </label>
+            </div>
+            <div class="checkbox-row">
+              <label class="check-item">
+                <input id="direct-vision" type="checkbox" checked>
+                <span>该端点支持多模态图像输入</span>
+              </label>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="btn-probe-direct" class="btn btn-ghost">🔍 检测连通性</button>
+              <button type="button" id="btn-connect-direct" class="btn btn-primary">🔗 立即连接并接管网关</button>
+              <button type="button" id="btn-disconnect-direct" class="btn btn-danger-ghost">断开连接</button>
+            </div>
+            <div id="direct-probe-result" class="muted-text small-note"></div>
+          </div>
+        </div>
+
+        <div class="runtime-col scroller">
+          <div class="panel-card">
+            <div class="card-header-row">
+              <strong>📊 实时算力与显存遥测</strong>
+              <span id="telemetry-stage" class="badge badge-idle">待机</span>
+            </div>
+            <p id="telemetry-message" class="status-line">尚未启动或连接推理服务。</p>
+            <div class="meter-block">
+              <div class="meter-label">
+                <span>GPU 显存 (VRAM)</span>
+                <span id="vram-text">0 / 0 MiB</span>
+              </div>
+              <div class="meter-bar"><div id="vram-fill" class="meter-fill" style="width:0%"></div></div>
+            </div>
+            <div class="meter-block">
+              <div class="meter-label">
+                <span>系统内存 (RAM)</span>
+                <span id="ram-text">0 / 0 GB</span>
+              </div>
+              <div class="meter-bar"><div id="ram-fill" class="meter-fill meter-ram" style="width:0%"></div></div>
+            </div>
+            <div id="telemetry-meta" class="meta-kv-grid"></div>
+          </div>
+
+          <div class="panel-card log-card">
+            <div class="card-header-row">
+              <strong>📜 部署与心跳实时日志</strong>
+              <div class="toolbar-actions">
+                <button type="button" id="btn-log-mode" class="btn btn-ghost btn-xs">切换：大白话</button>
+                <button type="button" id="btn-log-pause" class="btn btn-ghost btn-xs">暂停滚底</button>
+                <button type="button" id="btn-log-copy" class="btn btn-ghost btn-xs">复制全部</button>
+              </div>
+            </div>
+            <div id="runtime-log-box" class="log-box scroller" aria-live="polite"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: API GATEWAY HUB ==================== -->
+    <section id="tab-gateway" class="tab-panel" role="tabpanel" hidden>
+      <div class="gateway-grid scroller">
+        <div class="panel-card">
+          <div class="card-header-row">
+            <strong>🔗 标准 API 永久接入地址（后端热切换不改地址）</strong>
+            <button type="button" id="btn-test-gateway" class="btn btn-primary btn-sm">⚡ 一键联调自检</button>
+          </div>
+          <p class="muted-text">无论底层在 Google Colab Free 4 账号、Pro L4 还是本地 GPU 之间切换，外部客户端始终只需绑定下方固定本地网关地址。</p>
+
+          <div class="endpoint-cards">
+            <div class="endpoint-box">
+              <div class="endpoint-label">OpenAI 标准 API Base URL</div>
+              <div class="endpoint-row">
+                <code id="gw-openai-url">http://127.0.0.1:18795/v1</code>
+                <button type="button" class="btn btn-ghost btn-xs" data-copy-target="gw-openai-url">复制</button>
+              </div>
+              <small class="muted-text">支持 `/v1/models` · `/v1/chat/completions`（流式/多模态/工具调用）· `/v1/completions` · `/v1/embeddings`</small>
+            </div>
+
+            <div class="endpoint-box">
+              <div class="endpoint-label">Ollama 标准 API Base URL</div>
+              <div class="endpoint-row">
+                <code id="gw-ollama-url">http://127.0.0.1:18795</code>
+                <button type="button" class="btn btn-ghost btn-xs" data-copy-target="gw-ollama-url">复制</button>
+              </div>
+              <small class="muted-text">支持 `/api/version` · `/api/tags` · `/api/show` · `/api/ps` · `/api/chat` · `/api/generate`（兼容 Open WebUI / Continue）</small>
+            </div>
+          </div>
+
+          <div class="key-row">
+            <label class="key-field">
+              <span>本地网关访问密钥（可选，留空为本机免密；设置后需在 Header 传 Bearer Key）</span>
+              <input id="gw-api-key" type="text" class="input-ctrl" placeholder="留空表示本机免密访问">
+            </label>
+            <button type="button" id="btn-save-gw-key" class="btn btn-ghost">保存密钥</button>
+            <button type="button" id="btn-gen-gw-key" class="btn btn-ghost">随机生成</button>
+          </div>
+
+          <div id="gateway-selftest-result" class="notice-box" hidden></div>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-header-row">
+            <strong>🧩 第三方工具与 SDK 一键接入配置</strong>
+            <span class="badge badge-free">模型: qwen4-35b-a3b / qwen4-35b-a3b-agent</span>
+          </div>
+          <div id="snippet-grid" class="snippet-grid"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Native Modal Dialog: Google Account OAuth Login -->
+  <dialog id="login-dialog" closedby="any" aria-labelledby="login-dialog-title">
+    <h1 id="login-dialog-title">绑定新的 Google Colab 账号</h1>
+    <p class="muted-text">授权凭证隔离保存在同级 colab-bridge，与工作区其他工具复用免重登。</p>
+    <div class="form-stack">
+      <label>
+        <span>账号别名（例如 free-5 或 pro-main）</span>
+        <input id="login-hint" type="text" class="input-ctrl" placeholder="可选别名">
+      </label>
+      <div class="btn-row">
+        <button type="button" id="btn-login-start" class="btn btn-primary">1. 打开 Google 授权页</button>
+      </div>
+      <div id="login-step2" hidden>
+        <label>
+          <span>2. 粘贴浏览器返回的授权码（Code）</span>
+          <input id="login-code" type="text" class="input-ctrl" placeholder="粘贴授权码...">
+        </label>
+        <button type="button" id="btn-login-finish" class="btn btn-primary">完成绑定</button>
+      </div>
+      <div id="login-status" class="muted-text small-note"></div>
+    </div>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" class="btn btn-ghost">关闭</button>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog: Google Drive Document Library -->
+  <dialog id="drive-dialog" closedby="any" aria-labelledby="drive-dialog-title" class="drive-dialog">
+    <div class="card-header-row">
+      <h1 id="drive-dialog-title">☁️ Google Drive 文档库</h1>
+      <span id="drive-modal-acct" class="badge badge-free"></span>
+    </div>
+    <p class="muted-text">支持 Google Docs/Sheets/Slides 原生直导，以及 PDF / Word / Excel / PPT 在 Colab 端零显存解析并缓存索引。</p>
+    <div class="drive-modal-toolbar">
+      <input id="drive-search-input" type="text" class="input-ctrl" placeholder="按文件名筛选...">
+      <label class="check-item">
+        <input id="drive-include-all" type="checkbox">
+        <span>搜索整个 My Drive</span>
+      </label>
+      <button type="button" id="btn-drive-refresh-files" class="btn btn-ghost btn-sm">刷新</button>
+      <label class="btn btn-primary btn-sm file-btn">
+        ⬆️ 上传到 Drive
+        <input id="drive-upload-input" type="file" accept=".pdf,.docx,.xlsx,.xlsm,.pptx,.csv,.doc,.xls,.ppt,.txt,.md,.json,.py,.log" hidden>
+      </label>
+    </div>
+    <div id="drive-modal-status" class="muted-text small-note"></div>
+    <div id="drive-file-list" class="drive-file-list scroller"></div>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" class="btn btn-ghost">关闭</button>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog: Destructive Action Confirmation -->
+  <dialog id="confirm-dialog" aria-labelledby="confirm-dialog-title">
+    <h1 id="confirm-dialog-title">请确认操作</h1>
+    <p id="confirm-dialog-body"></p>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" class="btn btn-ghost" autofocus>取消</button>
+      <button value="confirm" id="confirm-dialog-ok" class="btn btn-danger">确认执行</button>
+    </form>
+  </dialog>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

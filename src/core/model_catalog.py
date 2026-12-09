@@ -1,0 +1,320 @@
+"""Model catalog & HuggingFace GGUF repository inspector for Colab Qwen4 Studio.
+
+Supports:
+- Curated presets (Official Qwen4-35B-A3B, OpenUncensored GGUF builds, etc.)
+- Arbitrary HuggingFace repo IDs or full URLs (e.g. https://huggingface.co/owner/repo)
+- All 3 GGUF repo layouts: subdirectory quants (Unsloth), flat split shards (AtomicChat/Heretic), single GGUF files
+- Automatic GGUF community repo suggestions when user pastes a Safetensors base repo
+- Automatic fallback mmproj-F16.gguf reuse for Qwen4-35B-A3B-Uncensored repos that omit mmproj
+"""
+
+from __future__ import annotations
+
+import re
+import urllib.parse
+from typing import Any, Dict, List, Optional
+
+try:
+    from .storage_utils import create_safe_httpx_client
+except (ImportError, ValueError):
+    from core.storage_utils import create_safe_httpx_client  # type: ignore
+
+DEFAULT_MODEL_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+DEFAULT_MMPROJ_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+DEFAULT_MMPROJ_FILE = "mmproj-F16.gguf"
+
+_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_QUANT_EXTRACT_RE = re.compile(
+    r"((?:UD|AD|GSQ-RCO|IQ|Q)[-_]?[A-Za-z0-9_]+(?:_(?:XXS|XS|S|M|L|XL|K_S|K_M|K_L|K_XL|NL|0|1))?)$",
+    re.IGNORECASE,
+)
+
+MODEL_PRESETS: List[Dict[str, Any]] = [
+    {
+        "id": "unsloth-qwen4-35b-a3b",
+        "label": "Qwen4-35B-A3B 官方原版 (Unsloth Dynamic GGUF)",
+        "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+        "model_alias": "qwen4-35b-a3b",
+        "default_quant_free": "UD-IQ2_XXS",
+        "default_quant_pro": "UD-IQ3_XXS",
+        "quants": [
+            {"id": "UD-IQ2_XXS", "label": "UD-IQ2_XXS (~11GB VRAM · Free T4 首选)", "patterns": ["UD-IQ2_XXS/*"]},
+            {"id": "UD-IQ3_XXS", "label": "UD-IQ3_XXS (~16GB VRAM · Pro L4 推荐)", "patterns": ["UD-IQ3_XXS/*"]},
+            {"id": "UD-Q2_K_XL", "label": "UD-Q2_K_XL", "patterns": ["UD-Q2_K_XL/*"]},
+            {"id": "UD-Q3_K_XL", "label": "UD-Q3_K_XL", "patterns": ["UD-Q3_K_XL/*"]},
+            {"id": "Q4_K_M", "label": "Q4_K_M (A100/H100 推荐)", "patterns": ["*Q4_K_M*"]},
+        ],
+        "mmproj_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "mmproj_file": "mmproj-F16.gguf",
+        "is_qwen4": True,
+        "notes": "官方原版 Qwen4-35B-A3B，自带多模态 mmproj-F16.gguf。",
+    },
+    {
+        "id": "atomicchat-qwen4-uncensored",
+        "label": "Qwen4-35B-A3B-Uncensored (OpenUncensored · AtomicChat GGUF)",
+        "repo_id": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "source_base_repo": "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+        "model_alias": "qwen4-35b-a3b-uncensored",
+        "default_quant_free": "AD-IQ2_XXS",
+        "default_quant_pro": "AD-IQ3_S",
+        "quants": [
+            {
+                "id": "AD-IQ2_XXS",
+                "label": "AD-IQ2_XXS (Free T4 16GB 首选)",
+                "patterns": ["*AD-IQ2_XXS*.gguf"],
+            },
+            {
+                "id": "AD-IQ2_XS",
+                "label": "AD-IQ2_XS (T4/L4 均衡)",
+                "patterns": ["*AD-IQ2_XS*.gguf"],
+            },
+            {
+                "id": "AD-IQ3_S",
+                "label": "AD-IQ3_S (Pro L4 24GB 推荐)",
+                "patterns": ["*AD-IQ3_S*.gguf"],
+            },
+            {
+                "id": "AD-IQ4_XS",
+                "label": "AD-IQ4_XS (高显存推荐)",
+                "patterns": ["*AD-IQ4_XS*.gguf"],
+            },
+            {
+                "id": "AD-Q4_K_M",
+                "label": "AD-Q4_K_M (A100/H100 推荐)",
+                "patterns": ["*AD-Q4_K_M*.gguf"],
+            },
+        ],
+        "mmproj_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "mmproj_file": "mmproj-F16.gguf",
+        "is_qwen4": True,
+        "notes": "源自 OpenUncensored/Qwen4-35B-A3B-Uncensored 的 GGUF 量化版，自动复用官方 mmproj-F16.gguf 支持视觉。",
+    },
+    {
+        "id": "heretic-qwen4-uncensored",
+        "label": "Qwen4-35B-A3B-Uncensored Heretic v2 (OS-Software GGUF)",
+        "repo_id": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+        "source_base_repo": "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+        "model_alias": "qwen4-35b-a3b-heretic",
+        "default_quant_free": "GSQ-RCO-IQ2_S",
+        "default_quant_pro": "GSQ-RCO-IQ3_XXS",
+        "quants": [
+            {
+                "id": "GSQ-RCO-IQ2_S",
+                "label": "GSQ-RCO-IQ2_S (Free T4 推荐)",
+                "patterns": ["*GSQ-RCO-IQ2_S*.gguf"],
+            },
+            {
+                "id": "UD-Q2_K_XL",
+                "label": "UD-Q2_K_XL (T4/L4)",
+                "patterns": ["*UD-Q2_K_XL*.gguf"],
+            },
+            {
+                "id": "GSQ-RCO-IQ3_XXS",
+                "label": "GSQ-RCO-IQ3_XXS (Pro L4 推荐)",
+                "patterns": ["*GSQ-RCO-IQ3_XXS*.gguf"],
+            },
+            {
+                "id": "UD-Q3_K_XL",
+                "label": "UD-Q3_K_XL (Pro L4/A100)",
+                "patterns": ["*UD-Q3_K_XL*.gguf"],
+            },
+            {
+                "id": "UD-IQ4_XS",
+                "label": "UD-IQ4_XS (高显存推荐)",
+                "patterns": ["*UD-IQ4_XS*.gguf"],
+            },
+        ],
+        "mmproj_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "mmproj_file": "mmproj-F16.gguf",
+        "is_qwen4": True,
+        "notes": "Heretic v2 去审查版本 GGUF，支持自动复用官方 mmproj-F16.gguf。",
+    },
+]
+
+
+def normalize_hf_repo_id(raw: str) -> str:
+    """Normalize a HuggingFace URL or `owner/repo` string into a clean validated repo ID."""
+    txt = (raw or "").strip()
+    if not txt:
+        return DEFAULT_MODEL_REPO
+    if txt.startswith("http://") or txt.startswith("https://"):
+        parsed = urllib.parse.urlparse(txt)
+        host = (parsed.hostname or "").lower()
+        if host not in {"huggingface.co", "www.huggingface.co", "hf-mirror.com"}:
+            raise ValueError("仅支持 huggingface.co 或 hf-mirror.com 模型仓库链接")
+        parts = [p for p in parsed.path.strip("/").split("/") if p]
+        if len(parts) < 2:
+            raise ValueError(f"无法从链接中解析 HuggingFace 仓库 ID: {raw}")
+        txt = f"{parts[0]}/{parts[1]}"
+    txt = txt.strip("/")
+    if not _REPO_ID_RE.match(txt):
+        raise ValueError(f"非法的 HuggingFace 仓库格式（应为 owner/repo）: {raw}")
+    return txt
+
+
+def get_preset_by_repo(repo_id: str) -> Optional[Dict[str, Any]]:
+    norm = (repo_id or "").strip().lower()
+    for p in MODEL_PRESETS:
+        if p["repo_id"].lower() == norm:
+            return p
+    return None
+
+
+def derive_model_alias(repo_id: str) -> str:
+    preset = get_preset_by_repo(repo_id)
+    if preset:
+        return str(preset["model_alias"])
+    name = repo_id.split("/")[-1].strip().lower()
+    name = re.sub(r"-gguf$", "", name)
+    name = re.sub(r"[^a-z0-9._-]+", "-", name).strip("-")
+    return name or "qwen4-35b-a3b"
+
+
+def resolve_quant_patterns(repo_id: str, quant: str, explicit_patterns: Optional[List[str]] = None) -> List[str]:
+    """Return `snapshot_download` allow_patterns for the chosen repo and quant."""
+    if explicit_patterns:
+        cleaned = [str(p).strip() for p in explicit_patterns if str(p).strip()]
+        if cleaned:
+            return cleaned
+    preset = get_preset_by_repo(repo_id)
+    if preset:
+        for q in preset.get("quants") or []:
+            if q["id"].lower() == quant.lower() and q.get("patterns"):
+                return list(q["patterns"])
+    q_clean = (quant or "").strip()
+    if not q_clean:
+        return ["*.gguf"]
+    if q_clean.lower().endswith(".gguf"):
+        return [q_clean]
+    # Covers both subdirectory layout (`UD-IQ2_XXS/*`) and flat root layout (`*AD-IQ2_XXS*.gguf`)
+    return [f"{q_clean}/*", f"*{q_clean}*.gguf"]
+
+
+def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
+    """Classify a HuggingFace repo's file list into selectable GGUF quants and mmproj files."""
+    mmproj_files: List[str] = []
+    grouped: Dict[str, Dict[str, Any]] = {}
+    safetensors_count = 0
+
+    for fn in filenames:
+        if not isinstance(fn, str) or not fn.strip():
+            continue
+        low = fn.lower()
+        if low.endswith(".safetensors"):
+            safetensors_count += 1
+            continue
+        if not low.endswith(".gguf"):
+            continue
+        base = fn.rsplit("/", 1)[-1]
+        base_low = base.lower()
+        if "mmproj" in base_low:
+            mmproj_files.append(fn)
+            continue
+        if "lora" in base_low:
+            continue
+
+        if "/" in fn:
+            quant_key = fn.split("/", 1)[0]
+            pattern = f"{quant_key}/*"
+        else:
+            stem = _SHARD_RE.sub("", base)
+            if stem.lower().endswith(".gguf"):
+                stem = stem[:-5]
+            m = _QUANT_EXTRACT_RE.search(stem)
+            quant_key = m.group(1) if m else stem
+            pattern = f"*{quant_key}*.gguf" if _SHARD_RE.search(base) else fn
+
+        slot = grouped.setdefault(
+            quant_key,
+            {"id": quant_key, "label": quant_key, "patterns": [pattern], "files": []},
+        )
+        slot["files"].append(fn)
+
+    quants: List[Dict[str, Any]] = []
+    for key in sorted(grouped.keys()):
+        item = grouped[key]
+        files = sorted(item["files"])
+        shard_note = f" ({len(files)} 分片)" if len(files) > 1 else ""
+        quants.append({
+            "id": item["id"],
+            "label": f"{item['id']}{shard_note}",
+            "patterns": item["patterns"],
+            "files": files,
+        })
+
+    mmproj_files.sort(key=lambda x: (0 if "f16" in x.lower() else 1, x))
+    chosen_mmproj = mmproj_files[0] if mmproj_files else ""
+    is_qwen4 = "qwen4" in repo_id.lower()
+    fallback_mmproj_repo = DEFAULT_MMPROJ_REPO if (not chosen_mmproj and is_qwen4 and "35b" in repo_id.lower()) else ""
+    fallback_mmproj_file = DEFAULT_MMPROJ_FILE if fallback_mmproj_repo else ""
+
+    return {
+        "repo_id": repo_id,
+        "model_alias": derive_model_alias(repo_id),
+        "is_qwen4": is_qwen4,
+        "has_gguf": len(quants) > 0,
+        "safetensors_count": safetensors_count,
+        "quants": quants,
+        "mmproj_files": mmproj_files,
+        "mmproj_repo": repo_id if chosen_mmproj else fallback_mmproj_repo,
+        "mmproj_file": chosen_mmproj or fallback_mmproj_file,
+        "uses_fallback_mmproj": bool(not chosen_mmproj and fallback_mmproj_repo),
+    }
+
+
+def inspect_hf_model_repo(repo_input: str, *, http_proxy: str = "") -> Dict[str, Any]:
+    """Inspect a HuggingFace repo via Hub API; suggest GGUF repos if user passed a Safetensors base repo."""
+    repo_id = normalize_hf_repo_id(repo_input)
+    with create_safe_httpx_client(http_proxy=http_proxy, timeout=20.0, follow_redirects=True) as cli:
+        r = cli.get(f"https://huggingface.co/api/models/{repo_id}")
+        if r.status_code == 404:
+            raise ValueError(f"HuggingFace 未找到仓库: {repo_id}")
+        if r.status_code == 401 or r.status_code == 403:
+            raise ValueError(f"仓库 {repo_id} 为私有或受限访问（HTTP {r.status_code}）")
+        r.raise_for_status()
+        data = r.json()
+        siblings = [str(s.get("rfilename") or "") for s in (data.get("siblings") or []) if isinstance(s, dict)]
+        parsed = parse_gguf_siblings(repo_id, siblings)
+        parsed["downloads"] = int(data.get("downloads") or 0)
+        parsed["likes"] = int(data.get("likes") or 0)
+        parsed["suggested_gguf_repos"] = []
+
+        if not parsed["has_gguf"]:
+            model_tail = repo_id.split("/")[-1]
+            suggestions: List[Dict[str, Any]] = []
+            # Include matching built-in presets first
+            for p in MODEL_PRESETS:
+                if (p.get("source_base_repo") or "").lower() == repo_id.lower():
+                    suggestions.append({
+                        "repo_id": p["repo_id"],
+                        "label": p["label"],
+                        "downloads": 0,
+                        "preset_id": p["id"],
+                    })
+            seen = {s["repo_id"].lower() for s in suggestions}
+            try:
+                sr = cli.get(
+                    "https://huggingface.co/api/models",
+                    params={"search": model_tail, "limit": 12},
+                )
+                if sr.status_code == 200:
+                    for item in sr.json():
+                        if not isinstance(item, dict):
+                            continue
+                        cid = str(item.get("id") or "")
+                        if cid and "gguf" in cid.lower() and cid.lower() not in seen:
+                            seen.add(cid.lower())
+                            suggestions.append({
+                                "repo_id": cid,
+                                "label": f"{cid} (下载量: {int(item.get('downloads') or 0)})",
+                                "downloads": int(item.get("downloads") or 0),
+                            })
+            except Exception:
+                pass
+            parsed["suggested_gguf_repos"] = suggestions[:8]
+            parsed["warning"] = (
+                f"仓库 {repo_id} 为原始 Safetensors 权重（不含 .gguf 文件），llama.cpp 无法直接加载。"
+                "请从下方推荐列表中一键切换至对应的 GGUF 量化仓库。"
+            )
+        return parsed

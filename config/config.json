@@ -1,0 +1,20 @@
+{
+  "port": 18795,
+  "colab_bridge_dir": "",
+  "default_session_name": "qwen4-studio",
+  "http_proxy": "",
+  "gateway_api_key": "",
+  "preferred_mode": "free",
+  "default_quant_free": "UD-IQ2_XXS",
+  "default_quant_pro": "UD-IQ3_XXS",
+  "default_ctx_free": 8192,
+  "default_ctx_pro": 16384,
+  "llama_tag": "b13075",
+  "llama_port": 8081,
+  "heartbeat_interval_sec": 120,
+  "pro_idle_stop_minutes": 30,
+  "direct_base_url": "http://127.0.0.1:8081",
+  "direct_api_key": "",
+  "direct_model": "qwen4-35b-a3b",
+  "max_upload_mb": 128
+}
