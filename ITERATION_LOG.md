@@ -1,5 +1,38 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.0.4 (2026-12-09) — 极致显存压榨、动态 MoE 专家缓存解锁 4-bit 与一键实机微基准
+- **KV & MTP 零浪费闭环**（`remote_qwen4_worker.py` / `runtime_manager.py` / `config.json` / `main.py`）：
+  - 默认引擎升级至 **`llama.cpp b13098`**（含 CUDA 融合重叠修复与加载中止修复）；
+  - 启用 MTP 时同步注入 `--cache-type-k-draft` / `--cache-type-v-draft` 与主模型 KV 精度一致，堵住 `llama.cpp` 草稿上下文默认回退 `F16` 吃显存的暗坑；
+  - 纯文本模式默认开启 `--cache-reuse 256` 降低多轮与编码续聊 TTFT，开启多模态视觉时自动省略防告警；
+  - Free 模式（12.67 GB RAM）默认 `--cache-ram` 调整为 `2048 MB`，为 N-gram `mmap` 热点页留出充足系统页缓存。
+- **动态 MoE 专家缓存（`-cmoe` / `--moe-cache-mib`）与 4-bit 质量预设**（`remote_qwen4_worker.py` / `model_catalog.py` / `index.html` / `app.js`）：
+  - 在默认 Unsloth 目录新增 `UD-Q4_K_XL`，部署页新增「🧠 4-bit 质量优先（动态 MoE 缓存）」一键预设；
+  - 按显卡总显存/上下文/KV/视觉/外挂 MTP 自动估算安全 `moe_cache_mib`（T4 ~9.5 GiB、L4 ~15.4 GiB；≥36GB 高显存卡自动跳过 `-cmoe`），遇 CUDA OOM 自动按 70% 收缩预算重试。
+- **可选外挂独立 MTP 草案头（`-md` / `-ngld 99`）与 Pro 并发槽位（`-np`）**：
+  - `model_catalog.py` 内置官方 `MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf`（1.47 GiB）与 `Q8_0.gguf`（1.87 GiB）外挂选项，兼顾第三方无内置 MTP 仓与 Pro 高接受率场景（严格路径穿越拦截）；
+  - Free 锁定 `-np 1` 防 OOM，Pro 开放 `1~4` 并发槽位并实时显示单槽可用上下文。
+- **一键实机微基准测速（Benchmark）与持久化横向对比**（新增 `benchmark_runner.py` + `studio_router.py` + 响应式对比表）：
+  - 新增 `POST /api/runtime/benchmark`、`GET /api/runtime/benchmarks`、`DELETE /api/runtime/benchmarks`，自动执行 3 段确定性探针（短对话 + 代码生成 + 同前缀缓存复用），精确提取 `llama-server` `timings`（`TTFT`、`Prefill`、`Decode tok/s`、`MTP 接受率`、`cache_n` 前缀命中）并原子落盘 `data/benchmarks.json`（兼容无 `timings` 外部端点降级估算）。
+- **在线同名会话算力卡沿用与热重启优化**（`runtime_manager.py` / `remote_qwen4_worker.py` / `app.js`）：
+  - 遇到 `SESSION_EXISTS` 或客户端内同账号/同会话/同 GPU 规格重新部署时，自动先执行 `list_runtimes(sync_remote=True)` 核验硬件规格与 `nvidia-smi` 真活探活；在线且规格一致则直接沿用现有算力卡（免 `stop_runtime` 重申 GPU、保留 `/content` 已缓存的 `llama.cpp` 与 GGUF 权重），硬件不匹配、内核失联或显式 `reuse_existing=False` 时才自动清理重申。
+  - 引入 `deploy_id` 防旧 `status.json` 假就绪竞态，启动新 `worker.py` 前先优雅清理旧 `worker.py`/`llama-server`/`cloudflared` 释放显存；远端 `worker.py` 复用节点已有 `llama.cpp` 与 `huggingface_hub` 依赖免重复 `pip install`，并在 `/content` 可用磁盘低于 `28 GiB` 时自动清理旧版本引擎与其他量化缓存防多档位切换写满磁盘。
+- **零静默全链路部署进度可视化**（`remote_qwen4_worker.py` / `runtime_manager.py` / `index.html` / `styles.css` / `app.js`）：
+  - 远端 `worker.py` 为引擎 `wget`、首次 `pip install`、主模型/视觉投影/外挂 MTP `snapshot_download`（基于 `HfApi` 预期总字节 + 本地 `.cache/huggingface/download/*.incomplete` 实时增量字节，每 3s 刷新已下 GB/百分比/实时 MB/s/预计剩余时间）、`loading_model`（每 5s 附带显存变化）及 `warming_up`（每 5s 附带 RAM/VRAM 分页增长）全部接入后台守护进度采样线程；
+  - `runtime_manager.py` 默认部署轮询间隔由 `10s` 降至 `4s`，修复此前“同阶段内忽略所有进度文案刷新”的静默缺陷（约每 `12s` 增量写入进度日志、无新文案 `24s` 补发在途心跳），并在 `/api/runtime/status` 暴露 `deploy_progress` 与 `deploy_elapsed_sec`；
+  - 前端遥测卡新增流动式「部署总进度」进度条、实时速度/ETA 明细、每秒跳动的已用时长计时器及全中文阶段徽标。
+- **2-bit 满显存误开 `-cmoe` 防护与内核 WebSocket 实时真流式中继**（`remote_qwen4_worker.py` / `bridge_worker_cli.py` / `bridge_adapter.py` / `upstream_client.py` / `app.js`）：
+  - 远端自动估算已下载主模型权重的显存占用（`_estimate_gpu_model_mib`），当 2-bit 档位可完整常驻 GPU 显存且未手动指定预算时自动跳过 `-cmoe`，避免把原本可常驻显存的 2-bit 专家误踢回内存/磁盘导致跌至个位数 tok/s；同步校准 T4/L4 自动 MoE 缓存预留，释放 ~1~1.5 GiB 额外热专家缓存，前端选 2-bit 时同步展示红橙色防误触警示；
+  - 彻底重构 `kernel_relay` 流式链路：在 `bridge_worker_cli.py` + `bridge_adapter.py` 新增基于 Colab 原生 Jupyter `iopub` WebSocket 的长驻守护模式（`--stream-daemon` / `exec_code_stream` / `close_stream_daemon`），多轮对话复用单条常驻连接免每轮冷启动（自动断线重连、退出对称回收），即使 Cloudflared 遇 429 限流也能秒出首字逐字流式输出；同时将 `cloudflared` 重试提升至 3 次（含协议切换退避）。
+- **199 MiB Heretic-v2 轻量 LoRA 叠加与去双重热身**（`model_catalog.py` / `runtime_manager.py` / `remote_qwen4_worker.py` / `studio_router.py` / `index.html` / `app.js`）：
+  - 新增 `LORA_PRESETS`（内置 `OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF` 的 `198.8 MiB` `lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf`）与仓库自动发现 `lora_files`，支持官方 `UD-IQ2_XXS`（10.7 GiB 轻表）直接叠加 `--lora` 获无审查能力并防路径穿越；
+  - `llama-server` 启动追加 `--no-warmup` 消除引擎内置静默空跑热身，仅保留单次带 `enable_thinking: false` 与实时进度上报的 1-token 热身，冷启动可省 ~3 分钟。
+- **单句级智能自适应思考（代码/数学满血）与零旋钮 MTP 置信度早停**（`coding_gateway_adapter.py` / `studio_router.py` / `remote_qwen4_worker.py` / `index.html` / `styles.css` / `app.js`）：
+  - 新增 `resolve_thinking_params()` 与对话工具栏单句思考切换器（`🧠 智能自适应` / `🔬 深度推理` / `⚡ 快速直答`，免重部署、本地持久化）：凡涉及代码、数学公式/证明、附件或多行实质问题均自动开启无限深度思考（`enable_thinking=True, reasoning_budget_tokens=-1`），仅对寒暄/短句自动秒回；
+  - Codex `/v1/responses` 的 `reasoning.effort`（`none/low/medium/high`）与 Claude Code `/v1/messages` 的 `thinking.budget_tokens` 均自动映射透传至 `llama-server` 单请求参数；
+  - 启用 MTP 时后端无感附加 `--spec-draft-p-min 0.20`（零界面旋钮、零输出偏差），高确定性代码/数学拉满 3 词连猜，低置信度闲聊自动毫秒早停。
+- 新增 27 项红灯先验 TDD 用例，全量测试升级至 **72/72 全通过**，通过 3 层零隐私门禁并发布 GitHub Release **`v0.0.4`**。
+
 ## v0.0.3 (2026-12-09) — 全链路 16 项高危/边界漏洞修复与稳定性加固
 - **远端推理与显存自愈加固**（`remote_qwen4_worker.py` / `model_catalog.py` / `runtime_manager.py`）：
   - **MTP 草案头隔离与精确量化匹配**：`model_catalog.py` 与远端下载器强制将 `MTP/` 目录及 `mtp-*` 草案头与主模型量化分片分离，禁止误选为底座模型；支持嵌套目录（如 `recompute-20261205/gguf/`）独立拆解，并用负向后顾边界正则防止 `IQ2_XXS` 误匹配 `UD-IQ2_XXS`。

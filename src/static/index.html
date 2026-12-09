@@ -109,6 +109,11 @@
                 <input id="chat-doc-input" type="file" multiple accept=".pdf,.docx,.xlsx,.xlsm,.pptx,.csv,.doc,.xls,.ppt,.txt,.md,.json,.py,.log" hidden>
               </label>
               <button type="button" id="btn-open-drive-chat" class="btn btn-ghost btn-sm">☁️ Drive 文档库</button>
+              <select id="chat-thinking-mode" class="input-ctrl composer-select" title="单句切换思考深度（免重部署）：代码和数学题建议保持智能自适应或深度推理">
+                <option value="auto" selected>🧠 思考：智能自适应（代码/数学满血）</option>
+                <option value="deep">🔬 思考：深度推理（无限草稿）</option>
+                <option value="fast">⚡ 思考：快速直答（本句秒回）</option>
+              </select>
               <span id="media-hint" class="muted-text"></span>
             </div>
             <div class="composer-row">
@@ -264,7 +269,9 @@
             </div>
 
             <div class="preset-strip">
-              <button type="button" id="btn-preset-coding" class="btn btn-primary btn-sm">⚡ 一键套用：编码 Agent 极速预设（Codex / OpenCode / Claude Code）</button>
+              <button type="button" id="btn-preset-t4fast" class="btn btn-primary btn-sm">🚀 T4 2-bit 全显存极速</button>
+              <button type="button" id="btn-preset-coding" class="btn btn-ghost btn-sm">⚡ 编码 Agent 极速预设</button>
+              <button type="button" id="btn-preset-moe4bit" class="btn btn-ghost btn-sm">🧠 4-bit 质量优先（动态 MoE 缓存）</button>
               <button type="button" id="btn-preset-chat" class="btn btn-ghost btn-sm">💬 恢复通用对话预设</button>
             </div>
 
@@ -311,6 +318,38 @@
                   <option value="coding">编码 Agent 模式（temp=0.4 · penalty=0 · 去旧思考）</option>
                 </select>
               </label>
+              <label>
+                <span>MTP 草案头来源（草稿 KV 自动同步量化）</span>
+                <select id="deploy-mtp-external" class="input-ctrl">
+                  <option value="">模型内置 MTP 层（默认 · 免额外下载）</option>
+                </select>
+              </label>
+              <label>
+                <span>LoRA 去审查 / 风格补丁（--lora · 约 200MB）</span>
+                <select id="deploy-lora" class="input-ctrl">
+                  <option value="">不加载 LoRA 补丁（保持底座原样）</option>
+                </select>
+                <small id="lora-hint" class="muted-text"></small>
+              </label>
+              <label>
+                <span>前缀缓存复用（--cache-reuse · 降低 TTFT）</span>
+                <select id="deploy-cache-reuse" class="input-ctrl">
+                  <option value="256" selected>256 tokens（推荐 · 纯文本秒开续聊）</option>
+                  <option value="512">512 tokens（长系统提示词复用）</option>
+                  <option value="0">关闭（0）</option>
+                </select>
+                <small id="cache-reuse-hint" class="muted-text"></small>
+              </label>
+              <label id="wrap-n-parallel" hidden>
+                <span>Pro 并发槽位（-np · 多 Agent 并发）</span>
+                <select id="deploy-n-parallel" class="input-ctrl">
+                  <option value="1" selected>1（单路最快 · 推荐默认）</option>
+                  <option value="2">2（双并发 · 需适当加大上下文）</option>
+                  <option value="3">3（三并发）</option>
+                  <option value="4">4（四并发 · 仅大显存推荐）</option>
+                </select>
+                <small id="n-parallel-hint" class="muted-text"></small>
+              </label>
               <label id="wrap-pro-idle" hidden>
                 <span>Pro 闲置自动停机（分钟）</span>
                 <input id="deploy-pro-idle" type="number" min="5" max="240" value="30" class="input-ctrl">
@@ -322,6 +361,10 @@
                 <input id="deploy-vision" type="checkbox">
                 <span>启用多模态视觉（加载 mmproj-F16.gguf）</span>
               </label>
+              <label class="check-item">
+                <input id="deploy-moe-cache" type="checkbox">
+                <span>启用动态 MoE 专家缓存（-cmoe / --moe-cache-mib · 16GB/24GB 解锁 4-bit）</span>
+              </label>
               <label class="check-item" id="wrap-high-mem" hidden>
                 <input id="deploy-high-mem" type="checkbox" checked>
                 <span>启用 High-RAM（推荐 53GB 内存防 mmap OOM）</span>
@@ -330,6 +373,18 @@
                 <input id="deploy-tunnel" type="checkbox" checked>
                 <span>开启加密 Cloudflared 流式隧道（关闭则走内核中继兜底）</span>
               </label>
+            </div>
+
+            <div id="moe-cache-options" class="form-grid moe-subgrid" hidden>
+              <label>
+                <span>MoE 显存缓存预算 MiB（0 = 按 GPU 自动估算）</span>
+                <input id="deploy-moe-mib" type="number" min="0" max="65536" step="256" value="0" class="input-ctrl">
+              </label>
+              <label>
+                <span>CPU 辅助计算比例（0.0 ~ 1.0，T4 建议 0）</span>
+                <input id="deploy-moe-cpu-share" type="number" min="0" max="1" step="0.05" value="0" class="input-ctrl">
+              </label>
+              <div id="moe-cache-tip" class="notice-box full-span"></div>
             </div>
 
             <div id="free-ram-warning" class="notice-box notice-warn">
@@ -416,6 +471,14 @@
               <span id="telemetry-stage" class="badge badge-idle">待机</span>
             </div>
             <p id="telemetry-message" class="status-line">尚未启动或连接推理服务。</p>
+            <div id="deploy-progress-block" class="meter-block deploy-progress-block" hidden>
+              <div class="meter-label">
+                <span id="deploy-progress-label">部署总进度</span>
+                <span id="deploy-progress-text">0%</span>
+              </div>
+              <div class="meter-bar"><div id="deploy-progress-fill" class="meter-fill meter-deploy" style="width:0%"></div></div>
+              <div id="deploy-progress-detail" class="muted-text small-note"></div>
+            </div>
             <div class="meter-block">
               <div class="meter-label">
                 <span>GPU 显存 (VRAM)</span>
@@ -431,6 +494,35 @@
               <div class="meter-bar"><div id="ram-fill" class="meter-fill meter-ram" style="width:0%"></div></div>
             </div>
             <div id="telemetry-meta" class="meta-kv-grid"></div>
+          </div>
+
+          <div class="panel-card benchmark-card">
+            <div class="card-header-row">
+              <strong>⚡ 一键实机微基准（Benchmark 对比）</strong>
+              <div class="toolbar-actions">
+                <button type="button" id="btn-run-benchmark" class="btn btn-primary btn-xs">⚡ 运行测速</button>
+                <button type="button" id="btn-clear-benchmarks" class="btn btn-ghost btn-xs">清空记录</button>
+              </div>
+            </div>
+            <div id="benchmark-status" class="muted-text small-note">就绪后点击「运行测速」，自动执行 3 段确定性探针（短对话 + 代码生成 + 同前缀缓存复用）并落盘横向对比。</div>
+            <div tabindex="0" role="region" aria-labelledby="benchmark-table-caption" class="bench-table-wrap">
+              <table id="benchmark-table" class="bench-table">
+                <caption id="benchmark-table-caption" class="sr-only">Qwen4 推理运行时历史测速对比表</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">配置摘要</th>
+                    <th scope="col">TTFT</th>
+                    <th scope="col">Prefill</th>
+                    <th scope="col">对话 Decode</th>
+                    <th scope="col">代码 Decode</th>
+                    <th scope="col">MTP 接受率</th>
+                    <th scope="col">前缀命中</th>
+                    <th scope="col">显存 / 内存</th>
+                  </tr>
+                </thead>
+                <tbody id="benchmark-tbody"></tbody>
+              </table>
+            </div>
           </div>
 
           <div class="panel-card log-card">

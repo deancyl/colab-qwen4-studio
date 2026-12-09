@@ -22,6 +22,44 @@ except (ImportError, ValueError):
 DEFAULT_MODEL_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 DEFAULT_MMPROJ_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 DEFAULT_MMPROJ_FILE = "mmproj-F16.gguf"
+DEFAULT_MTP_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+DEFAULT_LORA_REPO = "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF"
+
+EXTERNAL_MTP_PRESETS: List[Dict[str, str]] = [
+    {
+        "id": "",
+        "repo": "",
+        "file": "",
+        "label": "模型内置 MTP 层（默认 · 免额外下载）",
+    },
+    {
+        "id": "unsloth-mtp-q4k",
+        "repo": DEFAULT_MTP_REPO,
+        "file": "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf",
+        "label": "外挂官方 MTP Q4_K（1.47 GiB · 补齐第三方无 MTP 仓 / T4 友好）",
+    },
+    {
+        "id": "unsloth-mtp-q8",
+        "repo": DEFAULT_MTP_REPO,
+        "file": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        "label": "外挂官方 MTP Q8_0（1.87 GiB · 最高接受率 1.63x · Pro 推荐）",
+    },
+]
+
+LORA_PRESETS: List[Dict[str, str]] = [
+    {
+        "id": "",
+        "repo": "",
+        "file": "",
+        "label": "不加载 LoRA 补丁（保持底座原样）",
+    },
+    {
+        "id": "heretic-v2-lora",
+        "repo": DEFAULT_LORA_REPO,
+        "file": "lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf",
+        "label": "Heretic-v2 无审查 LoRA（199 MiB · 强推叠加官方 UD-IQ2_XXS，免下 21GB 巨表！）",
+    },
+]
 
 _REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
@@ -47,6 +85,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
             {"id": "UD-IQ3_XXS", "label": "UD-IQ3_XXS (~16GB VRAM · Pro L4 推荐)", "patterns": ["UD-IQ3_XXS/*"]},
             {"id": "UD-Q2_K_XL", "label": "UD-Q2_K_XL", "patterns": ["UD-Q2_K_XL/*"]},
             {"id": "UD-Q3_K_XL", "label": "UD-Q3_K_XL", "patterns": ["UD-Q3_K_XL/*"]},
+            {"id": "UD-Q4_K_XL", "label": "UD-Q4_K_XL (~23GB · Pro L4 动态 MoE 缓存 / A100 推荐)", "patterns": ["UD-Q4_K_XL/*"]},
             {"id": "Q4_K_M", "label": "Q4_K_M (A100/H100 推荐)", "patterns": ["*Q4_K_M*"]},
         ],
         "mmproj_repo": "unsloth/Qwen4-35B-A3B-GGUF",
@@ -199,6 +238,7 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
     """Classify a HuggingFace repo's file list into selectable GGUF quants, mmproj, and standalone MTP heads."""
     mmproj_files: List[str] = []
     mtp_files: List[str] = []
+    lora_files: List[str] = []
     grouped: Dict[str, Dict[str, Any]] = {}
     safetensors_count = 0
 
@@ -220,6 +260,7 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
             mmproj_files.append(norm_fn)
             continue
         if "lora" in base_low or "lora" in dir_parts_low:
+            lora_files.append(norm_fn)
             continue
         if "mtp" in dir_parts_low or base_low.startswith("mtp-"):
             mtp_files.append(norm_fn)
@@ -265,6 +306,7 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
 
     mmproj_files.sort(key=lambda x: (0 if "f16" in x.lower() else 1, x))
     mtp_files.sort()
+    lora_files.sort()
     chosen_mmproj = mmproj_files[0] if mmproj_files else ""
     is_qwen4 = "qwen4" in repo_id.lower()
     fallback_mmproj_repo = DEFAULT_MMPROJ_REPO if (not chosen_mmproj and is_qwen4 and "35b" in repo_id.lower()) else ""
@@ -279,6 +321,7 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
         "quants": quants,
         "mmproj_files": mmproj_files,
         "mtp_files": mtp_files,
+        "lora_files": lora_files,
         "mmproj_repo": repo_id if chosen_mmproj else fallback_mmproj_repo,
         "mmproj_file": chosen_mmproj or fallback_mmproj_file,
         "uses_fallback_mmproj": bool(not chosen_mmproj and fallback_mmproj_repo),

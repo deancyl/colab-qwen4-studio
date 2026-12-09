@@ -20,10 +20,18 @@ from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 try:
+    from ..core.benchmark_runner import clear_benchmark_history, load_benchmark_history, run_runtime_benchmark
     from ..core.bridge_adapter import BridgeAdapterError
     from ..core.chat_store import DEFAULT_SYSTEM_PROMPTS
+    from ..core.coding_gateway_adapter import resolve_thinking_params
     from ..core.desktop_shell import compute_disk_build_id
-    from ..core.model_catalog import DEFAULT_MODEL_REPO, MODEL_PRESETS, inspect_hf_model_repo
+    from ..core.model_catalog import (
+        DEFAULT_MODEL_REPO,
+        EXTERNAL_MTP_PRESETS,
+        LORA_PRESETS,
+        MODEL_PRESETS,
+        inspect_hf_model_repo,
+    )
     from ..core.storage_utils import (
         atomic_write_json,
         atomic_write_text,
@@ -35,10 +43,18 @@ try:
     )
     from ..core.upstream_client import UpstreamError
 except (ImportError, ValueError):
+    from core.benchmark_runner import clear_benchmark_history, load_benchmark_history, run_runtime_benchmark  # type: ignore
     from core.bridge_adapter import BridgeAdapterError  # type: ignore
     from core.chat_store import DEFAULT_SYSTEM_PROMPTS  # type: ignore
+    from core.coding_gateway_adapter import resolve_thinking_params  # type: ignore
     from core.desktop_shell import compute_disk_build_id  # type: ignore
-    from core.model_catalog import DEFAULT_MODEL_REPO, MODEL_PRESETS, inspect_hf_model_repo  # type: ignore
+    from core.model_catalog import (  # type: ignore
+        DEFAULT_MODEL_REPO,
+        EXTERNAL_MTP_PRESETS,
+        LORA_PRESETS,
+        MODEL_PRESETS,
+        inspect_hf_model_repo,
+    )
     from core.storage_utils import (  # type: ignore
         atomic_write_json,
         atomic_write_text,
@@ -107,6 +123,7 @@ def create_studio_router(
     resolved_logs_dir = Path(logs_dir).resolve() if logs_dir is not None else (data_dir / "logs")
     resolved_logs_dir.mkdir(parents=True, exist_ok=True)
     cfg_lock = threading.Lock()
+    bench_lock = threading.Lock()
     agent_runs_lock = threading.Lock()
     agent_cancel_events: Dict[str, threading.Event] = {}
     local_override_keys = (
@@ -120,8 +137,17 @@ def create_studio_router(
         "default_enable_vision_free",
         "default_enable_vision_pro",
         "default_mtp_draft_max",
+        "default_mtp_model_repo",
+        "default_mtp_model_file",
+        "default_lora_repo",
+        "default_lora_file",
         "default_kv_cache_type",
         "default_sampling_profile",
+        "default_cache_reuse",
+        "default_moe_cache_enabled",
+        "default_moe_cache_mib",
+        "default_moe_cache_cpu_share",
+        "default_n_parallel",
         "direct_base_url",
         "direct_model",
         "pro_idle_stop_minutes",
@@ -231,8 +257,17 @@ def create_studio_router(
                 "default_enable_vision_free": bool(cfg.get("default_enable_vision_free", False)),
                 "default_enable_vision_pro": bool(cfg.get("default_enable_vision_pro", True)),
                 "default_mtp_draft_max": int(cfg.get("default_mtp_draft_max") if cfg.get("default_mtp_draft_max") is not None else 3),
+                "default_mtp_model_repo": str(cfg.get("default_mtp_model_repo") or ""),
+                "default_mtp_model_file": str(cfg.get("default_mtp_model_file") or ""),
+                "default_lora_repo": str(cfg.get("default_lora_repo") or ""),
+                "default_lora_file": str(cfg.get("default_lora_file") or ""),
                 "default_kv_cache_type": str(cfg.get("default_kv_cache_type") or "q8_0"),
                 "default_sampling_profile": str(cfg.get("default_sampling_profile") or "chat"),
+                "default_cache_reuse": int(cfg.get("default_cache_reuse") if cfg.get("default_cache_reuse") is not None else 256),
+                "default_moe_cache_enabled": bool(cfg.get("default_moe_cache_enabled", False)),
+                "default_moe_cache_mib": int(cfg.get("default_moe_cache_mib") or 0),
+                "default_moe_cache_cpu_share": float(cfg.get("default_moe_cache_cpu_share") or 0.0),
+                "default_n_parallel": int(cfg.get("default_n_parallel") or 1),
                 "direct_base_url": str(cfg.get("direct_base_url") or "http://127.0.0.1:8081"),
                 "direct_model": str(cfg.get("direct_model") or "qwen4-35b-a3b"),
                 "pro_idle_stop_minutes": int(cfg.get("pro_idle_stop_minutes") or 30),
@@ -240,6 +275,8 @@ def create_studio_router(
                 "drive_account": str(cfg.get("drive_account") or "auto"),
                 "drive_root_folder": str(cfg.get("drive_root_folder") or "ColabQwen4Studio"),
                 "model_presets": MODEL_PRESETS,
+                "external_mtp_presets": EXTERNAL_MTP_PRESETS,
+                "lora_presets": LORA_PRESETS,
                 "system_presets": DEFAULT_SYSTEM_PROMPTS,
             },
         }
@@ -392,8 +429,17 @@ def create_studio_router(
                     "default_model_repo": str(st.get("model_repo") or p.get("model_repo") or cfg.get("default_model_repo") or DEFAULT_MODEL_REPO),
                     "pro_idle_stop_minutes": int(st.get("pro_idle_stop_minutes") or cfg.get("pro_idle_stop_minutes") or 30),
                     "default_mtp_draft_max": int(st.get("mtp_draft_max") if st.get("mtp_draft_max") is not None else cfg.get("default_mtp_draft_max", 3)),
+                    "default_mtp_model_repo": str(st.get("mtp_model_repo") or ""),
+                    "default_mtp_model_file": str(st.get("mtp_model_file") or ""),
+                    "default_lora_repo": str(st.get("lora_repo") or ""),
+                    "default_lora_file": str(st.get("lora_file") or ""),
                     "default_kv_cache_type": str(st.get("kv_cache_type") or cfg.get("default_kv_cache_type") or "q8_0"),
                     "default_sampling_profile": str(st.get("sampling_profile") or cfg.get("default_sampling_profile") or "chat"),
+                    "default_cache_reuse": int(st.get("cache_reuse") if st.get("cache_reuse") is not None else cfg.get("default_cache_reuse", 256)),
+                    "default_moe_cache_enabled": bool(st.get("moe_cache_enabled", False)),
+                    "default_moe_cache_mib": int(st.get("moe_cache_mib") or 0),
+                    "default_moe_cache_cpu_share": float(st.get("moe_cache_cpu_share") or 0.0),
+                    "default_n_parallel": int(st.get("n_parallel") or 1),
                 }
                 if dep_mode == "pro":
                     updates["default_quant_pro"] = str(st.get("quant") or cfg.get("default_quant_pro") or "UD-IQ3_XXS")
@@ -437,6 +483,33 @@ def create_studio_router(
     def api_runtime_stop(payload: Optional[Dict[str, Any]] = None):
         release = bool((payload or {}).get("release_colab", True))
         return runtime_mgr.stop_active_runtime(release_colab=release)
+
+    @router.get("/api/runtime/benchmarks")
+    def api_list_runtime_benchmarks():
+        return {"ok": True, "records": load_benchmark_history(data_dir)}
+
+    @router.delete("/api/runtime/benchmarks")
+    def api_clear_runtime_benchmarks():
+        clear_benchmark_history(data_dir)
+        return {"ok": True, "records": []}
+
+    @router.post("/api/runtime/benchmark")
+    async def api_run_runtime_benchmark():
+        if not bench_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="已有实机测速正在进行中，请等待当前测速完成。")
+        try:
+            return await asyncio.to_thread(
+                run_runtime_benchmark,
+                upstream=upstream,
+                runtime_mgr=runtime_mgr,
+                data_dir=data_dir,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except UpstreamError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        finally:
+            bench_lock.release()
 
     # ========================= Chat Studio (Multi-Session + Multimodal SSE) =========================
 
@@ -641,6 +714,14 @@ def create_studio_router(
             "max_tokens": _safe_studio_int(payload.get("max_tokens"), 4096, lo=1, hi=65536, field="max_tokens"),
             "stream": True,
         }
+        thinking_mode = str(payload.get("thinking_mode") or "auto").strip().lower()
+        t_params = resolve_thinking_params(
+            thinking_mode,
+            text=text,
+            has_attachments=bool(images or doc_ids),
+        )
+        oai_req["chat_template_kwargs"] = t_params["chat_template_kwargs"]
+        oai_req["reasoning_budget_tokens"] = t_params["reasoning_budget_tokens"]
 
         async def _gen_sse():
             full_parts: List[str] = []

@@ -182,6 +182,54 @@ def sanitize_openai_tools_and_payload(
     return cleaned
 
 
+_DEEP_CODE_MATH_RE = re.compile(
+    r"(```|`[^`]+`|\b(?:def|class|function|import|return|SELECT|async|await|const|let|var|struct|impl|fn|public|private|traceback|error|exception|bug|debug|refactor|regex|sql|api|solve|prove|proof|integral|derivative|matrix|theorem|equation|probability|algorithm|complexity)\b"
+    r"|=>|::|->|!=|==|\{\}|\[\]|\(\);"
+    r"|[=^∑∫√≤≥≠πθλ]|\\(?:frac|sum|int|sqrt|lim|alpha|beta|theta|mathbf)"
+    r"|代码|函数|报错|异常|调试|重构|脚本|算法|复杂度|优化|架构|实现|编写|修复"
+    r"|方程|微积分|积分|导数|求导|矩阵|概率|证明|求解|不等式|极限|数列|几何|三角|向量|数学|推导|逻辑|计算)",
+    re.IGNORECASE,
+)
+
+
+def resolve_thinking_params(
+    mode: str = "auto",
+    text: str = "",
+    *,
+    has_attachments: bool = False,
+) -> Dict[str, Any]:
+    """Resolve per-request llama-server thinking controls without ever degrading coding/math quality."""
+    m = str(mode or "auto").strip().lower()
+    if m in {"deep", "high", "on", "thinking"}:
+        return {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget_tokens": -1}
+    if m in {"fast", "off", "none", "direct"}:
+        return {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_budget_tokens": 0}
+    # Auto mode: strictly bias toward FULL unlimited thinking for coding, math, attachments, multi-line, or substantive queries
+    cleaned = str(text or "").strip()
+    if (
+        has_attachments
+        or len(cleaned) >= 48
+        or "\n" in cleaned
+        or bool(_DEEP_CODE_MATH_RE.search(cleaned))
+    ):
+        return {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget_tokens": -1}
+    return {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_budget_tokens": 0}
+
+
+def map_reasoning_effort_to_llama(effort: str) -> Dict[str, Any]:
+    """Map OpenAI/Codex reasoning.effort levels to llama-server per-request thinking & budget."""
+    e = str(effort or "").strip().lower()
+    if e in {"none", "off", "disabled"}:
+        return {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_budget_tokens": 0}
+    if e in {"minimal", "low"}:
+        return {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget_tokens": 512}
+    if e == "medium":
+        return {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget_tokens": 2048}
+    if e in {"high", "xhigh", "max"}:
+        return {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget_tokens": -1}
+    return {}
+
+
 # ========================= Quantized Tool-Call JSON Repair =========================
 
 def repair_json_args(raw: Any) -> Tuple[Any, str]:
@@ -677,6 +725,17 @@ def responses_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
             chat_req["tool_choice"] = tc
     if payload.get("parallel_tool_calls") is not None:
         chat_req["parallel_tool_calls"] = bool(payload["parallel_tool_calls"])
+
+    reasoning_obj = payload.get("reasoning") if isinstance(payload.get("reasoning"), dict) else {}
+    effort = str(reasoning_obj.get("effort") or payload.get("reasoning_effort") or "").strip()
+    if effort:
+        mapped = map_reasoning_effort_to_llama(effort)
+        if mapped:
+            ctk = dict(chat_req.get("chat_template_kwargs") or {}) if isinstance(chat_req.get("chat_template_kwargs"), dict) else {}
+            ctk.update(mapped.get("chat_template_kwargs") or {})
+            chat_req["chat_template_kwargs"] = ctk
+            if "reasoning_budget_tokens" in mapped:
+                chat_req["reasoning_budget_tokens"] = mapped["reasoning_budget_tokens"]
 
     return sanitize_openai_tools_and_payload(chat_req, strip_history_thinking=True)
 
@@ -1281,6 +1340,23 @@ def anthropic_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
                 chat_req["tool_choice"] = "none"
             elif tct == "tool" and tc.get("name"):
                 chat_req["tool_choice"] = {"type": "function", "function": {"name": str(tc["name"])}}
+
+    thinking_obj = payload.get("thinking")
+    if isinstance(thinking_obj, dict):
+        ttype = str(thinking_obj.get("type") or "").strip().lower()
+        if ttype == "disabled":
+            chat_req["chat_template_kwargs"] = {"enable_thinking": False}
+            chat_req["reasoning_budget_tokens"] = 0
+        elif ttype == "enabled":
+            chat_req["chat_template_kwargs"] = {"enable_thinking": True}
+            raw_budget = thinking_obj.get("budget_tokens")
+            if raw_budget is not None:
+                try:
+                    b_int = int(raw_budget)
+                    if b_int > 0:
+                        chat_req["reasoning_budget_tokens"] = max(64, min(b_int, 32768))
+                except (TypeError, ValueError):
+                    pass
 
     return sanitize_openai_tools_and_payload(chat_req, strip_history_thinking=True)
 

@@ -21,6 +21,10 @@
     driveSelected: new Map(),
     driveFiles: [],
     modelPresets: [],
+    externalMtpPresets: [],
+    loraPresets: [],
+    benchmarks: [],
+    benchmarkRunning: false,
     inspectedRepo: null,
     driveStatus: null,
     chatAbort: null,
@@ -429,9 +433,135 @@
       $("#deploy-vision").checked = savedVision;
       $("#wrap-high-mem").hidden = !isPro;
       $("#wrap-pro-idle").hidden = !isPro;
+      if ($("#wrap-n-parallel")) $("#wrap-n-parallel").hidden = !isPro;
+      if (!isPro && $("#deploy-n-parallel")) $("#deploy-n-parallel").value = "1";
       $("#free-ram-warning").hidden = isPro;
       syncQuantDefaultForMode();
+      syncV004ControlsUI();
       renderAccountList();
+    }
+  }
+
+  function populateExternalMtpOptions(repoMtpFiles = [], repoId = "", preferredFile = "") {
+    const sel = $("#deploy-mtp-external");
+    if (!sel) return;
+    const prevVal = preferredFile !== undefined && preferredFile !== null ? String(preferredFile) : sel.value;
+    sel.replaceChildren();
+    const seen = new Set();
+    const baseList = Array.isArray(state.externalMtpPresets) && state.externalMtpPresets.length > 0
+      ? state.externalMtpPresets
+      : [{ id: "", repo: "", file: "", label: "模型内置 MTP 层（默认 · 免额外下载）" }];
+    for (const item of baseList) {
+      const f = String(item.file || "");
+      if (seen.has(f)) continue;
+      seen.add(f);
+      const opt = document.createElement("option");
+      opt.value = f;
+      opt.textContent = item.label || f;
+      opt.dataset.repo = String(item.repo || "");
+      sel.appendChild(opt);
+    }
+    if (Array.isArray(repoMtpFiles) && repoId) {
+      for (const rf of repoMtpFiles) {
+        const f = String(rf || "");
+        if (!f || seen.has(f)) continue;
+        seen.add(f);
+        const opt = document.createElement("option");
+        opt.value = f;
+        opt.textContent = `当前仓库外挂 MTP：${f}`;
+        opt.dataset.repo = repoId;
+        sel.appendChild(opt);
+      }
+    }
+    if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
+      sel.value = prevVal;
+    } else {
+      sel.value = "";
+    }
+  }
+
+  function populateLoraOptions(repoLoraFiles = [], repoId = "", preferredFile = "") {
+    const sel = $("#deploy-lora");
+    if (!sel) return;
+    const prevVal = preferredFile !== undefined && preferredFile !== null ? String(preferredFile) : sel.value;
+    sel.replaceChildren();
+    const seen = new Set();
+    const baseList = Array.isArray(state.loraPresets) && state.loraPresets.length > 0
+      ? state.loraPresets
+      : [{ id: "", repo: "", file: "", label: "不加载 LoRA 补丁（保持底座原样）" }];
+    for (const item of baseList) {
+      const f = String(item.file || "");
+      if (seen.has(f)) continue;
+      seen.add(f);
+      const opt = document.createElement("option");
+      opt.value = f;
+      opt.textContent = item.label || f;
+      opt.dataset.repo = String(item.repo || "");
+      sel.appendChild(opt);
+    }
+    if (Array.isArray(repoLoraFiles) && repoId) {
+      for (const rf of repoLoraFiles) {
+        const f = String(rf || "");
+        if (!f || seen.has(f)) continue;
+        seen.add(f);
+        const opt = document.createElement("option");
+        opt.value = f;
+        opt.textContent = `当前仓库 LoRA：${f}`;
+        opt.dataset.repo = repoId;
+        sel.appendChild(opt);
+      }
+    }
+    if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
+      sel.value = prevVal;
+    } else {
+      sel.value = "";
+    }
+  }
+
+  function syncV004ControlsUI() {
+    const isPro = state.runtimeMode === "pro";
+    const moeOn = Boolean($("#deploy-moe-cache")?.checked);
+    const moeBox = $("#moe-cache-options");
+    if (moeBox) moeBox.hidden = !moeOn;
+    const moeTip = $("#moe-cache-tip");
+    if (moeTip) {
+      const qVal = String($("#deploy-quant")?.value || "").toUpperCase();
+      const is2BitQuant = /(?:^|[-_/])(?:UD-|GSQ-|RCO-)?I?Q2/.test(qVal);
+      if (is2BitQuant) {
+        moeTip.className = "notice-box notice-warn full-span";
+        moeTip.textContent = "⚠️ 当前为 2-bit 轻量化档位（本体 ~11–12 GiB），本身即可全量常驻 16GB T4 显存！强行启用 -cmoe 反而会把专家踢回内存导致速度暴跌至个位数 tok/s（留 0 自动预算时后端将智能跳过 -cmoe）。动态缓存仅建议用于 4-bit (UD-Q4_K_XL) 等超显存档位。";
+      } else if (isPro) {
+        moeTip.className = "notice-box full-span";
+        moeTip.textContent = "Pro L4 (24GB + 53GB High-RAM) 推荐搭配 UD-Q4_K_XL：自动估算 ~16 GiB 热点专家常驻显存，剩余常驻内存，无磁盘抖动（A100/H100 ≥36GB 将自动跳过 -cmoe）。";
+      } else {
+        moeTip.className = "notice-box notice-warn full-span";
+        moeTip.textContent = "🧪 Free T4 实验模式：通过 -cmoe --moe-cache-mib + O_DIRECT 在 16GB 显存运行 4-bit 权重；若遇冷专家 Miss 速度会波动，建议部署后用右侧「⚡ 一键测速」与 UD-IQ2_XXS 横向对比。";
+      }
+    }
+    const visOn = Boolean($("#deploy-vision")?.checked);
+    const crHint = $("#cache-reuse-hint");
+    if (crHint) {
+      crHint.textContent = visOn
+        ? "当前已勾选视觉：llama-server 多模态模式会自动跳过 --cache-reuse。"
+        : "纯文本模式生效：多轮/编码续聊自动复用已计算前缀缓存。";
+    }
+    const npHint = $("#n-parallel-hint");
+    if (npHint) {
+      const ctx = Math.max(2048, Number($("#deploy-ctx")?.value || 16384));
+      const np = Math.max(1, Number($("#deploy-n-parallel")?.value || 1));
+      npHint.textContent = `单槽可用上下文 ≈ ${Math.floor(ctx / np).toLocaleString()} tokens（总上下文 ${ctx.toLocaleString()} ÷ ${np}）`;
+    }
+    const loraHint = $("#lora-hint");
+    if (loraHint) {
+      const loraVal = ($("#deploy-lora")?.value || "").trim();
+      const repoVal = ($("#deploy-model-repo")?.value || "").trim().toLowerCase();
+      if (loraVal && loraVal.toLowerCase().includes("heretic") && repoVal.includes("heretic")) {
+        loraHint.textContent = "💡 你当前底座已是 Heretic 仓；建议将底座切回「Qwen4-35B-A3B 官方原版 (UD-IQ2_XXS)」+ 本 199MB LoRA，免下 21GB 巨表且速度快一倍！";
+      } else if (loraVal) {
+        loraHint.textContent = "✅ 已开启 LoRA 轻量叠加：仅额外下载 ~200MB 补丁，保留官方底座 10.7GB 轻量词典与满速推理。";
+      } else {
+        loraHint.textContent = "可选：官方 UD-IQ2_XXS 叠加 199MB Heretic-v2 LoRA = 无审查 + T4 最快速度。";
+      }
     }
   }
 
@@ -545,6 +675,9 @@
           || info.quants[0]?.id
           || "";
         populateQuantOptions(info.quants, bestQ);
+        populateExternalMtpOptions(info.mtp_files || [], info.repo_id, $("#deploy-mtp-external")?.value || "");
+        populateLoraOptions(info.lora_files || [], info.repo_id, $("#deploy-lora")?.value || "");
+        syncV004ControlsUI();
         toast(`已加载 ${info.quants.length} 个量化档位`);
       } else {
         box.className = "notice-box notice-warn";
@@ -1044,9 +1177,75 @@
     }
   }
 
+  const _DEPLOY_STAGES = new Set([
+    "provisioning", "uploading", "booting", "downloading_engine", "downloading_model",
+    "starting_server", "loading_model", "warming_up", "starting_tunnel",
+  ]);
+  const _STAGE_LABELS_ZH = {
+    provisioning: "申请算力",
+    uploading: "上传脚本",
+    booting: "启动部署器",
+    downloading_engine: "准备引擎",
+    downloading_model: "下载权重",
+    starting_server: "启动服务",
+    loading_model: "装载显存",
+    warming_up: "内存热身",
+    starting_tunnel: "建立隧道",
+  };
+  let _lastDeployPollTs = 0;
+
+  function formatDurationMMSS(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+  }
+
+  function renderDeployProgressTick() {
+    const rt = state.runtime;
+    const block = $("#deploy-progress-block");
+    if (!block) return;
+    if (!rt || rt.ready || !_DEPLOY_STAGES.has(rt.stage)) {
+      block.hidden = true;
+      return;
+    }
+    block.hidden = false;
+    const prog = (rt.deploy_progress && typeof rt.deploy_progress === "object") ? rt.deploy_progress : {};
+    const stageZh = prog.phase_label || _STAGE_LABELS_ZH[rt.stage] || rt.stage;
+    const baseElapsed = Number(rt.deploy_elapsed_sec || 0);
+    const extraSec = _lastDeployPollTs > 0 ? Math.max(0, Math.floor((Date.now() - _lastDeployPollTs) / 1000)) : 0;
+    const elapsedSec = baseElapsed + extraSec;
+    const overall = Math.max(2, Math.min(99, Number(prog.overall_percent || 0)));
+    const labelEl = $("#deploy-progress-label");
+    const textEl = $("#deploy-progress-text");
+    const fillEl = $("#deploy-progress-fill");
+    const detailEl = $("#deploy-progress-detail");
+    if (labelEl) labelEl.textContent = `部署总进度 · ${stageZh}（已用 ${formatDurationMMSS(elapsedSec)}）`;
+    if (textEl) textEl.textContent = `${overall.toFixed(0)}%`;
+    if (fillEl) fillEl.style.width = `${overall}%`;
+    if (detailEl) {
+      const parts = [];
+      const doneB = Number(prog.done_bytes || 0);
+      const totB = Number(prog.total_bytes || 0);
+      if (totB > 0) {
+        parts.push(`${(doneB / (1024 ** 3)).toFixed(2)} / ${(totB / (1024 ** 3)).toFixed(2)} GB (${Number(prog.percent || 0).toFixed(1)}%)`);
+      } else if (doneB > 0) {
+        parts.push(`已拉取 ${(doneB / (1024 ** 2)).toFixed(1)} MB`);
+      }
+      if (Number(prog.speed_mbps || 0) >= 0.1) {
+        parts.push(`${Number(prog.speed_mbps).toFixed(1)} MB/s`);
+      }
+      if (prog.eta_sec != null && Number(prog.eta_sec) > 0) {
+        parts.push(`预计剩余 ${formatDurationMMSS(prog.eta_sec)}`);
+      }
+      detailEl.textContent = parts.length > 0 ? parts.join(" · ") : (rt.message || rt.plain_stage || "正在执行...");
+    }
+  }
+
   function updateRuntimeUI(rt) {
     if (!rt) return;
     state.runtime = rt;
+    _lastDeployPollTs = Date.now();
     const badge = $("#status-badge");
     const hwBadge = $("#hw-badge");
     const stageBadge = $("#telemetry-stage");
@@ -1058,10 +1257,11 @@
       stageBadge.className = "badge badge-ready";
       hwBadge.hidden = false;
       hwBadge.textContent = `${rt.gpu_name || rt.gpu} · ${rt.quant} · ${rt.transport}`;
-    } else if (["provisioning", "uploading", "downloading_engine", "downloading_model", "starting_server", "loading_model", "warming_up", "starting_tunnel"].includes(rt.stage)) {
-      badge.textContent = "◐ 部署中...";
+    } else if (_DEPLOY_STAGES.has(rt.stage)) {
+      const stageZh = _STAGE_LABELS_ZH[rt.stage] || rt.stage;
+      badge.textContent = `◐ ${stageZh}...`;
       badge.className = "badge badge-busy";
-      stageBadge.textContent = rt.stage;
+      stageBadge.textContent = stageZh;
       stageBadge.className = "badge badge-busy";
       hwBadge.hidden = true;
     } else if (rt.stage === "failed") {
@@ -1079,6 +1279,7 @@
     }
 
     $("#telemetry-message").textContent = rt.message || rt.plain_stage || "";
+    renderDeployProgressTick();
 
     const vUsed = Number(rt.vram_used_mb || 0);
     const vTot = Number(rt.vram_total_mb || 0);
@@ -1092,16 +1293,24 @@
 
     const meta = $("#telemetry-meta");
     meta.replaceChildren();
+    const mtpModeTag = rt.mtp_mode === "external" ? "外挂" : "内置";
     const mtpLabel = rt.mtp_enabled
-      ? `MTP n=${rt.mtp_draft_max || 3} (提速中)`
+      ? `MTP n=${rt.mtp_draft_max || 3} (${mtpModeTag})`
       : (rt.ready ? "标准解码（未启用/已降级）" : (Number(rt.mtp_draft_max || 0) > 0 ? `计划 MTP n=${rt.mtp_draft_max}` : "标准解码"));
+    const moeLabel = rt.moe_cache_enabled
+      ? (Number(rt.moe_cache_mib || 0) > 0 ? `开启 (${rt.moe_cache_mib} MiB)` : "开启 (自动估算)")
+      : "关闭 (全显存)";
+    const reuseLabel = Number(rt.cache_reuse_active || 0) > 0 ? `reuse=${rt.cache_reuse_active}` : "reuse=关";
+    const npLabel = `np=${Number(rt.n_parallel || 1)}`;
     const pairs = [
       ["运行模式", rt.mode || "-"],
       ["传输通道", rt.transport || "-"],
       ["账号 / 端点", rt.account || rt.base_url || "-"],
-      ["模型别名", rt.model || "qwen4-35b-a3b"],
-      ["引擎 / 加速", `${rt.llama_tag || "b13090"} · ${mtpLabel}`],
-      ["上下文 / KV", `${rt.ctx_size || 8192} · ${rt.kv_cache_type || "q8_0"}`],
+      ["模型别名", rt.lora_file ? `${rt.model || "qwen4-35b-a3b"} + LoRA` : (rt.model || "qwen4-35b-a3b")],
+      ["引擎 / 加速", `${rt.llama_tag || "b13098"} · ${mtpLabel}`],
+      ["上下文 / KV", `${rt.ctx_size || 8192} · ${rt.kv_cache_type || "q8_0"} (草稿同步)`],
+      ["MoE 专家缓存", moeLabel],
+      ["前缀复用 / 槽位", `${reuseLabel} · ${npLabel}`],
       ["采样 / 视觉", `${rt.sampling_profile === "coding" ? "编码 Agent" : "通用对话"} · ${rt.enable_vision ? "含视觉" : "纯文本"}`],
       ["Pro 自动止费", rt.pro_auto_stop_remaining_sec != null ? `${Math.ceil(rt.pro_auto_stop_remaining_sec / 60)} 分钟后` : "不适用"],
     ];
@@ -1115,6 +1324,121 @@
       vEl.textContent = String(v);
       box.append(kEl, vEl);
       meta.appendChild(box);
+    }
+    const benchBtn = $("#btn-run-benchmark");
+    if (benchBtn) {
+      benchBtn.disabled = Boolean(state.benchmarkRunning || !rt.ready);
+    }
+  }
+
+  function renderBenchmarks() {
+    const tbody = $("#benchmark-tbody");
+    if (!tbody) return;
+    tbody.replaceChildren();
+    const list = Array.isArray(state.benchmarks) ? state.benchmarks : [];
+    if (list.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 8;
+      td.className = "bench-empty";
+      td.textContent = "暂无实机测速记录。部署就绪后点击「⚡ 运行测速」即可生成横向对比。";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    for (const rec of list) {
+      const sn = rec.snapshot || {};
+      const sm = rec.summary || {};
+      const tr = document.createElement("tr");
+
+      const th = document.createElement("th");
+      th.scope = "row";
+      const mtpPart = sn.mtp_enabled
+        ? `MTP${sn.mtp_draft_max || 3}${sn.mtp_mode === "external" ? "外挂" : ""}`
+        : "无MTP";
+      const moePart = sn.moe_cache_enabled ? ` · MoE${sn.moe_cache_mib || "auto"}` : "";
+      th.textContent = `${sn.quant || sn.model || "direct"} · ${sn.kv_cache_type || "-"} · ${mtpPart}${moePart}`;
+      th.title = `${rec.created_at || ""} | ${sn.gpu_name || ""} | ctx=${sn.ctx_size || "-"} | ${sn.llama_tag || ""} | np=${sn.n_parallel || 1}`;
+      tr.appendChild(th);
+
+      const cells = [
+        sm.ttft_ms != null ? `${Math.round(Number(sm.ttft_ms))} ms` : "-",
+        Number(sm.prefill_tps || 0) > 0 ? `${Number(sm.prefill_tps).toFixed(1)} t/s` : "-",
+        Number(sm.decode_tps || 0) > 0 ? `${Number(sm.decode_tps).toFixed(1)} t/s` : "-",
+        Number(sm.code_decode_tps || 0) > 0 ? `${Number(sm.code_decode_tps).toFixed(1)} t/s` : "-",
+        sm.mtp_acceptance_pct != null ? `${Number(sm.mtp_acceptance_pct).toFixed(1)}%` : "-",
+        Number(sm.cache_reuse_hit || 0) > 0 ? `${sm.cache_reuse_hit} tok` : "0",
+        Number(sn.vram_total_mb || 0) > 0
+          ? `${(Number(sn.vram_used_mb || 0) / 1024).toFixed(1)}G / ${Number(sn.ram_used_gb || 0).toFixed(1)}G`
+          : "-",
+      ];
+      for (const txt of cells) {
+        const td = document.createElement("td");
+        td.textContent = txt;
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+  }
+
+  async function loadBenchmarks() {
+    try {
+      const res = await apiJson("/api/runtime/benchmarks");
+      state.benchmarks = Array.isArray(res.records) ? res.records : [];
+      renderBenchmarks();
+    } catch {
+      // ignore load errors
+    }
+  }
+
+  async function runRuntimeBenchmark() {
+    if (state.benchmarkRunning) return;
+    if (!state.runtime?.ready) {
+      toast("请先等待模型部署就绪或直连外部端点后再测速");
+      return;
+    }
+    state.benchmarkRunning = true;
+    const btn = $("#btn-run-benchmark");
+    const statusEl = $("#benchmark-status");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "⏳ 测速中...";
+    }
+    if (statusEl) {
+      statusEl.textContent = "正在依次执行 3 段标准探针（短对话 → 代码生成 → 同前缀缓存复用），请稍候约 10~30 秒...";
+    }
+    try {
+      const res = await apiJson("/api/runtime/benchmark", { method: "POST" });
+      state.benchmarks = Array.isArray(res.records) ? res.records : (res.record ? [res.record, ...state.benchmarks] : state.benchmarks);
+      renderBenchmarks();
+      const sm = res.record?.summary || {};
+      const mtpTxt = sm.mtp_acceptance_pct != null ? ` · MTP 接受率 ${sm.mtp_acceptance_pct}%` : "";
+      const cacheTxt = Number(sm.cache_reuse_hit || 0) > 0 ? ` · 前缀命中 ${sm.cache_reuse_hit} tok` : "";
+      const summaryMsg = `✅ 测速完成：对话 ${sm.decode_tps ?? "-"} tok/s · 代码 ${sm.code_decode_tps ?? "-"} tok/s · Prefill ${sm.prefill_tps ?? "-"} tok/s · TTFT ${Math.round(Number(sm.ttft_ms || 0))} ms${mtpTxt}${cacheTxt}`;
+      if (statusEl) statusEl.textContent = summaryMsg;
+      toast("实机测速已完成并写入对比表");
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `❌ 测速失败：${err.message}`;
+      toast(`测速失败：${err.message}`);
+    } finally {
+      state.benchmarkRunning = false;
+      if (btn) {
+        btn.textContent = "⚡ 运行测速";
+        btn.disabled = !state.runtime?.ready;
+      }
+    }
+  }
+
+  async function clearRuntimeBenchmarks() {
+    const ok = await confirmAction("清空测速记录", "确定清空所有历史实机测速对比记录？");
+    if (!ok) return;
+    try {
+      await apiJson("/api/runtime/benchmarks", { method: "DELETE" });
+      state.benchmarks = [];
+      renderBenchmarks();
+      toast("已清空历史测速记录");
+    } catch (err) {
+      toast(`清空失败：${err.message}`);
     }
   }
 
@@ -1520,6 +1844,7 @@
           system_prompt: $("#chat-system-prompt").value,
           temperature: Number($("#chat-temp").value || 0.7),
           max_tokens: Number($("#chat-max-tokens").value || 4096),
+          thinking_mode: $("#chat-thinking-mode")?.value || "auto",
         }),
       });
       if (!resp.ok || !resp.body) {
@@ -1851,6 +2176,18 @@
     }
 
     // Chat events
+    const thinkSel = $("#chat-thinking-mode");
+    if (thinkSel) {
+      const savedThink = localStorage.getItem("qwen4_chat_thinking_mode");
+      if (savedThink && ["auto", "deep", "fast"].includes(savedThink)) {
+        thinkSel.value = savedThink;
+      }
+      thinkSel.addEventListener("change", () => {
+        try {
+          localStorage.setItem("qwen4_chat_thinking_mode", thinkSel.value);
+        } catch {}
+      });
+    }
     $("#btn-new-chat").addEventListener("click", async () => {
       const res = await apiJson("/api/chats", {
         method: "POST",
@@ -2102,7 +2439,7 @@
     const isRuntimeBusyOrReady = () => {
       const rt = state.runtime;
       if (!rt) return false;
-      return Boolean(rt.ready) || ["stopping", "provisioning", "uploading", "downloading_engine", "downloading_model", "starting_server", "loading_model", "warming_up", "starting_tunnel"].includes(rt.stage);
+      return Boolean(rt.ready) || rt.stage === "stopping" || _DEPLOY_STAGES.has(rt.stage);
     };
 
     $("#btn-refresh-accounts").addEventListener("click", () => refreshAccounts(true));
@@ -2116,7 +2453,10 @@
       }
       const needsReplace = isRuntimeBusyOrReady();
       if (needsReplace) {
-        const ok = await confirmAction("切换算力部署", "当前已有运行中或部署中的推理后端，确定重新部署吗？");
+        const ok = await confirmAction(
+          "切换算力部署",
+          "当前已有运行中或部署中的推理后端，确定重新部署吗？（若目标账号、会话与显卡规格未变，将自动沿用现有算力卡与本地缓存热重启）",
+        );
         if (!ok) return;
       }
       if (state.runtimeMode === "pro") {
@@ -2143,6 +2483,17 @@
         const samplingVal = $("#deploy-sampling")?.value || "chat";
         const mtpVal = Number($("#deploy-mtp")?.value ?? 3);
         const kvVal = $("#deploy-kv-cache")?.value || "q8_0";
+        const extMtpSel = $("#deploy-mtp-external");
+        const extMtpFile = (extMtpSel?.value || "").trim();
+        const extMtpRepo = (extMtpSel?.selectedOptions?.[0]?.dataset?.repo || "").trim();
+        const loraSel = $("#deploy-lora");
+        const loraFile = (loraSel?.value || "").trim();
+        const loraRepo = (loraSel?.selectedOptions?.[0]?.dataset?.repo || "").trim();
+        const cacheReuseVal = Number($("#deploy-cache-reuse")?.value ?? 256);
+        const moeEnabled = Boolean($("#deploy-moe-cache")?.checked);
+        const moeMibVal = Number($("#deploy-moe-mib")?.value || 0);
+        const moeCpuShareVal = Number($("#deploy-moe-cpu-share")?.value || 0);
+        const nParallelVal = state.runtimeMode === "pro" ? Number($("#deploy-n-parallel")?.value || 1) : 1;
         const deployBody = {
           mode: state.runtimeMode,
           accounts: selected,
@@ -2156,8 +2507,17 @@
           enable_tunnel: $("#deploy-tunnel").checked,
           coding_mode: samplingVal === "coding",
           mtp_draft_max: Number.isFinite(mtpVal) ? mtpVal : 3,
+          mtp_model_repo: extMtpFile ? extMtpRepo : "",
+          mtp_model_file: extMtpFile,
+          lora_repo: loraFile ? loraRepo : "",
+          lora_file: loraFile,
           kv_cache_type: kvVal,
           sampling_profile: samplingVal,
+          cache_reuse: Number.isFinite(cacheReuseVal) ? cacheReuseVal : 256,
+          moe_cache_enabled: moeEnabled,
+          moe_cache_mib: Number.isFinite(moeMibVal) ? moeMibVal : 0,
+          moe_cache_cpu_share: Number.isFinite(moeCpuShareVal) ? moeCpuShareVal : 0,
+          n_parallel: Number.isFinite(nParallelVal) ? nParallelVal : 1,
           pro_idle_stop_minutes: Number($("#deploy-pro-idle").value || 30),
           force_replace: needsReplace,
         };
@@ -2175,8 +2535,17 @@
         if (res.status) {
           state.config.preferred_mode = res.status.mode || deployBody.mode;
           state.config.default_mtp_draft_max = res.status.mtp_draft_max ?? deployBody.mtp_draft_max;
+          state.config.default_mtp_model_repo = res.status.mtp_model_repo ?? deployBody.mtp_model_repo;
+          state.config.default_mtp_model_file = res.status.mtp_model_file ?? deployBody.mtp_model_file;
+          state.config.default_lora_repo = res.status.lora_repo ?? deployBody.lora_repo;
+          state.config.default_lora_file = res.status.lora_file ?? deployBody.lora_file;
           state.config.default_kv_cache_type = res.status.kv_cache_type || deployBody.kv_cache_type;
           state.config.default_sampling_profile = res.status.sampling_profile || deployBody.sampling_profile;
+          state.config.default_cache_reuse = res.status.cache_reuse ?? deployBody.cache_reuse;
+          state.config.default_moe_cache_enabled = Boolean(res.status.moe_cache_enabled);
+          state.config.default_moe_cache_mib = res.status.moe_cache_mib ?? deployBody.moe_cache_mib;
+          state.config.default_moe_cache_cpu_share = res.status.moe_cache_cpu_share ?? deployBody.moe_cache_cpu_share;
+          state.config.default_n_parallel = res.status.n_parallel ?? deployBody.n_parallel;
           if (state.config.preferred_mode === "pro") {
             state.config.default_quant_pro = res.status.quant || deployBody.quant;
             state.config.default_ctx_pro = res.status.ctx_size || deployBody.ctx_size;
@@ -2195,24 +2564,95 @@
         deployBtn.disabled = false;
       }
     });
+    $("#btn-preset-t4fast")?.addEventListener("click", () => {
+      const quantSel = $("#deploy-quant");
+      if (quantSel) {
+        const curQ = String(quantSel.value || "").toUpperCase();
+        const isAlready2Bit = /(?:^|[-_/])(?:UD-|GSQ-|RCO-)?I?Q2/.test(curQ);
+        if (!isAlready2Bit) {
+          const pref2bit = ["UD-IQ2_XXS", "UD-IQ2_XS", "GSQ-RCO-IQ2_S", "UD-Q2_K_XL", "GSQ-RCO-Q2_K_XL"];
+          const opts = Array.from(quantSel.options);
+          const exact = pref2bit.find((id) => opts.some((o) => o.value === id));
+          const any2bit = exact || opts.find((o) => /(?:^|[-_/])(?:UD-|GSQ-|RCO-)?I?Q2/i.test(o.value))?.value;
+          if (any2bit) quantSel.value = any2bit;
+        }
+      }
+      $("#deploy-vision").checked = false;
+      $("#deploy-ctx").value = "16384";
+      if ($("#deploy-mtp")) $("#deploy-mtp").value = "3";
+      if ($("#deploy-mtp-external")) $("#deploy-mtp-external").value = "";
+      if ($("#deploy-kv-cache")) $("#deploy-kv-cache").value = "q4_0";
+      if ($("#deploy-sampling")) $("#deploy-sampling").value = "chat";
+      if ($("#deploy-cache-reuse")) $("#deploy-cache-reuse").value = "256";
+      if ($("#deploy-moe-cache")) $("#deploy-moe-cache").checked = false;
+      if ($("#deploy-moe-mib")) $("#deploy-moe-mib").value = "0";
+      if ($("#deploy-moe-cpu-share")) $("#deploy-moe-cpu-share").value = "0";
+      if ($("#deploy-n-parallel")) $("#deploy-n-parallel").value = "1";
+      syncV004ControlsUI();
+      toast(`已套用 T4 2-bit 全显存极速配置（${quantSel?.value || "2-bit"} · 关 -cmoe · 关视觉 · 内置 MTP n=3 · KV q4_0 · reuse=256）`);
+    });
     $("#btn-preset-coding")?.addEventListener("click", () => {
       const isPro = state.runtimeMode === "pro";
       $("#deploy-vision").checked = false;
       $("#deploy-ctx").value = isPro ? "65536" : "32768";
       if ($("#deploy-mtp")) $("#deploy-mtp").value = "3";
+      if ($("#deploy-mtp-external")) $("#deploy-mtp-external").value = "";
       if ($("#deploy-kv-cache")) $("#deploy-kv-cache").value = isPro ? "q8_0" : "q4_0";
       if ($("#deploy-sampling")) $("#deploy-sampling").value = "coding";
-      toast(`已套用编码 Agent 极速预设：关视觉省 ~1GB 显存 · ${isPro ? "64K" : "32K"} 上下文 · MTP n=3 · penalty=0`);
+      if ($("#deploy-cache-reuse")) $("#deploy-cache-reuse").value = "256";
+      if ($("#deploy-moe-cache")) $("#deploy-moe-cache").checked = false;
+      if ($("#deploy-n-parallel")) $("#deploy-n-parallel").value = "1";
+      syncV004ControlsUI();
+      toast(`已套用编码 Agent 极速预设：关视觉 · ${isPro ? "64K" : "32K"} · ${isPro ? "q8_0" : "q4_0"} 主/草稿 KV · reuse=256 · 内置 MTP n=3`);
+    });
+    $("#btn-preset-moe4bit")?.addEventListener("click", () => {
+      const isPro = state.runtimeMode === "pro";
+      const quantSel = $("#deploy-quant");
+      if (quantSel) {
+        const pref4bit = ["UD-Q4_K_XL", "AD-Q4_K_M", "UD-IQ4_XS", "AD-IQ4_XS", "Q4_K_M"];
+        const found = pref4bit.find((id) => Array.from(quantSel.options).some((o) => o.value === id));
+        if (found) quantSel.value = found;
+      }
+      $("#deploy-vision").checked = false;
+      $("#deploy-ctx").value = isPro ? "32768" : "16384";
+      if ($("#deploy-mtp")) $("#deploy-mtp").value = isPro ? "3" : "2";
+      if ($("#deploy-mtp-external")) $("#deploy-mtp-external").value = "";
+      if ($("#deploy-kv-cache")) $("#deploy-kv-cache").value = isPro ? "q8_0" : "q4_0";
+      if ($("#deploy-sampling")) $("#deploy-sampling").value = "coding";
+      if ($("#deploy-cache-reuse")) $("#deploy-cache-reuse").value = "256";
+      if ($("#deploy-moe-cache")) $("#deploy-moe-cache").checked = true;
+      if ($("#deploy-moe-mib")) $("#deploy-moe-mib").value = "0";
+      if ($("#deploy-moe-cpu-share")) $("#deploy-moe-cpu-share").value = "0";
+      if (isPro && $("#deploy-high-mem")) $("#deploy-high-mem").checked = true;
+      if ($("#deploy-n-parallel")) $("#deploy-n-parallel").value = "1";
+      syncV004ControlsUI();
+      toast(isPro
+        ? "已套用 Pro 4-bit 动态 MoE 缓存预设（L4 24GB + High-RAM 自动预算 ~16 GiB）"
+        : "已套用 T4 实验 4-bit 动态 MoE 缓存预设（自动预算 ~10.5 GiB · 建议部署后运行一键测速）");
     });
     $("#btn-preset-chat")?.addEventListener("click", () => {
       const isPro = state.runtimeMode === "pro";
       $("#deploy-vision").checked = isPro;
       $("#deploy-ctx").value = isPro ? "16384" : "8192";
       if ($("#deploy-mtp")) $("#deploy-mtp").value = "3";
+      if ($("#deploy-mtp-external")) $("#deploy-mtp-external").value = "";
       if ($("#deploy-kv-cache")) $("#deploy-kv-cache").value = "q8_0";
       if ($("#deploy-sampling")) $("#deploy-sampling").value = "chat";
-      toast("已恢复通用对话预设（保留 MTP n=3 提速）");
+      if ($("#deploy-cache-reuse")) $("#deploy-cache-reuse").value = "256";
+      if ($("#deploy-moe-cache")) $("#deploy-moe-cache").checked = false;
+      if ($("#deploy-n-parallel")) $("#deploy-n-parallel").value = "1";
+      syncV004ControlsUI();
+      toast("已恢复通用对话预设（保留内置 MTP n=3 与草稿 KV 量化）");
     });
+    $("#deploy-moe-cache")?.addEventListener("change", syncV004ControlsUI);
+    $("#deploy-quant")?.addEventListener("change", syncV004ControlsUI);
+    $("#deploy-lora")?.addEventListener("change", syncV004ControlsUI);
+    $("#deploy-model-repo")?.addEventListener("input", syncV004ControlsUI);
+    $("#deploy-vision")?.addEventListener("change", syncV004ControlsUI);
+    $("#deploy-ctx")?.addEventListener("input", syncV004ControlsUI);
+    $("#deploy-n-parallel")?.addEventListener("change", syncV004ControlsUI);
+    $("#btn-run-benchmark")?.addEventListener("click", runRuntimeBenchmark);
+    $("#btn-clear-benchmarks")?.addEventListener("click", clearRuntimeBenchmarks);
 
     $("#btn-stop-runtime").addEventListener("click", async () => {
       const ok = await confirmAction("停止并释放算力", "确定停止当前 Qwen4 服务并释放对应 Colab 节点？");
@@ -2392,6 +2832,8 @@
     const cfgRes = await apiJson("/api/studio/config");
     state.config = cfgRes.config || state.config;
     state.modelPresets = state.config.model_presets || [];
+    state.externalMtpPresets = state.config.external_mtp_presets || [];
+    state.loraPresets = state.config.lora_presets || [];
     $("#direct-url").value = state.config.direct_base_url || "http://127.0.0.1:8081";
     $("#direct-model").value = state.config.direct_model || "qwen4-35b-a3b";
     if (state.config.pro_idle_stop_minutes) {
@@ -2422,6 +2864,23 @@
     if ($("#deploy-sampling") && state.config.default_sampling_profile) {
       $("#deploy-sampling").value = state.config.default_sampling_profile;
     }
+    if ($("#deploy-cache-reuse") && state.config.default_cache_reuse !== undefined) {
+      $("#deploy-cache-reuse").value = String(state.config.default_cache_reuse);
+    }
+    if ($("#deploy-moe-cache")) {
+      $("#deploy-moe-cache").checked = Boolean(state.config.default_moe_cache_enabled);
+    }
+    if ($("#deploy-moe-mib") && state.config.default_moe_cache_mib !== undefined) {
+      $("#deploy-moe-mib").value = String(state.config.default_moe_cache_mib);
+    }
+    if ($("#deploy-moe-cpu-share") && state.config.default_moe_cache_cpu_share !== undefined) {
+      $("#deploy-moe-cpu-share").value = String(state.config.default_moe_cache_cpu_share);
+    }
+    if ($("#deploy-n-parallel") && state.config.default_n_parallel !== undefined) {
+      $("#deploy-n-parallel").value = String(state.config.default_n_parallel);
+    }
+    populateExternalMtpOptions([], "", state.config.default_mtp_model_file || "");
+    populateLoraOptions([], "", state.config.default_lora_file || "");
 
     initModelCatalogUI();
     setRuntimeModeUI(state.config.preferred_mode || "free");
@@ -2434,9 +2893,11 @@
       refreshSandboxFiles(),
       refreshAccounts(false),
       pollRuntimeAndLogs(),
+      loadBenchmarks(),
       checkDriveStatus(false),
     ]);
-    setInterval(pollRuntimeAndLogs, 4000);
+    setInterval(pollRuntimeAndLogs, 3500);
+    setInterval(renderDeployProgressTick, 1000);
   }
 
   function reportClientError(kind, message, source = "", stack = "") {

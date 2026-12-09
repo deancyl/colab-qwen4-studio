@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import base64
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -1903,7 +1904,7 @@ class TestCodingAgentsAndSpeedOptimizations(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             cfg = json.loads((TOOL_ROOT / "config" / "config.json").read_text(encoding="utf-8"))
-            self.assertEqual(cfg.get("llama_tag"), "b13090")
+            self.assertEqual(cfg.get("llama_tag"), "b13098")
 
             rm = RuntimeManager(adapter=FakeAdapter(), data_dir=tmp, cfg=cfg)
             plan = rm.validate_deploy_request(
@@ -1919,7 +1920,7 @@ class TestCodingAgentsAndSpeedOptimizations(unittest.TestCase):
             self.assertFalse(plan["enable_vision"])
             self.assertEqual(plan["ctx_size"], 32768)
             self.assertEqual(plan["kv_cache_type"], "q4_0")
-            self.assertEqual(plan["cache_ram_mb"], 4096)
+            self.assertEqual(plan["cache_ram_mb"], 2048)
 
             script = build_remote_worker_script({
                 "llama_tag": "b13090",
@@ -2381,7 +2382,7 @@ class TestAuditVulnerabilityFixesV003(unittest.TestCase):
             )
             self.assertEqual(plan["quant"], "UD-IQ2_XS")
             self.assertEqual(plan["mtp_draft_max"], 3)
-            self.assertEqual(plan["cache_ram_mb"], 4096)
+            self.assertEqual(plan["cache_ram_mb"], 2048)
 
             with self.assertRaises(ValueError):
                 rt.validate_deploy_request(
@@ -2911,7 +2912,7 @@ class TestAuditVulnerabilityFixesV003(unittest.TestCase):
     def test_09_default_config_sync_preference_persistence_async_offload_and_shutdown_cleanup(self):
         import main as studio_main
 
-        self.assertEqual(studio_main.DEFAULT_CONFIG.get("llama_tag"), "b13090")
+        self.assertEqual(studio_main.DEFAULT_CONFIG.get("llama_tag"), "b13098")
         self.assertEqual(studio_main.DEFAULT_CONFIG.get("default_mtp_draft_max"), 3)
         self.assertEqual(studio_main.DEFAULT_CONFIG.get("default_kv_cache_type"), "q8_0")
         self.assertEqual(studio_main.DEFAULT_CONFIG.get("default_sampling_profile"), "chat")
@@ -2986,6 +2987,1379 @@ class TestAuditVulnerabilityFixesV003(unittest.TestCase):
                     self.assertTrue(fake_thr.called)
             finally:
                 app.state.runtime_mgr.shutdown()
+
+
+class TestV004MemoryMoeMtpBenchmark(unittest.TestCase):
+    """Red-first TDD coverage for v0.0.4: draft KV quant, non-vision cache-reuse, dynamic MoE cache, external MTP, -np, and micro-benchmark."""
+
+    @staticmethod
+    def _load_worker_ns(cfg: Dict[str, Any]) -> Dict[str, Any]:
+        script = build_remote_worker_script(cfg)
+        ast.parse(script)
+        ns: Dict[str, Any] = {"__name__": "test_worker_module"}
+        exec(compile(script, "<remote_qwen4_worker>", "exec"), ns)
+        return ns
+
+    def test_01_draft_kv_quant_and_non_vision_cache_reuse_gating(self):
+        cfg = {
+            "llama_tag": "b13098",
+            "quant": "UD-IQ2_XXS",
+            "ctx_size": 32768,
+            "enable_vision": False,
+            "is_qwen4": True,
+            "mtp_draft_max": 3,
+            "kv_cache_type": "q4_0",
+            "sampling_profile": "coding",
+            "cache_ram_mb": 2048,
+            "cache_reuse": 256,
+            "n_parallel": 1,
+            "api_key": "sec",
+        }
+        ns = self._load_worker_ns(cfg)
+        self.assertIn("_assemble_llama_cmd", ns)
+        help_all = (
+            "--lazy-mode --chat-template-kwargs --cache-ram --checkpoint-min-step --swa-full "
+            "--spec-type --cache-type-k-draft --cache-type-v-draft --cache-reuse "
+            "-cmoe --moe-cache-mib --moe-cache-cpu-share -md --gpu-layers-draft"
+        )
+        cmd_novis = ns["_assemble_llama_cmd"](
+            server_dir="/content/llama/llama-b13098",
+            model_file="/content/models/qwen4/m.gguf",
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            use_ctx=32768,
+            ubatch=1024,
+            kv_cache_type="q4_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=3,
+            external_mtp_path="",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text=help_all,
+        )
+        self.assertIn("--cache-type-k-draft", cmd_novis)
+        self.assertEqual(cmd_novis[cmd_novis.index("--cache-type-k-draft") + 1], "q4_0")
+        self.assertIn("--cache-type-v-draft", cmd_novis)
+        self.assertEqual(cmd_novis[cmd_novis.index("--cache-type-v-draft") + 1], "q4_0")
+        self.assertIn("--cache-reuse", cmd_novis)
+        self.assertEqual(cmd_novis[cmd_novis.index("--cache-reuse") + 1], "256")
+
+        # When vision + mmproj are active, --cache-reuse MUST be omitted to match llama-server multimodal restriction
+        cmd_vis = ns["_assemble_llama_cmd"](
+            server_dir="/content/llama/llama-b13098",
+            model_file="/content/models/qwen4/m.gguf",
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            use_ctx=8192,
+            ubatch=1024,
+            kv_cache_type="q8_0",
+            sampling_profile="chat",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=3,
+            external_mtp_path="",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=True,
+            mmproj_file="/content/models/qwen4/mmproj-F16.gguf",
+            api_key="sec",
+            help_text=help_all,
+        )
+        self.assertNotIn("--cache-reuse", cmd_vis)
+        self.assertIn("--cache-type-k-draft", cmd_vis)
+
+    def test_02_dynamic_moe_cache_budget_flags_high_vram_skip_and_oom_shrink(self):
+        ns = self._load_worker_ns({
+            "llama_tag": "b13098",
+            "quant": "UD-Q4_K_XL",
+            "ctx_size": 16384,
+            "moe_cache_enabled": True,
+            "moe_cache_mib": 0,
+            "moe_cache_cpu_share": 0.2,
+            "api_key": "sec",
+        })
+        self.assertIn("_compute_auto_moe_cache_mib", ns)
+        # T4 15360 MiB (16K q4_0, no vision, built-in MTP) -> safe budget ~7.5..10.5 GiB
+        t4_mib, t4_note = ns["_compute_auto_moe_cache_mib"](
+            vram_total_mb=15360,
+            ctx_size=16384,
+            kv_cache_type="q4_0",
+            enable_vision=False,
+            has_external_mtp=False,
+            requested_mib=0,
+        )
+        self.assertGreaterEqual(t4_mib, 7168)
+        self.assertLessEqual(t4_mib, 10752)
+        self.assertEqual(t4_mib % 256, 0)
+
+        # L4 23034 MiB (32K q8_0, no vision, built-in MTP) -> safe budget ~13.5..17.5 GiB
+        l4_mib, _ = ns["_compute_auto_moe_cache_mib"](
+            vram_total_mb=23034,
+            ctx_size=32768,
+            kv_cache_type="q8_0",
+            enable_vision=False,
+            has_external_mtp=False,
+            requested_mib=0,
+        )
+        self.assertGreaterEqual(l4_mib, 13312)
+        self.assertLessEqual(l4_mib, 17920)
+
+        # A100 40960 MiB with auto (requested_mib=0) -> auto-skips MoE cache (0 MiB)
+        a100_mib, a100_note = ns["_compute_auto_moe_cache_mib"](
+            vram_total_mb=40960,
+            ctx_size=32768,
+            kv_cache_type="q8_0",
+            enable_vision=False,
+            has_external_mtp=False,
+            requested_mib=0,
+        )
+        self.assertEqual(a100_mib, 0)
+        self.assertTrue(bool(a100_note))
+
+        help_all = "--lazy-mode --spec-type --cache-type-k-draft --cache-type-v-draft --cache-reuse -cmoe --moe-cache-mib --moe-cache-cpu-share"
+        cmd = ns["_assemble_llama_cmd"](
+            server_dir="/content/llama/llama-b13098",
+            model_file="/content/models/qwen4/m.gguf",
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            use_ctx=16384,
+            ubatch=1024,
+            kv_cache_type="q4_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=2,
+            external_mtp_path="",
+            moe_cache_mib=t4_mib,
+            moe_cache_cpu_share=0.2,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text=help_all,
+        )
+        self.assertIn("-cmoe", cmd)
+        self.assertIn("--moe-cache-mib", cmd)
+        self.assertEqual(cmd[cmd.index("--moe-cache-mib") + 1], str(t4_mib))
+        self.assertIn("--moe-cache-cpu-share", cmd)
+        self.assertEqual(cmd[cmd.index("--moe-cache-cpu-share") + 1], "0.20")
+
+    def test_03_external_mtp_validation_path_traversal_and_flags(self):
+        from core.model_catalog import DEFAULT_MTP_REPO
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            plan = rt.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free-1"],
+                    "quant": "UD-IQ2_XXS",
+                    "mtp_draft_max": 2,
+                    "mtp_model_file": "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf",
+                },
+                accounts=[{"account": "free-1", "tier": "free"}],
+            )
+            self.assertEqual(plan["mtp_model_file"], "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf")
+            self.assertEqual(plan["mtp_model_repo"], DEFAULT_MTP_REPO)
+
+            for bad_file in ("../evil.gguf", "MTP/foo.bin", "MTP/bad;rm.gguf"):
+                with self.assertRaises(ValueError):
+                    rt.validate_deploy_request(
+                        {
+                            "mode": "free",
+                            "accounts": ["free-1"],
+                            "mtp_model_file": bad_file,
+                        },
+                        accounts=[{"account": "free-1", "tier": "free"}],
+                    )
+
+        ns = self._load_worker_ns({
+            "llama_tag": "b13098",
+            "quant": "UD-IQ2_XXS",
+            "mtp_draft_max": 2,
+            "mtp_model_repo": DEFAULT_MTP_REPO,
+            "mtp_model_file": "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf",
+            "api_key": "sec",
+        })
+        help_all = "--spec-type --cache-type-k-draft --cache-type-v-draft -md --gpu-layers-draft"
+        cmd = ns["_assemble_llama_cmd"](
+            server_dir="/content/llama/llama-b13098",
+            model_file="/content/models/qwen4/m.gguf",
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            use_ctx=16384,
+            ubatch=1024,
+            kv_cache_type="q4_0",
+            sampling_profile="chat",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=2,
+            external_mtp_path="/content/models/qwen4/_mtp/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text=help_all,
+        )
+        self.assertIn("-md", cmd)
+        self.assertEqual(cmd[cmd.index("-md") + 1], "/content/models/qwen4/_mtp/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf")
+        self.assertIn("-ngld", cmd)
+        self.assertEqual(cmd[cmd.index("-ngld") + 1], "99")
+        self.assertIn("--cache-type-k-draft", cmd)
+
+    def test_04_free_vs_pro_n_parallel_and_cache_ram_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            p_free = rt.validate_deploy_request(
+                {"mode": "free", "accounts": ["free-1"]},
+                accounts=[{"account": "free-1", "tier": "free"}],
+            )
+            self.assertEqual(p_free["cache_ram_mb"], 2048)
+            self.assertEqual(p_free["cache_reuse"], 256)
+            self.assertEqual(p_free["n_parallel"], 1)
+            self.assertEqual(p_free["llama_tag"], "b13098")
+
+            # Free T4 strictly rejects n_parallel > 1
+            with self.assertRaises(ValueError):
+                rt.validate_deploy_request(
+                    {"mode": "free", "accounts": ["free-1"], "n_parallel": 2},
+                    accounts=[{"account": "free-1", "tier": "free"}],
+                )
+
+            # Pro allows n_parallel 1..4 and rejects >4
+            p_pro = rt.validate_deploy_request(
+                {"mode": "pro", "accounts": ["pro-1"], "gpu": "L4", "n_parallel": 3, "moe_cache_enabled": True},
+                accounts=[{"account": "pro-1", "tier": "pro"}],
+            )
+            self.assertEqual(p_pro["n_parallel"], 3)
+            self.assertTrue(p_pro["moe_cache_enabled"])
+            self.assertEqual(p_pro["cache_ram_mb"], 12288)
+            with self.assertRaises(ValueError):
+                rt.validate_deploy_request(
+                    {"mode": "pro", "accounts": ["pro-1"], "n_parallel": 5},
+                    accounts=[{"account": "pro-1", "tier": "pro"}],
+                )
+
+        ns = self._load_worker_ns({"n_parallel": 3, "api_key": "sec"})
+        cmd = ns["_assemble_llama_cmd"](
+            server_dir="/content/llama/llama-b13098",
+            model_file="/content/models/qwen4/m.gguf",
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            use_ctx=32768,
+            ubatch=1024,
+            kv_cache_type="q8_0",
+            sampling_profile="chat",
+            cache_ram_mb=12288,
+            cache_reuse=256,
+            n_parallel=3,
+            use_mtp=False,
+            mtp_draft_max=0,
+            external_mtp_path="",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text="",
+        )
+        self.assertEqual(cmd[cmd.index("-np") + 1], "3")
+
+    def test_05_model_catalog_ud_q4_k_xl_external_mtp_presets_and_default_b13098(self):
+        import main as studio_main
+        from core.model_catalog import EXTERNAL_MTP_PRESETS, MODEL_PRESETS
+
+        unsloth_quants = [q["id"] for q in MODEL_PRESETS[0]["quants"]]
+        self.assertIn("UD-Q4_K_XL", unsloth_quants)
+        mtp_files = [m["file"] for m in EXTERNAL_MTP_PRESETS]
+        self.assertIn("", mtp_files)
+        self.assertIn("MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf", mtp_files)
+        self.assertIn("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", mtp_files)
+
+        disk_cfg = json.loads((TOOL_ROOT / "config" / "config.json").read_text(encoding="utf-8-sig"))
+        for cfg_obj in (disk_cfg, studio_main.DEFAULT_CONFIG):
+            self.assertEqual(cfg_obj.get("llama_tag"), "b13098")
+            self.assertEqual(cfg_obj.get("default_cache_reuse"), 256)
+            self.assertFalse(bool(cfg_obj.get("default_moe_cache_enabled", True)))
+            self.assertEqual(cfg_obj.get("default_n_parallel"), 1)
+
+    def test_06_v004_deploy_preference_persistence_roundtrip(self):
+        class ReadyProAdapter(FakeAdapter):
+            def create_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    return {
+                        "stdout": "__Q4_ST__" + json.dumps({
+                            "stage": "ready",
+                            "transport": "kernel_relay",
+                            "gpu_name": "NVIDIA L4",
+                            "moe_cache_enabled": True,
+                            "moe_cache_mib": 15360,
+                            "cache_reuse_active": 256,
+                            "n_parallel": 2,
+                            "mtp_mode": "external",
+                            "mtp_enabled": True,
+                        }) + "\n"
+                    }
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            app = create_app(
+                config_override={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 10.0},
+                adapter_override=ReadyProAdapter(),
+                upstream_override=FakeUpstream(),
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            try:
+                r = client.post("/api/runtime/deploy", json={
+                    "mode": "pro",
+                    "accounts": ["pro-1"],
+                    "gpu": "L4",
+                    "quant": "UD-Q4_K_XL",
+                    "ctx_size": 32768,
+                    "enable_vision": False,
+                    "cache_reuse": 256,
+                    "moe_cache_enabled": True,
+                    "moe_cache_mib": 15360,
+                    "moe_cache_cpu_share": 0.15,
+                    "mtp_draft_max": 3,
+                    "mtp_model_file": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                    "n_parallel": 2,
+                })
+                self.assertEqual(r.status_code, 200, r.text)
+                if app.state.runtime_mgr._deploy_thread:
+                    app.state.runtime_mgr._deploy_thread.join(timeout=5.0)
+
+                cfg_out = client.get("/api/studio/config").json()["config"]
+                self.assertTrue(cfg_out["default_moe_cache_enabled"])
+                self.assertEqual(cfg_out["default_moe_cache_mib"], 15360)
+                self.assertAlmostEqual(cfg_out["default_moe_cache_cpu_share"], 0.15, places=2)
+                self.assertEqual(cfg_out["default_cache_reuse"], 256)
+                self.assertEqual(cfg_out["default_n_parallel"], 2)
+                self.assertEqual(cfg_out["default_mtp_model_file"], "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+                self.assertGreaterEqual(len(cfg_out.get("external_mtp_presets") or []), 3)
+
+                st = client.get("/api/runtime/status").json()["status"]
+                self.assertTrue(st["moe_cache_enabled"])
+                self.assertEqual(st["moe_cache_mib"], 15360)
+                self.assertEqual(st["n_parallel"], 2)
+                self.assertEqual(st["mtp_mode"], "external")
+            finally:
+                app.state.runtime_mgr.shutdown()
+
+    def test_07_benchmark_runner_and_api_timings_mtp_cache_reuse_and_persistence(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+
+            # 1. Runtime not ready -> HTTP 400
+            r_not_ready = client.post("/api/runtime/benchmark")
+            self.assertEqual(r_not_ready.status_code, 400)
+
+            # 2. Connect direct & inject realistic llama-server timings across 3 probes (chat, code, cache-hit)
+            client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081", "enable_vision": False})
+            probe_idx = {"n": 0}
+            probe_timings = [
+                {
+                    "cache_n": 0, "prompt_n": 40, "prompt_ms": 220.0, "prompt_per_second": 181.8,
+                    "predicted_n": 80, "predicted_ms": 1333.3, "predicted_per_second": 60.0,
+                    "draft_n": 50, "draft_n_accepted": 32,
+                },
+                {
+                    "cache_n": 0, "prompt_n": 520, "prompt_ms": 2100.0, "prompt_per_second": 247.6,
+                    "predicted_n": 120, "predicted_ms": 1600.0, "predicted_per_second": 75.0,
+                    "draft_n": 60, "draft_n_accepted": 45,
+                },
+                {
+                    "cache_n": 512, "prompt_n": 16, "prompt_ms": 95.0, "prompt_per_second": 168.4,
+                    "predicted_n": 60, "predicted_ms": 810.8, "predicted_per_second": 74.0,
+                    "draft_n": 40, "draft_n_accepted": 28,
+                },
+            ]
+
+            def _bench_stream(payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+                fake_up.captured_requests.append(payload)
+                idx = min(probe_idx["n"], len(probe_timings) - 1)
+                probe_idx["n"] += 1
+                t_obj = probe_timings[idx]
+                yield {"choices": [{"index": 0, "delta": {"content": "def solve():\n"}, "finish_reason": None}]}
+                yield {
+                    "choices": [{"index": 0, "delta": {"content": "    return 42"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": t_obj["prompt_n"], "completion_tokens": t_obj["predicted_n"]},
+                    "timings": t_obj,
+                }
+
+            orig_stream = fake_up.stream_chat_completion
+            fake_up.stream_chat_completion = _bench_stream  # type: ignore[method-assign]
+            try:
+                rb = client.post("/api/runtime/benchmark")
+                self.assertEqual(rb.status_code, 200, rb.text)
+                data = rb.json()
+                self.assertTrue(data["ok"])
+                rec = data["record"]
+                summ = rec["summary"]
+                self.assertEqual(summ["source"], "llama_timings")
+                self.assertAlmostEqual(summ["decode_tps"], 60.0, places=1)
+                self.assertAlmostEqual(summ["code_decode_tps"], 75.0, places=1)
+                self.assertAlmostEqual(summ["prefill_tps"], 247.6, places=1)
+                # Total accepted = 32+45+28 = 105 / Total draft = 50+60+40 = 150 -> 70.0%
+                self.assertAlmostEqual(summ["mtp_acceptance_pct"], 70.0, places=1)
+                self.assertEqual(summ["cache_reuse_hit"], 512)
+                self.assertGreater(summ["ttft_ms"], 0.0)
+
+                # Persisted on disk & readable via GET /api/runtime/benchmarks
+                self.assertTrue((tmp / "benchmarks.json").is_file())
+                rl = client.get("/api/runtime/benchmarks")
+                self.assertEqual(rl.status_code, 200)
+                self.assertEqual(len(rl.json()["records"]), 1)
+
+                # Clear history via DELETE /api/runtime/benchmarks
+                rd = client.delete("/api/runtime/benchmarks")
+                self.assertEqual(rd.status_code, 200)
+                self.assertEqual(client.get("/api/runtime/benchmarks").json()["records"], [])
+            finally:
+                fake_up.stream_chat_completion = orig_stream  # type: ignore[method-assign]
+
+    def test_08_benchmark_fallback_wall_estimate_when_upstream_lacks_timings(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+
+            def _plain_stream(payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+                yield {"choices": [{"index": 0, "delta": {"content": "hello "}, "finish_reason": None}]}
+                yield {
+                    "choices": [{"index": 0, "delta": {"content": "world"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 30, "completion_tokens": 20},
+                }
+
+            orig_stream = fake_up.stream_chat_completion
+            fake_up.stream_chat_completion = _plain_stream  # type: ignore[method-assign]
+            try:
+                rb = client.post("/api/runtime/benchmark")
+                self.assertEqual(rb.status_code, 200, rb.text)
+                summ = rb.json()["record"]["summary"]
+                self.assertEqual(summ["source"], "wall_estimate")
+                self.assertGreater(summ["decode_tps"], 0.0)
+                self.assertIsNone(summ["mtp_acceptance_pct"])
+            finally:
+                fake_up.stream_chat_completion = orig_stream  # type: ignore[method-assign]
+
+
+class TestRuntimeReuseV004(unittest.TestCase):
+    """Red-first TDD tests for reusing live same-name Colab runtimes without dropping GPU or disk caches."""
+
+    def test_01_reuse_live_same_name_session_on_session_exists_and_ignore_stale_deploy_id(self):
+        class LiveExistingSessionAdapter(FakeAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.create_attempts: List[str] = []
+                self.list_calls: List[Dict[str, Any]] = []
+                self.uploaded_scripts: List[str] = []
+                self.launch_codes: List[str] = []
+                self.poll_count = 0
+                self.last_deploy_id = ""
+
+            def list_runtimes(self, account: Optional[str] = None, sync_remote: bool = True) -> Dict[str, Any]:
+                self.list_calls.append({"account": account, "sync_remote": sync_remote})
+                return {
+                    "ok": True,
+                    "runtimes": [
+                        {
+                            "account": "free-1",
+                            "session_name": "qwen4-studio",
+                            "managed": True,
+                            "endpoint": "m-s-live-t4",
+                            "hardware": "T4",
+                            "variant": "GPU",
+                            "machine_shape": "Standard",
+                        }
+                    ],
+                }
+
+            def create_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                acc = str(kwargs.get("account"))
+                self.create_attempts.append(acc)
+                raise RuntimeError("Session 'qwen4-studio' already exists on account 'free-1'.")
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                local_path = str(kwargs.get("local_path") or "")
+                txt = Path(local_path).read_text(encoding="utf-8")
+                self.uploaded_scripts.append(txt)
+                m = re.search(r'"deploy_id"\s*:\s*"([^"]+)"', txt)
+                if m:
+                    self.last_deploy_id = m.group(1)
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                self.exec_calls.append(code)
+                if "__Q4_ALIVE__" in code:
+                    return {"stdout": "__Q4_ALIVE__Tesla T4, 15360\n"}
+                if "WORKER_PID=" in code:
+                    self.launch_codes.append(code)
+                    return {"stdout": "WORKER_PID=4321\n"}
+                if "__Q4_ST__" in code:
+                    self.poll_count += 1
+                    if self.poll_count == 1:
+                        # Simulate stale status.json from a prior run with different deploy_id
+                        stale = {
+                            "stage": "ready",
+                            "deploy_id": "d0-stale-prev",
+                            "transport": "tunnel",
+                            "tunnel_url": "https://old-stale.trycloudflare.com",
+                            "gpu_name": "Tesla T4",
+                        }
+                        return {"stdout": "__Q4_ST__" + json.dumps(stale) + "\n"}
+                    fresh = {
+                        "stage": "ready",
+                        "deploy_id": self.last_deploy_id,
+                        "transport": "tunnel",
+                        "tunnel_url": "https://fresh-reused.trycloudflare.com",
+                        "gpu_name": "Tesla T4",
+                        "vram_used_mb": 12200,
+                        "vram_total_mb": 15360,
+                    }
+                    return {"stdout": "__Q4_ST__" + json.dumps(fresh) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = LiveExistingSessionAdapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 10.0},
+            )
+            try:
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1"]})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                st = rt.get_public_status()
+                self.assertTrue(st["ready"])
+                self.assertEqual(st["account"], "free-1")
+                self.assertEqual(st["base_url"], "https://fresh-reused.trycloudflare.com")
+                # Must NOT stop or re-create the live matching runtime
+                self.assertEqual(ad.stopped, [], "Live matching runtime must be reused, NOT stopped!")
+                self.assertEqual(ad.create_attempts, ["free-1"])
+                self.assertTrue(any(c.get("sync_remote") is True for c in ad.list_calls))
+                # Must have polled past the stale deploy_id snapshot
+                self.assertGreaterEqual(ad.poll_count, 2)
+                self.assertTrue(bool(ad.last_deploy_id))
+                # Launch code must clean up prior worker/llama-server and reset status.json
+                self.assertTrue(ad.launch_codes)
+                self.assertIn("llama-server", ad.launch_codes[-1])
+                self.assertIn("status.json", ad.launch_codes[-1])
+            finally:
+                rt.shutdown()
+
+    def test_02_hardware_mismatch_or_dead_kernel_replaces_existing_session(self):
+        class MismatchOrDeadAdapter(FakeAdapter):
+            def __init__(self, *, hardware: str, machine_shape: str = "Standard", alive_ok: bool = True) -> None:
+                super().__init__()
+                self.hardware = hardware
+                self.machine_shape = machine_shape
+                self.alive_ok = alive_ok
+                self.exists = True
+                self.create_attempts: List[str] = []
+
+            def list_runtimes(self, account: Optional[str] = None, sync_remote: bool = True) -> Dict[str, Any]:
+                if not self.exists:
+                    return {"ok": True, "runtimes": []}
+                return {
+                    "ok": True,
+                    "runtimes": [
+                        {
+                            "account": account or "pro-1",
+                            "session_name": "qwen4-studio",
+                            "managed": True,
+                            "endpoint": "m-s-existing",
+                            "hardware": self.hardware,
+                            "variant": "GPU" if self.hardware != "CPU" else "DEFAULT",
+                            "machine_shape": self.machine_shape,
+                        }
+                    ],
+                }
+
+            def create_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                acc = str(kwargs.get("account"))
+                self.create_attempts.append(acc)
+                if self.exists:
+                    raise RuntimeError(f"Session 'qwen4-studio' already exists on account '{acc}'.")
+                return {"ok": True}
+
+            def stop_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                self.exists = False
+                return super().stop_runtime(**kwargs)
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ALIVE__" in code:
+                    if not self.alive_ok:
+                        raise RuntimeError("Kernel unreachable 404")
+                    return {"stdout": "__Q4_ALIVE__Tesla T4, 15360\n"}
+                if "__Q4_ST__" in code:
+                    return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "transport": "kernel_relay", "gpu_name": "NVIDIA L4"}) + "\n"}
+                return {"stdout": "OK\n"}
+
+        # Case A: Existing is T4, user requests Pro L4 -> must stop and re-create
+        with tempfile.TemporaryDirectory() as td:
+            ad = MismatchOrDeadAdapter(hardware="T4", machine_shape="High-RAM", alive_ok=True)
+            rt = RuntimeManager(adapter=ad, data_dir=Path(td), cfg={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 10.0})
+            try:
+                rt.start_colab_deploy({"mode": "pro", "accounts": ["pro-1"], "gpu": "L4", "high_mem": True})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                self.assertTrue(rt.get_public_status()["ready"])
+                self.assertEqual(ad.create_attempts, ["pro-1", "pro-1"])
+                self.assertTrue(any(s.get("account") == "pro-1" for s in ad.stopped))
+            finally:
+                rt.shutdown()
+
+        # Case B: Existing is T4, user requests Free T4, but kernel probe fails -> must stop and re-create
+        with tempfile.TemporaryDirectory() as td:
+            ad2 = MismatchOrDeadAdapter(hardware="T4", machine_shape="Standard", alive_ok=False)
+            rt2 = RuntimeManager(adapter=ad2, data_dir=Path(td), cfg={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 10.0})
+            try:
+                rt2.start_colab_deploy({"mode": "free", "accounts": ["free-1"]})
+                if rt2._deploy_thread:
+                    rt2._deploy_thread.join(timeout=5.0)
+                self.assertTrue(rt2.get_public_status()["ready"])
+                self.assertEqual(ad2.create_attempts, ["free-1", "free-1"])
+                self.assertTrue(any(s.get("account") == "free-1" for s in ad2.stopped))
+            finally:
+                rt2.shutdown()
+
+        # Case C: reuse_existing=False forces clean stop + recreate even when hardware matches & alive
+        with tempfile.TemporaryDirectory() as td:
+            ad3 = MismatchOrDeadAdapter(hardware="T4", machine_shape="Standard", alive_ok=True)
+            rt3 = RuntimeManager(adapter=ad3, data_dir=Path(td), cfg={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 10.0})
+            try:
+                rt3.start_colab_deploy({"mode": "free", "accounts": ["free-1"], "reuse_existing": False})
+                if rt3._deploy_thread:
+                    rt3._deploy_thread.join(timeout=5.0)
+                self.assertTrue(rt3.get_public_status()["ready"])
+                self.assertEqual(ad3.create_attempts, ["free-1", "free-1"])
+                self.assertTrue(any(s.get("account") == "free-1" for s in ad3.stopped))
+            finally:
+                rt3.shutdown()
+
+    def test_03_in_app_hot_redeploy_reuses_same_card_and_releases_on_account_switch(self):
+        class HotRedeployAdapter(FakeAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.active_sessions: Dict[str, Dict[str, Any]] = {}
+                self.create_calls: List[str] = []
+
+            def list_runtimes(self, account: Optional[str] = None, sync_remote: bool = True) -> Dict[str, Any]:
+                items = list(self.active_sessions.values())
+                if account:
+                    items = [x for x in items if x["account"] == account]
+                return {"ok": True, "runtimes": items}
+
+            def create_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                acc = str(kwargs.get("account"))
+                sess = str(kwargs.get("session_name") or "qwen4-studio")
+                gpu = str(kwargs.get("gpu") or "T4")
+                high_mem = bool(kwargs.get("high_mem", False))
+                self.create_calls.append(acc)
+                if acc in self.active_sessions:
+                    raise RuntimeError(f"Session '{sess}' already exists on account '{acc}'.")
+                self.active_sessions[acc] = {
+                    "account": acc,
+                    "session_name": sess,
+                    "managed": True,
+                    "endpoint": f"m-s-{acc}",
+                    "hardware": gpu,
+                    "variant": "GPU",
+                    "machine_shape": "High-RAM" if high_mem else "Standard",
+                }
+                return {"ok": True}
+
+            def stop_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                acc = str(kwargs.get("account") or "")
+                self.active_sessions.pop(acc, None)
+                return super().stop_runtime(**kwargs)
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ALIVE__" in code:
+                    return {"stdout": "__Q4_ALIVE__Tesla T4, 15360\n"}
+                if "__Q4_ST__" in code:
+                    return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "transport": "kernel_relay", "gpu_name": "Tesla T4"}) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = HotRedeployAdapter()
+            rt = RuntimeManager(adapter=ad, data_dir=Path(td), cfg={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 10.0})
+            try:
+                # 1. Initial fresh deploy on free-1 (UD-IQ2_XXS)
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1"], "quant": "UD-IQ2_XXS"})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                self.assertTrue(rt.get_public_status()["ready"])
+                self.assertEqual(ad.create_calls, ["free-1"])
+                self.assertEqual(ad.stopped, [])
+
+                # 2. Hot redeploy on SAME account/session/gpu with new quant & kv_cache -> MUST reuse card!
+                rt.start_colab_deploy({
+                    "mode": "free",
+                    "accounts": ["free-1"],
+                    "quant": "GSQ-RCO-IQ2_S",
+                    "kv_cache_type": "q4_0",
+                    "force_replace": True,
+                })
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                st2 = rt.get_public_status()
+                self.assertTrue(st2["ready"])
+                self.assertEqual(st2["account"], "free-1")
+                self.assertEqual(st2["quant"], "GSQ-RCO-IQ2_S")
+                self.assertEqual(ad.stopped, [], "Same-card hot redeploy must NOT release the existing GPU!")
+                self.assertEqual(ad.create_calls, ["free-1"], "Same-card hot redeploy must NOT call create_runtime again!")
+
+                # 3. Redeploy switching to a DIFFERENT account (free-2) -> MUST release free-1!
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-2"], "force_replace": True})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                self.assertTrue(rt.get_public_status()["ready"])
+                self.assertEqual(rt.get_public_status()["account"], "free-2")
+                self.assertTrue(any(s.get("account") == "free-1" for s in ad.stopped))
+            finally:
+                rt.shutdown()
+
+    def test_04_worker_script_cache_reuse_and_deploy_id_hygiene(self):
+        script = build_remote_worker_script({
+            "deploy_id": "d7-abcd1234",
+            "llama_tag": "b13098",
+            "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+            "quant": "UD-IQ2_XXS",
+        })
+        self.assertIn('"deploy_id"', script)
+        self.assertIn("复用节点缓存", script)
+        self.assertIn("import huggingface_hub", script)
+        self.assertIn("disk_usage", script)
+
+
+class TestDeployProgressTelemetryV004(unittest.TestCase):
+    """Red-first TDD tests for zero-silence deployment progress (worker + runtime_manager + UI)."""
+
+    def test_01_same_stage_progress_updates_are_logged_and_exposed_in_status(self):
+        class ProgressDeployAdapter(FakeAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.poll_idx = 0
+                self.snapshots = [
+                    {
+                        "stage": "downloading_model",
+                        "message": "正在下载模型权重：2.50 / 22.80 GB（11.0% · 72.0 MB/s · 预计剩余 4分42秒）",
+                        "progress": {
+                            "phase": "downloading_model",
+                            "phase_label": "下载模型权重",
+                            "percent": 11.0,
+                            "done_bytes": int(2.5 * 1024**3),
+                            "total_bytes": int(22.8 * 1024**3),
+                            "speed_mbps": 72.0,
+                            "eta_sec": 282,
+                            "overall_percent": 20.0,
+                        },
+                    },
+                    {
+                        "stage": "downloading_model",
+                        "message": "正在下载模型权重：11.40 / 22.80 GB（50.0% · 80.5 MB/s · 预计剩余 2分22秒）",
+                        "progress": {
+                            "phase": "downloading_model",
+                            "phase_label": "下载模型权重",
+                            "percent": 50.0,
+                            "done_bytes": int(11.4 * 1024**3),
+                            "total_bytes": int(22.8 * 1024**3),
+                            "speed_mbps": 80.5,
+                            "eta_sec": 142,
+                            "overall_percent": 37.5,
+                        },
+                    },
+                    {
+                        "stage": "warming_up",
+                        "message": "正在执行 1-token 内存热身（RAM 4.2/12.7 GB · 已等待 30s）...",
+                        "progress": {
+                            "phase": "warming_up",
+                            "phase_label": "内存热身",
+                            "percent": 40.0,
+                            "overall_percent": 87.0,
+                        },
+                    },
+                    {
+                        "stage": "ready",
+                        "message": "推理服务已就绪",
+                        "transport": "kernel_relay",
+                        "gpu_name": "Tesla T4",
+                        "progress": {"phase": "ready", "phase_label": "服务就绪", "percent": 100.0, "overall_percent": 100.0},
+                    },
+                ]
+
+            def create_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    idx = min(self.poll_idx, len(self.snapshots) - 1)
+                    self.poll_idx += 1
+                    return {"stdout": "__Q4_ST__" + json.dumps(self.snapshots[idx], ensure_ascii=False) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = ProgressDeployAdapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={
+                    "deploy_poll_interval_sec": 0.05,
+                    "deploy_progress_log_interval_sec": 0.0,
+                    "deploy_timeout_sec": 10.0,
+                },
+            )
+            try:
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1"]})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                st = rt.get_public_status()
+                self.assertTrue(st["ready"])
+                self.assertIn("deploy_progress", st)
+                self.assertEqual(st["deploy_progress"].get("overall_percent"), 100.0)
+                self.assertIn("deploy_elapsed_sec", st)
+                logs = [entry["plain"] for entry in rt.get_logs(0)["logs"]]
+                # BOTH same-stage downloading_model progress messages must appear in logs!
+                self.assertTrue(any("11.0%" in ln and "72.0 MB/s" in ln for ln in logs), f"Missing first progress log: {logs}")
+                self.assertTrue(any("50.0%" in ln and "80.5 MB/s" in ln for ln in logs), f"Missing second same-stage progress log: {logs}")
+                self.assertTrue(any("已等待 30s" in ln for ln in logs), f"Missing warmup ticker log: {logs}")
+            finally:
+                rt.shutdown()
+
+    def test_02_worker_script_progress_helpers_eta_and_dir_bytes(self):
+        script = build_remote_worker_script({
+            "deploy_id": "d9-prog",
+            "llama_tag": "b13098",
+            "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+            "quant": "UD-IQ2_XXS",
+        })
+        self.assertIn("def _format_eta(", script)
+        self.assertIn("def _dir_bytes(", script)
+        self.assertIn("def _snapshot_download_with_progress(", script)
+        self.assertIn("expected_total_bytes", script)
+
+        ns: Dict[str, Any] = {}
+        exec(compile(script, "<remote_worker_progress>", "exec"), ns)
+        fmt = ns["_format_eta"]
+        self.assertEqual(fmt(45), "45秒")
+        self.assertEqual(fmt(198), "3分18秒")
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "a.gguf").write_bytes(b"x" * 1024)
+            cache = p / ".cache" / "huggingface" / "download"
+            cache.mkdir(parents=True)
+            (cache / "part.incomplete").write_bytes(b"y" * 2048)
+            self.assertEqual(ns["_dir_bytes"](str(p)), 3072)
+
+    def test_03_frontend_has_deploy_progress_bar_and_zh_stage_labels(self):
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        css_txt = (TOOL_ROOT / "src" / "static" / "styles.css").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="deploy-progress-block"', html_txt)
+        self.assertIn('id="deploy-progress-fill"', html_txt)
+        self.assertIn(".meter-deploy", css_txt)
+        self.assertIn("deploy-progress-block", js_txt)
+        self.assertIn("downloading_model", js_txt)
+        self.assertIn("下载权重", js_txt)
+
+
+class TestStreamingRelayAndMoeGuardV004(unittest.TestCase):
+    """Red-first TDD tests for true kernel_relay SSE streaming and 2-bit VRAM-fit MoE cache guard."""
+
+    def test_01_auto_moe_cache_skips_when_2bit_model_fits_t4_and_enables_for_4bit(self):
+        script = build_remote_worker_script({
+            "llama_tag": "b13098",
+            "model_repo": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+            "quant": "GSQ-RCO-IQ2_S",
+            "moe_cache_enabled": True,
+        })
+        ns: Dict[str, Any] = {}
+        exec(compile(script, "<remote_worker_moe_guard>", "exec"), ns)
+        auto_fn = ns["_compute_auto_moe_cache_mib"]
+
+        # 2-bit model (~11.3 GiB = 11571 MiB) fits natively in T4 (15360 MiB) -> MUST auto-skip -cmoe!
+        mib_2bit, note_2bit = auto_fn(
+            vram_total_mb=15360,
+            ctx_size=8192,
+            kv_cache_type="q8_0",
+            enable_vision=False,
+            has_external_mtp=False,
+            requested_mib=0,
+            model_gpu_mib=11571,
+        )
+        self.assertEqual(mib_2bit, 0, f"2-bit model fits in T4 VRAM, must NOT force -cmoe! got {mib_2bit}: {note_2bit}")
+        self.assertIn("跳过 -cmoe", note_2bit)
+
+        # 4-bit model (~23.0 GiB = 23572 MiB) exceeds T4 (15360 MiB) -> MUST enable -cmoe with calibrated >=10500 MiB budget
+        mib_4bit, note_4bit = auto_fn(
+            vram_total_mb=15360,
+            ctx_size=8192,
+            kv_cache_type="q4_0",
+            enable_vision=False,
+            has_external_mtp=False,
+            requested_mib=0,
+            model_gpu_mib=23572,
+        )
+        self.assertGreaterEqual(mib_4bit, 10500, f"4-bit T4 auto MoE budget too low: {mib_4bit} ({note_4bit})")
+        self.assertLessEqual(mib_4bit, 13000)
+
+        # Explicit manual override (requested_mib=7168) is always respected
+        mib_man, _ = auto_fn(
+            vram_total_mb=15360,
+            ctx_size=8192,
+            requested_mib=7168,
+            model_gpu_mib=11571,
+        )
+        self.assertEqual(mib_man, 7168)
+
+    def test_02_kernel_relay_streams_true_sse_chunks_incrementally(self):
+        class StreamingRelayAdapter(FakeAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.stream_codes: List[str] = []
+
+            def exec_code_stream(
+                self,
+                *,
+                code: str,
+                account: str,
+                session_name: Optional[str] = None,
+                timeout_sec: float = 260.0,
+            ) -> Iterator[str]:
+                self.stream_codes.append(code)
+                c1 = json.dumps({
+                    "id": "chatcmpl-s1",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": "你好"}, "finish_reason": None}],
+                }, ensure_ascii=False)
+                c2 = json.dumps({
+                    "id": "chatcmpl-s1",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": "世界"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+                    "timings": {"predicted_per_second": 64.5, "prompt_per_second": 210.0},
+                }, ensure_ascii=False)
+                # Deliberately split a line across two iopub stream frames to verify line reassembly
+                full_line1 = f"__QWEN4_SSE__{c1}\n"
+                yield full_line1[:25]
+                yield full_line1[25:]
+                yield f"__QWEN4_SSE__{c2}\n__QWEN4_SSE_DONE__\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = StreamingRelayAdapter()
+            rt = RuntimeManager(adapter=ad, data_dir=Path(td), cfg={})
+            try:
+                with rt._lock:
+                    rt._state.update({
+                        "mode": "free",
+                        "stage": "ready",
+                        "ready": True,
+                        "transport": "kernel_relay",
+                        "account": "free-1",
+                        "session_name": "qwen4-studio",
+                        "model": "qwen4-35b-a3b",
+                        "upstream_model_override": "qwen4-35b-a3b",
+                    })
+                client = UpstreamInferenceClient(rt)
+                chunks = list(client.stream_chat_completion({
+                    "model": "qwen4-35b-a3b",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }))
+                self.assertEqual(len(chunks), 2)
+                self.assertEqual(chunks[0]["choices"][0]["delta"]["content"], "你好")
+                self.assertEqual(chunks[1]["choices"][0]["delta"]["content"], "世界")
+                self.assertAlmostEqual(chunks[1]["timings"]["predicted_per_second"], 64.5, places=1)
+                self.assertTrue(ad.stream_codes, "Must call adapter.exec_code_stream for real streaming!")
+                self.assertIn("__QWEN4_SSE__", ad.stream_codes[0])
+            finally:
+                rt.shutdown()
+
+    def test_03_bridge_adapter_and_worker_cli_support_exec_code_stream(self):
+        from core.bridge_adapter import ColabBridgeAdapter
+
+        self.assertTrue(callable(getattr(ColabBridgeAdapter, "exec_code_stream", None)))
+        cli_txt = (TOOL_ROOT / "src" / "core" / "bridge_worker_cli.py").read_text(encoding="utf-8")
+        self.assertIn("exec_code_stream", cli_txt)
+        self.assertIn("_execute_streaming", cli_txt)
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("2-bit", js_txt)
+
+    def test_04_t4_2bit_fast_preset_button_and_external_mtp_reset(self):
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="btn-preset-t4fast"', html_txt)
+        self.assertIn("T4 2-bit", html_txt)
+        self.assertIn("#btn-preset-t4fast", js_txt)
+        # Preset handlers must reset external MTP back to built-in ("") to avoid stale 1.47GB Q4_K leak
+        self.assertGreaterEqual(js_txt.count('$("#deploy-mtp-external").value = ""'), 3)
+
+
+class TestLoraSingleWarmupAndHotlineRelayV004(unittest.TestCase):
+    """Red-first TDD tests for Heretic-v2 200MB LoRA overlay, single warmup (--no-warmup), and persistent WS hot-line."""
+
+    def test_01_model_catalog_exposes_heretic_lora_preset_and_parses_lora_files(self):
+        from core.model_catalog import LORA_PRESETS, parse_gguf_siblings
+
+        self.assertTrue(any("Heretic-v2-LoRA.gguf" in str(x.get("file") or "") for x in LORA_PRESETS))
+        parsed = parse_gguf_siblings(
+            "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+            [
+                "Qwen4-35B-A3B-Uncensored-Heretic-v2-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+                "Qwen4-35B-A3B-Uncensored-Heretic-v2-GSQ-RCO-IQ2_S-00002-of-00002.gguf",
+                "lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf",
+                "mmproj-Qwen4-35B-A3B-BF16.gguf",
+            ],
+        )
+        self.assertEqual(parsed.get("lora_files"), ["lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf"])
+        self.assertNotIn("lora", [q["id"].lower() for q in parsed["quants"]])
+
+    def test_02_runtime_manager_validates_lora_and_rejects_traversal(self):
+        with tempfile.TemporaryDirectory() as td:
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            try:
+                plan = rt.validate_deploy_request(
+                    {
+                        "mode": "free",
+                        "accounts": ["free-1"],
+                        "lora_repo": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+                        "lora_file": "lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf",
+                        "lora_scale": 1.0,
+                    },
+                    accounts=[{"account": "free-1", "tier": "free"}],
+                )
+                self.assertEqual(plan["lora_repo"], "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF")
+                self.assertEqual(plan["lora_file"], "lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf")
+                self.assertAlmostEqual(plan["lora_scale"], 1.0, places=2)
+
+                with self.assertRaises(ValueError):
+                    rt.validate_deploy_request(
+                        {"mode": "free", "accounts": ["free-1"], "lora_file": "../../etc/passwd.gguf"},
+                        accounts=[{"account": "free-1", "tier": "free"}],
+                    )
+                with self.assertRaises(ValueError):
+                    rt.validate_deploy_request(
+                        {"mode": "free", "accounts": ["free-1"], "lora_file": "lora/bad.bin"},
+                        accounts=[{"account": "free-1", "tier": "free"}],
+                    )
+            finally:
+                rt.shutdown()
+
+    def test_03_worker_script_injects_lora_and_no_warmup_single_fast_warmup(self):
+        script = build_remote_worker_script({
+            "llama_tag": "b13098",
+            "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+            "quant": "UD-IQ2_XXS",
+            "lora_repo": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+            "lora_file": "lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf",
+            "lora_scale": 1.0,
+        })
+        self.assertIn("--no-warmup", script)
+        self.assertIn('"_lora"', script)
+        self.assertIn("enable_thinking", script)
+
+        ns: Dict[str, Any] = {}
+        exec(compile(script, "<remote_worker_lora>", "exec"), ns)
+        cmd_default = ns["_assemble_llama_cmd"](
+            server_dir="/content/llama/llama-b13098",
+            model_file="/content/models/qwen4/m.gguf",
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            use_ctx=16384,
+            ubatch=1024,
+            kv_cache_type="q4_0",
+            sampling_profile="chat",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=3,
+            external_mtp_path="",
+            lora_path="/content/models/qwen4/_lora/lora/Heretic-v2-LoRA.gguf",
+            lora_scale=1.0,
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text="--lazy-mode --no-warmup --lora --lora-scaled --spec-type --cache-type-k-draft --cache-type-v-draft --cache-reuse",
+        )
+        self.assertIn("--no-warmup", cmd_default)
+        self.assertIn("--lora", cmd_default)
+        self.assertEqual(cmd_default[cmd_default.index("--lora") + 1], "/content/models/qwen4/_lora/lora/Heretic-v2-LoRA.gguf")
+
+        cmd_scaled = ns["_assemble_llama_cmd"](
+            server_dir="/content/llama/llama-b13098",
+            model_file="/content/models/qwen4/m.gguf",
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            use_ctx=16384,
+            ubatch=1024,
+            kv_cache_type="q4_0",
+            sampling_profile="chat",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=3,
+            external_mtp_path="",
+            lora_path="/content/models/qwen4/_lora/lora/Heretic-v2-LoRA.gguf",
+            lora_scale=0.8,
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text="--lazy-mode --no-warmup --lora --lora-scaled --spec-type --cache-type-k-draft --cache-type-v-draft --cache-reuse",
+        )
+        self.assertIn("--lora-scaled", cmd_scaled)
+        self.assertEqual(cmd_scaled[cmd_scaled.index("--lora-scaled") + 1], "/content/models/qwen4/_lora/lora/Heretic-v2-LoRA.gguf:0.80")
+
+    def test_04_persistent_hotline_daemon_and_frontend_lora_selector(self):
+        from core.bridge_adapter import ColabBridgeAdapter
+
+        self.assertTrue(callable(getattr(ColabBridgeAdapter, "close_stream_daemon", None)))
+        cli_txt = (TOOL_ROOT / "src" / "core" / "bridge_worker_cli.py").read_text(encoding="utf-8")
+        self.assertIn("stream_daemon", cli_txt)
+        adapter_txt = (TOOL_ROOT / "src" / "core" / "bridge_adapter.py").read_text(encoding="utf-8")
+        self.assertIn("stream_daemon", adapter_txt)
+        self.assertIn("_stream_lock", adapter_txt)
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="deploy-lora"', html_txt)
+        self.assertIn("deploy-lora", js_txt)
+        self.assertIn("lora_presets", js_txt)
+
+
+class TestAdaptiveThinkingAndMtpPminV004(unittest.TestCase):
+    """Red-first TDD tests for per-message adaptive thinking (code/math full power) and zero-knob MTP p_min early-stop."""
+
+    def test_01_worker_mtp_auto_injects_spec_draft_p_min_early_stop(self):
+        script = build_remote_worker_script({
+            "llama_tag": "b13098",
+            "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+            "quant": "UD-IQ2_XXS",
+        })
+        ns: Dict[str, Any] = {}
+        exec(compile(script, "<remote_worker_pmin>", "exec"), ns)
+        help_full = "--lazy-mode --no-warmup --spec-type --spec-draft-p-min --cache-type-k-draft --cache-type-v-draft --cache-reuse"
+        cmd_mtp = ns["_assemble_llama_cmd"](
+            server_dir="/content/llama/llama-b13098",
+            model_file="/content/models/qwen4/m.gguf",
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            use_ctx=16384,
+            ubatch=1024,
+            kv_cache_type="q4_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=3,
+            external_mtp_path="",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text=help_full,
+        )
+        self.assertIn("--spec-draft-p-min", cmd_mtp)
+        self.assertEqual(cmd_mtp[cmd_mtp.index("--spec-draft-p-min") + 1], "0.20")
+
+        # When MTP is disabled -> must NOT pass --spec-draft-p-min
+        cmd_nomtp = ns["_assemble_llama_cmd"](
+            server_dir="/content/llama/llama-b13098",
+            model_file="/content/models/qwen4/m.gguf",
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            use_ctx=16384,
+            ubatch=1024,
+            kv_cache_type="q4_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=False,
+            mtp_draft_max=0,
+            external_mtp_path="",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text=help_full,
+        )
+        self.assertNotIn("--spec-draft-p-min", cmd_nomtp)
+
+    def test_02_resolve_thinking_params_protects_code_and_math_while_fast_for_smalltalk(self):
+        from core.coding_gateway_adapter import resolve_thinking_params
+
+        # Auto mode: coding & math & attachments ALWAYS get full unlimited deep thinking!
+        code_p = resolve_thinking_params("auto", "请帮我写一个 Python 快排函数并分析时间复杂度")
+        self.assertTrue(code_p["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(code_p["reasoning_budget_tokens"], -1)
+
+        math_p = resolve_thinking_params("auto", "求解方程 x^2 - 5x + 6 = 0 并证明根的唯一性")
+        self.assertTrue(math_p["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(math_p["reasoning_budget_tokens"], -1)
+
+        att_p = resolve_thinking_params("auto", "看下这个", has_attachments=True)
+        self.assertTrue(att_p["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(att_p["reasoning_budget_tokens"], -1)
+
+        # Auto mode: trivial short greeting -> fast direct reply
+        hi_p = resolve_thinking_params("auto", "你好")
+        self.assertFalse(hi_p["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(hi_p["reasoning_budget_tokens"], 0)
+
+        # Explicit overrides
+        force_fast = resolve_thinking_params("fast", "证明费马大定理")
+        self.assertFalse(force_fast["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(force_fast["reasoning_budget_tokens"], 0)
+
+        force_deep = resolve_thinking_params("deep", "你好")
+        self.assertTrue(force_deep["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(force_deep["reasoning_budget_tokens"], -1)
+
+    def test_03_codex_and_anthropic_reasoning_effort_passthrough(self):
+        from core.coding_gateway_adapter import (
+            anthropic_req_to_chat_req,
+            responses_req_to_chat_req,
+        )
+
+        # Codex /v1/responses reasoning.effort -> llama-server per-request budget
+        r_high = responses_req_to_chat_req({
+            "model": "qwen4-35b-a3b",
+            "input": "Fix the race condition",
+            "reasoning": {"effort": "high"},
+        })
+        self.assertTrue(r_high["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(r_high["reasoning_budget_tokens"], -1)
+
+        r_low = responses_req_to_chat_req({
+            "model": "qwen4-35b-a3b",
+            "input": "List files",
+            "reasoning": {"effort": "low"},
+        })
+        self.assertTrue(r_low["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(r_low["reasoning_budget_tokens"], 512)
+
+        r_none = responses_req_to_chat_req({
+            "model": "qwen4-35b-a3b",
+            "input": "Say ok",
+            "reasoning": {"effort": "none"},
+        })
+        self.assertFalse(r_none["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(r_none["reasoning_budget_tokens"], 0)
+
+        # Claude Code /v1/messages thinking.budget_tokens -> llama-server per-request budget
+        a_on = anthropic_req_to_chat_req({
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "Prove it"}],
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+        })
+        self.assertTrue(a_on["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(a_on["reasoning_budget_tokens"], 2048)
+
+        a_off = anthropic_req_to_chat_req({
+            "model": "qwen4-35b-a3b",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"type": "disabled"},
+        })
+        self.assertFalse(a_off["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(a_off["reasoning_budget_tokens"], 0)
+
+    def test_04_chat_stream_forwards_thinking_mode_and_ui_has_selector(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+            cid = client.post("/api/chats", json={"title": "math"}).json()["chat"]["id"]
+
+            r1 = client.post(f"/api/chats/{cid}/stream", json={"text": "求解微积分 ∫ x^2 dx", "thinking_mode": "auto"})
+            self.assertEqual(r1.status_code, 200)
+            self.assertTrue(fake_up.captured_requests[-1]["chat_template_kwargs"]["enable_thinking"])
+            self.assertEqual(fake_up.captured_requests[-1]["reasoning_budget_tokens"], -1)
+
+            r2 = client.post(f"/api/chats/{cid}/stream", json={"text": "你好", "thinking_mode": "fast"})
+            self.assertEqual(r2.status_code, 200)
+            self.assertFalse(fake_up.captured_requests[-1]["chat_template_kwargs"]["enable_thinking"])
+            self.assertEqual(fake_up.captured_requests[-1]["reasoning_budget_tokens"], 0)
+
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="chat-thinking-mode"', html_txt)
+        self.assertIn("chat-thinking-mode", js_txt)
+        self.assertIn("thinking_mode", js_txt)
 
 
 if __name__ == "__main__":

@@ -153,6 +153,101 @@ class UpstreamInferenceClient:
                 )
         raise UpstreamError(f"Colab 内核中继未收到有效响应: {stdout[-400:]}", status_code=502)
 
+    def _stream_via_colab_kernel(
+        self,
+        target: Dict[str, Any],
+        path: str,
+        payload: Dict[str, Any],
+    ) -> Iterator[Dict[str, Any]]:
+        adapter = self.runtime_mgr.adapter
+        account = str(target.get("account") or "")
+        session_name = str(target.get("session_name") or "")
+        port = int(target.get("llama_port") or 8081)
+        api_key = str(target.get("api_key") or "")
+        stream_body = dict(payload)
+        stream_body["stream"] = True
+        if "stream_options" not in stream_body:
+            stream_body["stream_options"] = {"include_usage": True}
+        req_b64 = base64.b64encode(json.dumps(stream_body, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        code = (
+            "import base64, json, sys, urllib.request, urllib.error\n"
+            f"_body = base64.b64decode({req_b64!r})\n"
+            f"_req = urllib.request.Request('http://127.0.0.1:{port}{path}', data=_body, method='POST')\n"
+            "_req.add_header('Content-Type', 'application/json')\n"
+            + (f"_req.add_header('Authorization', 'Bearer ' + {api_key!r})\n" if api_key else "")
+            + "try:\n"
+            "    with urllib.request.urlopen(_req, timeout=240) as _r:\n"
+            "        for _raw_ln in _r:\n"
+            "            _txt = _raw_ln.decode('utf-8', errors='replace').strip()\n"
+            "            if not _txt.startswith('data:'):\n"
+            "                continue\n"
+            "            _d = _txt[5:].strip()\n"
+            "            if _d == '[DONE]':\n"
+            "                print('__QWEN4_SSE_DONE__', flush=True)\n"
+            "                break\n"
+            "            if _d:\n"
+            "                print('__QWEN4_SSE__' + _d, flush=True)\n"
+            "except urllib.error.HTTPError as _e:\n"
+            "    _eb = _e.read().decode('utf-8', errors='replace')\n"
+            "    print('__QWEN4_RELAY_ERR__' + json.dumps({'status': _e.code, 'body': _eb}, ensure_ascii=False), flush=True)\n"
+        )
+        busy_ctx = getattr(self.runtime_mgr, "relay_busy", contextlib.nullcontext)
+        buf = ""
+        yielded_any = False
+        try:
+            with busy_ctx():
+                for fragment in adapter.exec_code_stream(
+                    code=code,
+                    account=account,
+                    session_name=session_name,
+                    timeout_sec=260.0,
+                ):
+                    buf += str(fragment or "")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        ln = line.strip()
+                        if not ln:
+                            continue
+                        if ln == "__QWEN4_SSE_DONE__":
+                            return
+                        if ln.startswith("__QWEN4_SSE__"):
+                            raw_json = ln[len("__QWEN4_SSE__"):].strip()
+                            try:
+                                chunk = json.loads(raw_json)
+                            except json.JSONDecodeError:
+                                continue
+                            if isinstance(chunk, dict):
+                                yielded_any = True
+                                yield chunk
+                        elif ln.startswith("__QWEN4_RELAY_ERR__"):
+                            err_info = json.loads(ln[len("__QWEN4_RELAY_ERR__"):].strip())
+                            raise UpstreamError(
+                                f"Colab 内核流式中继返回错误: {err_info.get('body', '')}",
+                                status_code=int(err_info.get("status") or 502),
+                            )
+                # Flush trailing line without newline if any
+                tail = buf.strip()
+                if tail.startswith("__QWEN4_SSE__"):
+                    try:
+                        chunk = json.loads(tail[len("__QWEN4_SSE__"):].strip())
+                        if isinstance(chunk, dict):
+                            yielded_any = True
+                            yield chunk
+                    except json.JSONDecodeError:
+                        pass
+                elif tail.startswith("__QWEN4_RELAY_ERR__"):
+                    err_info = json.loads(tail[len("__QWEN4_RELAY_ERR__"):].strip())
+                    raise UpstreamError(
+                        f"Colab 内核流式中继返回错误: {err_info.get('body', '')}",
+                        status_code=int(err_info.get("status") or 502),
+                    )
+        except UpstreamError:
+            raise
+        except Exception as exc:
+            if not yielded_any:
+                raise UpstreamError(f"Colab 内核流式中继失败: {exc}", status_code=502) from exc
+            raise UpstreamError(f"Colab 内核流式传输中断: {exc}", status_code=502) from exc
+
     def chat_completion(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         target = self._resolve_target()
         self.runtime_mgr.mark_activity()
@@ -190,6 +285,9 @@ class UpstreamInferenceClient:
             body["model"] = str(target["upstream_model_override"])
 
         if target.get("transport") == "kernel_relay":
+            if callable(getattr(self.runtime_mgr.adapter, "exec_code_stream", None)):
+                yield from self._stream_via_colab_kernel(target, "/v1/chat/completions", body)
+                return
             body["stream"] = False
             full = self._relay_via_colab_kernel(target, "/v1/chat/completions", body)
             choice = (full.get("choices") or [{}])[0]

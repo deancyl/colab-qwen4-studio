@@ -14,9 +14,11 @@ from typing import Any, Callable, Dict, List, Optional
 
 try:
     from .model_catalog import (
+        DEFAULT_LORA_REPO,
         DEFAULT_MMPROJ_FILE,
         DEFAULT_MMPROJ_REPO,
         DEFAULT_MODEL_REPO,
+        DEFAULT_MTP_REPO,
         derive_model_alias,
         get_preset_by_repo,
         normalize_hf_repo_id,
@@ -27,9 +29,11 @@ try:
     from .upstream_client import normalize_base_url
 except (ImportError, ValueError):
     from core.model_catalog import (  # type: ignore
+        DEFAULT_LORA_REPO,
         DEFAULT_MMPROJ_FILE,
         DEFAULT_MMPROJ_REPO,
         DEFAULT_MODEL_REPO,
+        DEFAULT_MTP_REPO,
         derive_model_alias,
         get_preset_by_repo,
         normalize_hf_repo_id,
@@ -41,13 +45,15 @@ except (ImportError, ValueError):
 
 PRO_ALLOWED_GPUS = ("L4", "T4", "A100", "G4", "H100")
 FREE_ALLOWED_GPUS = ("T4",)
-ALLOWED_QUANTS = ("UD-IQ2_XXS", "UD-IQ3_XXS", "UD-Q2_K_XL", "UD-Q3_K_XL", "Q4_K_M")
+ALLOWED_QUANTS = ("UD-IQ2_XXS", "UD-IQ3_XXS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q4_K_XL", "Q4_K_M")
 _LLAMA_TAG_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+_MTP_FILE_RE = re.compile(r"^[A-Za-z0-9._/-]{1,180}\.gguf$", re.IGNORECASE)
 
 _STAGE_PLAIN_MAP = {
     "idle": "待机中（尚未连接推理引擎）",
     "provisioning": "正在向 Google Colab 申请 GPU 算力节点...",
     "uploading": "正在上传 Qwen4 远端启动器到云端容器...",
+    "booting": "正在启动远端部署器...",
     "downloading_engine": "正在下载免编译 llama.cpp (CUDA 12.8) 推理引擎...",
     "downloading_model": "正在拉取 Qwen4-35B-A3B 量化模型权重（首次约需 2~5 分钟）...",
     "starting_server": "正在启动 llama-server 并启用 Engram CPU 卸载...",
@@ -57,6 +63,20 @@ _STAGE_PLAIN_MAP = {
     "ready": "推理服务在线就绪（可对话 / Agent / 外部 API 接入）",
     "stopping": "正在释放云端算力节点...",
     "failed": "部署或连接失败（请展开日志排查）",
+}
+
+
+_STAGE_OVERALL_PROGRESS = {
+    "provisioning": (4.0, "申请云端算力"),
+    "uploading": (8.0, "上传部署脚本"),
+    "booting": (10.0, "启动远端部署器"),
+    "downloading_engine": (13.0, "准备推理引擎"),
+    "downloading_model": (20.0, "下载模型权重"),
+    "starting_server": (62.0, "启动推理服务"),
+    "loading_model": (72.0, "装载显存与 mmap"),
+    "warming_up": (86.0, "内存热身"),
+    "starting_tunnel": (95.0, "建立流式隧道"),
+    "ready": (100.0, "服务就绪"),
 }
 
 
@@ -88,6 +108,7 @@ class RuntimeManager:
         self._deploy_gen = 0
         self._deploy_thread: Optional[threading.Thread] = None
         self._allocated_runtime: Optional[tuple[str, str]] = None
+        self._reusing_runtime: Optional[tuple[str, str]] = None
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._hb_consecutive_failures = 0
         self._relay_inflight = 0
@@ -108,12 +129,25 @@ class RuntimeManager:
             "ctx_size": int(cfg.get("default_ctx_free") or 8192),
             "enable_vision": False,
             "enable_tunnel": True,
-            "llama_tag": str(cfg.get("llama_tag") or "b13090"),
+            "llama_tag": str(cfg.get("llama_tag") or "b13098"),
             "mtp_enabled": False,
+            "mtp_mode": "off",
             "mtp_draft_max": int(cfg.get("default_mtp_draft_max") if cfg.get("default_mtp_draft_max") is not None else 3),
+            "mtp_model_repo": str(cfg.get("default_mtp_model_repo") or ""),
+            "mtp_model_file": str(cfg.get("default_mtp_model_file") or ""),
+            "lora_repo": str(cfg.get("default_lora_repo") or ""),
+            "lora_file": str(cfg.get("default_lora_file") or ""),
+            "lora_scale": 1.0,
             "kv_cache_type": str(cfg.get("default_kv_cache_type") or "q8_0"),
             "sampling_profile": str(cfg.get("default_sampling_profile") or "chat"),
-            "cache_ram_mb": 4096,
+            "cache_ram_mb": 2048,
+            "cache_reuse": int(cfg.get("default_cache_reuse") if cfg.get("default_cache_reuse") is not None else 256),
+            "cache_reuse_active": 0,
+            "moe_cache_enabled": bool(cfg.get("default_moe_cache_enabled", False)),
+            "moe_cache_mib": int(cfg.get("default_moe_cache_mib") or 0),
+            "moe_cache_cpu_share": float(cfg.get("default_moe_cache_cpu_share") or 0.0),
+            "moe_cache_note": "",
+            "n_parallel": int(cfg.get("default_n_parallel") or 1),
             "coding_mode": False,
             "transport": "",  # direct | tunnel | kernel_relay
             "base_url": "",
@@ -130,6 +164,8 @@ class RuntimeManager:
             "pro_idle_stop_minutes": int(cfg.get("pro_idle_stop_minutes") or 30),
             "last_activity_at": time.time(),
             "last_heartbeat_at": 0.0,
+            "deploy_started_at": 0.0,
+            "deploy_progress": {},
             "error": "",
         }
         self._restore_persisted_direct()
@@ -216,6 +252,15 @@ class RuntimeManager:
         st["plain_stage"] = _STAGE_PLAIN_MAP.get(st["stage"], st["stage"])
         idle_sec = max(0.0, time.time() - float(st.get("last_activity_at") or time.time()))
         st["idle_seconds"] = int(idle_sec)
+        deploy_started = float(st.get("deploy_started_at") or 0.0)
+        is_deploying = st["stage"] in _STAGE_OVERALL_PROGRESS and st["stage"] != "ready"
+        st["deploy_elapsed_sec"] = max(0, int(time.time() - deploy_started)) if (is_deploying and deploy_started > 0.0) else 0
+        raw_prog = st.get("deploy_progress") if isinstance(st.get("deploy_progress"), dict) else {}
+        if is_deploying and not raw_prog:
+            ov, lbl = _STAGE_OVERALL_PROGRESS.get(st["stage"], (0.0, st["plain_stage"]))
+            st["deploy_progress"] = {"phase": st["stage"], "phase_label": lbl, "overall_percent": ov}
+        else:
+            st["deploy_progress"] = dict(raw_prog)
         if st["mode"] == "pro" and st["ready"] and int(st.get("pro_idle_stop_minutes") or 0) > 0:
             limit_sec = int(st["pro_idle_stop_minutes"]) * 60
             st["pro_auto_stop_remaining_sec"] = max(0, int(limit_sec - idle_sec))
@@ -285,6 +330,9 @@ class RuntimeManager:
                 f"切换至直连模式，自动释放原 {prev_colab_mode.upper()} 节点 [{prev_account}]...",
                 level="warn",
             )
+            if callable(getattr(self.adapter, "close_stream_daemon", None)):
+                with contextlib.suppress(Exception):
+                    self.adapter.close_stream_daemon()
             with contextlib.suppress(Exception):
                 self.adapter.stop_runtime(account=prev_account, session_name=prev_session, stop_all_for_account=False)
 
@@ -302,11 +350,20 @@ class RuntimeManager:
                 "model": chosen_model,
                 "upstream_model_override": chosen_model,
                 "enable_vision": bool(enable_vision),
+                "mtp_enabled": False,
+                "mtp_mode": "external_endpoint",
+                "moe_cache_enabled": False,
+                "moe_cache_mib": 0,
+                "moe_cache_note": "",
+                "cache_reuse_active": 0,
+                "n_parallel": 1,
                 "gpu_name": "External / Local Endpoint",
                 "vram_used_mb": 0,
                 "vram_total_mb": 0,
                 "ram_used_gb": 0.0,
                 "ram_total_gb": 0.0,
+                "deploy_started_at": 0.0,
+                "deploy_progress": {},
                 "last_activity_at": time.time(),
                 "error": "",
             })
@@ -361,6 +418,11 @@ class RuntimeManager:
                 return int(default_val)
             return int(raw_val)
 
+        def _opt_float(raw_val: Any, default_val: float) -> float:
+            if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+                return float(default_val)
+            return float(raw_val)
+
         if mode == "free":
             gpu = "T4"
             high_mem = False
@@ -371,7 +433,7 @@ class RuntimeManager:
             def_vis = False if coding_mode else bool(self.cfg.get("default_enable_vision_free", False))
             enable_vision = bool(payload.get("enable_vision", def_vis))
             default_kv = "q4_0" if coding_mode else str(self.cfg.get("default_kv_cache_type") or "q8_0")
-            default_cache_ram = 4096
+            default_cache_ram = 2048
         else:
             gpu = str(payload.get("gpu") or "L4").strip().upper()
             if gpu not in PRO_ALLOWED_GPUS:
@@ -406,9 +468,40 @@ class RuntimeManager:
             default_mtp = 0
         mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp), 4))
 
-        cache_ram_mb = max(0, min(_opt_int(payload.get("cache_ram_mb"), default_cache_ram), 6144 if mode == "free" else 24576))
+        mtp_model_file = str(payload.get("mtp_model_file") or "").strip().replace("\\", "/")
+        mtp_model_repo = ""
+        if mtp_model_file:
+            if ".." in mtp_model_file or mtp_model_file.startswith("/") or not _MTP_FILE_RE.fullmatch(mtp_model_file):
+                raise ValueError(f"非法的外挂 MTP 模型文件路径: {mtp_model_file}")
+            raw_mtp_repo = str(payload.get("mtp_model_repo") or DEFAULT_MTP_REPO).strip()
+            mtp_model_repo = normalize_hf_repo_id(raw_mtp_repo)
 
-        llama_tag = str(payload.get("llama_tag") or self.cfg.get("llama_tag") or "b13090").strip()
+        lora_file = str(payload.get("lora_file") or "").strip().replace("\\", "/")
+        lora_repo = ""
+        lora_scale = max(0.1, min(_opt_float(payload.get("lora_scale"), 1.0), 2.0))
+        if lora_file:
+            if ".." in lora_file or lora_file.startswith("/") or not _MTP_FILE_RE.fullmatch(lora_file):
+                raise ValueError(f"非法的 LoRA 补丁文件路径: {lora_file}")
+            raw_lora_repo = str(payload.get("lora_repo") or DEFAULT_LORA_REPO).strip()
+            lora_repo = normalize_hf_repo_id(raw_lora_repo)
+
+        cache_ram_mb = max(0, min(_opt_int(payload.get("cache_ram_mb"), default_cache_ram), 4096 if mode == "free" else 24576))
+        default_cache_reuse = int(self.cfg.get("default_cache_reuse") if self.cfg.get("default_cache_reuse") is not None else 256)
+        cache_reuse = max(0, min(_opt_int(payload.get("cache_reuse"), default_cache_reuse), 2048))
+
+        n_parallel = _opt_int(payload.get("n_parallel"), 1)
+        if mode == "free" and n_parallel > 1:
+            raise ValueError("Free T4 16GB 仅支持单并发槽位 (-np 1)，如需多并发请切换 Pro 模式")
+        if n_parallel < 1 or n_parallel > 4:
+            raise ValueError("并发槽位 (-np) 仅支持 1 ~ 4")
+
+        moe_cache_enabled = bool(payload.get("moe_cache_enabled", False))
+        moe_cache_mib = _opt_int(payload.get("moe_cache_mib"), 0)
+        if moe_cache_mib < 0 or (0 < moe_cache_mib < 1024) or moe_cache_mib > 65536:
+            raise ValueError("动态 MoE 专家缓存预算 (--moe-cache-mib) 须为 0（自动）或 1024 ~ 65536 MiB")
+        moe_cache_cpu_share = max(0.0, min(_opt_float(payload.get("moe_cache_cpu_share"), 0.0), 1.0))
+
+        llama_tag = str(payload.get("llama_tag") or self.cfg.get("llama_tag") or "b13098").strip()
         if not _LLAMA_TAG_RE.fullmatch(llama_tag):
             raise ValueError(f"非法的 llama.cpp 版本标签: {llama_tag}")
 
@@ -443,10 +536,21 @@ class RuntimeManager:
             "enable_tunnel": bool(payload.get("enable_tunnel", True)),
             "coding_mode": coding_mode,
             "mtp_draft_max": mtp_draft_max,
+            "mtp_model_repo": mtp_model_repo,
+            "mtp_model_file": mtp_model_file,
+            "lora_repo": lora_repo,
+            "lora_file": lora_file,
+            "lora_scale": lora_scale,
             "kv_cache_type": kv_cache_type,
             "sampling_profile": sampling_profile,
             "cache_ram_mb": cache_ram_mb,
+            "cache_reuse": cache_reuse,
+            "moe_cache_enabled": moe_cache_enabled,
+            "moe_cache_mib": moe_cache_mib,
+            "moe_cache_cpu_share": moe_cache_cpu_share,
+            "n_parallel": n_parallel,
             "llama_tag": llama_tag,
+            "reuse_existing": bool(payload.get("reuse_existing", True)),
             "session_name": str(payload.get("session_name") or self.cfg.get("default_session_name") or "qwen4-studio").strip(),
             "pro_idle_stop_minutes": max(5, min(_opt_int(payload.get("pro_idle_stop_minutes"), int(self.cfg.get("pro_idle_stop_minutes") or 30)), 240)),
         }
@@ -467,7 +571,10 @@ class RuntimeManager:
         prev_mode = ""
         prev_account = ""
         prev_session = ""
+        prev_gpu = ""
+        prev_high_mem = False
         prev_needs_release = False
+        can_reuse_prev = False
 
         with self._lock:
             prev_thread = self._deploy_thread
@@ -478,6 +585,8 @@ class RuntimeManager:
             prev_mode = str(self._state.get("mode") or "")
             prev_account = str(self._state.get("account") or "")
             prev_session = str(self._state.get("session_name") or "")
+            prev_gpu = str(self._state.get("gpu") or "").strip().upper()
+            prev_high_mem = bool(self._state.get("high_mem", False))
             prev_ready = bool(self._state.get("ready"))
             prev_stage = str(self._state.get("stage") or "idle")
             prev_needs_release = bool(
@@ -485,29 +594,50 @@ class RuntimeManager:
                 and prev_account
                 and (prev_ready or prev_stage not in {"idle", "failed"})
             )
+            can_reuse_prev = bool(
+                plan["reuse_existing"]
+                and prev_needs_release
+                and prev_mode == plan["mode"]
+                and prev_account in plan["accounts"]
+                and prev_session == plan["session_name"]
+                and prev_gpu == plan["gpu"]
+                and prev_high_mem == bool(plan["high_mem"])
+            )
+            if can_reuse_prev and prev_account != plan["accounts"][0]:
+                plan["accounts"] = [prev_account] + [a for a in plan["accounts"] if a != prev_account]
 
             self._deploy_cancel_event.set()
             self._deploy_gen += 1
             deploy_gen = self._deploy_gen
-            if prev_was_alive or prev_needs_release:
+            self._reusing_runtime = (prev_account, prev_session) if can_reuse_prev else None
+            if prev_was_alive or (prev_needs_release and not can_reuse_prev):
                 self._state["stage"] = "stopping"
+                self._state["ready"] = False
+            elif can_reuse_prev:
                 self._state["ready"] = False
 
         if prev_was_alive and prev_thread is not None:
-            self.append_log("检测到重新部署请求，正在取消旧部署任务并释放已占用的云端算力...", level="warn")
+            if can_reuse_prev:
+                self.append_log(
+                    f"检测到同账号 [{prev_account}] 重新部署，正在中止旧部署流程并保留现有算力卡...",
+                    level="warn",
+                )
+            else:
+                self.append_log("检测到重新部署请求，正在取消旧部署任务并释放已占用的云端算力...", level="warn")
             prev_thread.join(timeout=5.0)
             leftover: Optional[tuple[str, str]] = None
             with self._lock:
                 if self._allocated_runtime is not None:
                     leftover = self._allocated_runtime
-                    self._allocated_runtime = None
-            if leftover is not None:
+                    if not (can_reuse_prev and leftover == (prev_account, prev_session)):
+                        self._allocated_runtime = None
+            if leftover is not None and not (can_reuse_prev and leftover == (prev_account, prev_session)):
                 self._safe_release_runtime(
                     leftover[0],
                     leftover[1],
                     f"旧部署替换清理，释放原 Colab 节点 [{leftover[0]}]...",
                 )
-        elif prev_needs_release:
+        elif prev_needs_release and not can_reuse_prev:
             with self._lock:
                 self._allocated_runtime = None
             self._safe_release_runtime(
@@ -515,9 +645,17 @@ class RuntimeManager:
                 prev_session,
                 f"重新部署前自动释放原 {prev_mode.upper()} 节点 [{prev_account}] 以防算力/CCU 泄漏...",
             )
+        elif can_reuse_prev:
+            self.append_log(
+                f"目标账号 [{prev_account}] 同名会话 '{prev_session}' ({prev_gpu}) 未释放且规格一致，尝试直接沿用算力卡与本地缓存热重启...",
+                f"HOT REDEPLOY REUSE HINT: account={prev_account} session={prev_session} gpu={prev_gpu}",
+            )
+
+        reuse_hint: Optional[tuple[str, str]] = (prev_account, prev_session) if can_reuse_prev else None
 
         with self._lock:
             if self._stop_event.is_set() or self._deploy_gen != deploy_gen:
+                self._reusing_runtime = None
                 raise RuntimeError("部署请求已被新的操作取消，请重试。")
             cancel_ev = threading.Event()
             self._deploy_cancel_event = cancel_ev
@@ -538,10 +676,23 @@ class RuntimeManager:
                 "enable_tunnel": plan["enable_tunnel"],
                 "llama_tag": plan["llama_tag"],
                 "mtp_enabled": bool(plan["mtp_draft_max"] > 0 and plan["is_qwen4"]),
+                "mtp_mode": ("external" if plan["mtp_model_file"] else "builtin") if (plan["mtp_draft_max"] > 0 and plan["is_qwen4"]) else "off",
                 "mtp_draft_max": plan["mtp_draft_max"],
+                "mtp_model_repo": plan["mtp_model_repo"],
+                "mtp_model_file": plan["mtp_model_file"],
+                "lora_repo": plan["lora_repo"],
+                "lora_file": plan["lora_file"],
+                "lora_scale": plan["lora_scale"],
                 "kv_cache_type": plan["kv_cache_type"],
                 "sampling_profile": plan["sampling_profile"],
                 "cache_ram_mb": plan["cache_ram_mb"],
+                "cache_reuse": plan["cache_reuse"],
+                "cache_reuse_active": 0 if plan["enable_vision"] else plan["cache_reuse"],
+                "moe_cache_enabled": plan["moe_cache_enabled"],
+                "moe_cache_mib": plan["moe_cache_mib"],
+                "moe_cache_cpu_share": plan["moe_cache_cpu_share"],
+                "moe_cache_note": "",
+                "n_parallel": plan["n_parallel"],
                 "coding_mode": plan["coding_mode"],
                 "transport": "",
                 "base_url": "",
@@ -554,6 +705,8 @@ class RuntimeManager:
                 "ram_used_gb": 0.0,
                 "ram_total_gb": 0.0,
                 "pro_idle_stop_minutes": plan["pro_idle_stop_minutes"],
+                "deploy_started_at": time.time(),
+                "deploy_progress": {"phase": "provisioning", "phase_label": "申请云端算力", "overall_percent": 4.0},
                 "last_activity_at": time.time(),
                 "error": "",
             })
@@ -564,7 +717,7 @@ class RuntimeManager:
             )
             t = threading.Thread(
                 target=self._deploy_worker_loop,
-                args=(plan, session_secret, deploy_gen, cancel_ev),
+                args=(plan, session_secret, deploy_gen, cancel_ev, reuse_hint),
                 name="qwen4-deploy",
                 daemon=True,
             )
@@ -588,6 +741,8 @@ class RuntimeManager:
     ) -> None:
         with self._lock:
             if owner_deploy_gen is not None and self._deploy_gen > owner_deploy_gen:
+                if self._reusing_runtime == (account, session_name):
+                    return
                 cur_stage = str(self._state.get("stage") or "idle")
                 if (
                     self._state.get("mode") in {"free", "pro"}
@@ -602,15 +757,89 @@ class RuntimeManager:
         with contextlib.suppress(Exception):
             self.adapter.stop_runtime(account=account, session_name=session_name, stop_all_for_account=False)
 
+    def _try_reuse_existing_runtime(
+        self,
+        account: str,
+        plan: Dict[str, Any],
+        deploy_gen: int,
+        cancel_ev: threading.Event,
+    ) -> tuple[bool, str]:
+        if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+            return False, "部署已取消"
+        try:
+            rt_resp = self.adapter.list_runtimes(account=account, sync_remote=True)
+        except Exception as exc:
+            return False, f"同步远端会话状态失败: {exc}"
+        runtimes = rt_resp.get("runtimes") if isinstance(rt_resp, dict) else []
+        matched: Optional[Dict[str, Any]] = None
+        for item in (runtimes or []):
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("account") or "").strip() != account:
+                continue
+            if str(item.get("session_name") or "").strip() != plan["session_name"]:
+                continue
+            if item.get("managed") is False:
+                continue
+            matched = item
+            break
+        if matched is None:
+            return False, "远端算力卡已释放或已失联"
+        if str(matched.get("sync_status") or "").strip().lower() == "cached_offline":
+            return False, "远端状态同步离线，无法确认算力卡在线"
+        existing_hw = str(matched.get("hardware") or "").strip().upper()
+        target_gpu = str(plan.get("gpu") or "").strip().upper()
+        if existing_hw != target_gpu:
+            return False, f"硬件规格不匹配（现有={existing_hw or '未知'}，目标={target_gpu}）"
+        shape = str(matched.get("machine_shape") or "").strip()
+        if shape:
+            existing_high_mem = "high" in shape.lower()
+            target_high_mem = bool(plan.get("high_mem", False))
+            if target_high_mem and not existing_high_mem:
+                return False, f"内存规格不足（现有={shape}，目标=High-RAM）"
+            if target_gpu == "T4" and (not target_high_mem) and existing_high_mem:
+                return False, f"内存规格不一致（现有={shape}，目标=Standard）"
+        if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+            return False, "部署已取消"
+        probe_code = (
+            "import subprocess\n"
+            "out = subprocess.check_output(\n"
+            "    ['nvidia-smi', '--query-gpu=name,memory.total', '--format=csv,noheader,nounits'],\n"
+            "    text=True, timeout=6,\n"
+            ").strip().splitlines()[0]\n"
+            "print('__Q4_ALIVE__' + out)\n"
+        )
+        try:
+            probe_res = self.adapter.exec_code(
+                code=probe_code,
+                account=account,
+                session_name=plan["session_name"],
+                timeout_sec=20.0,
+                auto_create=False,
+            )
+            alive_line = ""
+            for ln in str((probe_res or {}).get("stdout") or "").splitlines():
+                if ln.startswith("__Q4_ALIVE__"):
+                    alive_line = ln[len("__Q4_ALIVE__"):].strip()
+                    break
+            if not alive_line:
+                return False, "现有内核未检测到可用 GPU"
+            return True, alive_line
+        except Exception as exc:
+            return False, f"现有内核探活失败: {exc}"
+
     def _deploy_worker_loop(
         self,
         plan: Dict[str, Any],
         session_secret: str,
         deploy_gen: int,
         cancel_ev: threading.Event,
+        reuse_hint: Optional[tuple[str, str]] = None,
     ) -> None:
+        deploy_id = f"d{deploy_gen}-{secrets.token_hex(4)}"
         worker_cfg = {
-            "llama_tag": str(plan.get("llama_tag") or self.cfg.get("llama_tag") or "b13090"),
+            "deploy_id": deploy_id,
+            "llama_tag": str(plan.get("llama_tag") or self.cfg.get("llama_tag") or "b13098"),
             "llama_port": int(self.cfg.get("llama_port") or 8081),
             "model_repo": plan["model_repo"],
             "quant": plan["quant"],
@@ -622,49 +851,54 @@ class RuntimeManager:
             "enable_vision": plan["enable_vision"],
             "enable_tunnel": plan["enable_tunnel"],
             "mtp_draft_max": plan["mtp_draft_max"],
+            "mtp_model_repo": plan["mtp_model_repo"],
+            "mtp_model_file": plan["mtp_model_file"],
+            "lora_repo": plan["lora_repo"],
+            "lora_file": plan["lora_file"],
+            "lora_scale": plan["lora_scale"],
             "kv_cache_type": plan["kv_cache_type"],
             "sampling_profile": plan["sampling_profile"],
             "cache_ram_mb": plan["cache_ram_mb"],
+            "cache_reuse": plan["cache_reuse"],
+            "moe_cache_enabled": plan["moe_cache_enabled"],
+            "moe_cache_mib": plan["moe_cache_mib"],
+            "moe_cache_cpu_share": plan["moe_cache_cpu_share"],
+            "n_parallel": plan["n_parallel"],
             "api_key": session_secret,
             "model_alias": plan["model_alias"],
         }
         script_text = build_remote_worker_script(worker_cfg)
         last_err = ""
         poll_timeout_sec = max(10.0, float(self.cfg.get("deploy_timeout_sec") or 1200.0))
-        poll_interval_sec = max(0.05, float(self.cfg.get("deploy_poll_interval_sec") or 10.0))
+        poll_interval_sec = max(0.05, float(self.cfg.get("deploy_poll_interval_sec") or 4.0))
+        progress_log_interval_sec = max(0.0, float(self.cfg.get("deploy_progress_log_interval_sec") if self.cfg.get("deploy_progress_log_interval_sec") is not None else 12.0))
+        reuse_allowed = bool(plan.get("reuse_existing", True))
 
-        for acc_idx, acc in enumerate(plan["accounts"]):
-            if self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                return
-            self.append_log(
-                f"正在向账号 [{acc}] 申请 {plan['gpu']} 运行时...",
-                f"create_runtime(account={acc}, gpu={plan['gpu']}, high_mem={plan['high_mem']})",
-            )
-            try:
-                self.adapter.create_runtime(
-                    account=acc,
-                    session_name=plan["session_name"],
-                    gpu=plan["gpu"],
-                    high_mem=plan["high_mem"],
-                    auto_failover=False,
-                )
-            except Exception as exc:
-                err_txt = str(exc)
-                if "already exists" in err_txt.lower() and not self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                    self.append_log(
-                        f"检测到账号 [{acc}] 存在上次残留的同名会话 '{plan['session_name']}'，自动清理后重新申请...",
-                        f"Cleaning stale session on {acc}: {err_txt}",
-                        level="warn",
-                    )
-                    with contextlib.suppress(Exception):
-                        self.adapter.stop_runtime(
-                            account=acc,
-                            session_name=plan["session_name"],
-                            stop_all_for_account=False,
+        try:
+            for acc_idx, acc in enumerate(plan["accounts"]):
+                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                    return
+                reused_existing = False
+                if reuse_allowed and reuse_hint == (acc, plan["session_name"]):
+                    ok_reuse, reuse_info = self._try_reuse_existing_runtime(acc, plan, deploy_gen, cancel_ev)
+                    if ok_reuse:
+                        reused_existing = True
+                        self.append_log(
+                            f"已沿用账号 [{acc}] 在线同名会话 '{plan['session_name']}'（GPU: {reuse_info}），免重申算力卡并保留本地引擎/模型缓存...",
+                            f"REUSED EXISTING RUNTIME: account={acc} session={plan['session_name']} gpu={reuse_info}",
                         )
-                    cancel_ev.wait(0.15)
-                    if self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                        return
+                    else:
+                        self.append_log(
+                            f"账号 [{acc}] 原会话无法直接沿用（{reuse_info}），转为重新申请 {plan['gpu']} 运行时...",
+                            f"REUSE HINT MISS on {acc}: {reuse_info}",
+                            level="warn",
+                        )
+
+                if not reused_existing:
+                    self.append_log(
+                        f"正在向账号 [{acc}] 申请 {plan['gpu']} 运行时...",
+                        f"create_runtime(account={acc}, gpu={plan['gpu']}, high_mem={plan['high_mem']})",
+                    )
                     try:
                         self.adapter.create_runtime(
                             account=acc,
@@ -673,198 +907,347 @@ class RuntimeManager:
                             high_mem=plan["high_mem"],
                             auto_failover=False,
                         )
-                    except Exception as retry_exc:
-                        last_err = str(retry_exc)
-                        self.append_log(
-                            f"账号 [{acc}] 清理重试后仍申请失败，尝试池内下一个账号...",
-                            f"create_runtime retry failed on {acc}: {retry_exc}",
-                            level="warn",
-                        )
-                        continue
-                else:
-                    last_err = err_txt
-                    self.append_log(f"账号 [{acc}] 申请失败，尝试池内下一个账号...", f"create_runtime failed on {acc}: {exc}", level="warn")
-                    continue
+                    except Exception as exc:
+                        err_txt = str(exc)
+                        if "already exists" in err_txt.lower() and not self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                            reuse_reason = "已强制重新申请"
+                            if reuse_allowed:
+                                ok_reuse, reuse_info = self._try_reuse_existing_runtime(acc, plan, deploy_gen, cancel_ev)
+                                if ok_reuse:
+                                    reused_existing = True
+                                    self.append_log(
+                                        f"检测到账号 [{acc}] 同名会话 '{plan['session_name']}' 算力卡未释放且规格匹配（{reuse_info}），直接沿用该节点（免重申 GPU、保留已缓存引擎与模型）！",
+                                        f"REUSED ON SESSION_EXISTS: account={acc} session={plan['session_name']} gpu={reuse_info}",
+                                    )
+                                else:
+                                    reuse_reason = reuse_info
+                            if not reused_existing:
+                                self.append_log(
+                                    f"检测到账号 [{acc}] 存在同名会话 '{plan['session_name']}'（无法沿用：{reuse_reason}），自动清理后重新申请...",
+                                    f"Cleaning stale/mismatched session on {acc} ({reuse_reason}): {err_txt}",
+                                    level="warn",
+                                )
+                                with contextlib.suppress(Exception):
+                                    self.adapter.stop_runtime(
+                                        account=acc,
+                                        session_name=plan["session_name"],
+                                        stop_all_for_account=False,
+                                    )
+                                cancel_ev.wait(0.15)
+                                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                                    return
+                                try:
+                                    self.adapter.create_runtime(
+                                        account=acc,
+                                        session_name=plan["session_name"],
+                                        gpu=plan["gpu"],
+                                        high_mem=plan["high_mem"],
+                                        auto_failover=False,
+                                    )
+                                except Exception as retry_exc:
+                                    last_err = str(retry_exc)
+                                    self.append_log(
+                                        f"账号 [{acc}] 清理重试后仍申请失败，尝试池内下一个账号...",
+                                        f"create_runtime retry failed on {acc}: {retry_exc}",
+                                        level="warn",
+                                    )
+                                    continue
+                        else:
+                            last_err = err_txt
+                            self.append_log(f"账号 [{acc}] 申请失败，尝试池内下一个账号...", f"create_runtime failed on {acc}: {exc}", level="warn")
+                            continue
 
-            if self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                self._safe_release_runtime(acc, plan["session_name"], f"部署已取消，自动释放刚分配的 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
-                return
+                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                    self._safe_release_runtime(acc, plan["session_name"], f"部署已取消，自动释放刚分配的 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
+                    return
 
-            stale_gen = False
-            with self._lock:
-                if self._deploy_gen != deploy_gen:
-                    stale_gen = True
-                else:
-                    self._allocated_runtime = (acc, plan["session_name"])
-                    self._state.update({
-                        "account": acc,
-                        "stage": "uploading",
-                        "message": f"已获得 [{acc}] 算力，正在上传部署脚本...",
-                    })
-            if stale_gen:
-                self._safe_release_runtime(acc, plan["session_name"], f"部署代际已过期，自动释放 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
-                return
+                stale_gen = False
+                with self._lock:
+                    if self._deploy_gen != deploy_gen:
+                        stale_gen = True
+                    else:
+                        self._reusing_runtime = None
+                        self._allocated_runtime = (acc, plan["session_name"])
+                        self._state.update({
+                            "account": acc,
+                            "stage": "uploading",
+                            "message": (
+                                f"已沿用 [{acc}] 在线算力节点，正在更新部署配置并热重启..."
+                                if reused_existing
+                                else f"已获得 [{acc}] 算力，正在上传部署脚本..."
+                            ),
+                        })
+                if stale_gen:
+                    self._safe_release_runtime(acc, plan["session_name"], f"部署代际已过期，自动释放 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
+                    return
 
-            try:
-                with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
-                    tf.write(script_text)
-                    local_tmp = Path(tf.name)
                 try:
+                    with tempfile.NamedTemporaryFile("w", suffix=".py", encoding="utf-8", delete=False) as tf:
+                        tf.write(script_text)
+                        local_tmp = Path(tf.name)
+                    try:
+                        self.adapter.exec_code(
+                            code="import os; os.makedirs('/content/qwen4_studio', exist_ok=True)",
+                            account=acc,
+                            session_name=plan["session_name"],
+                            timeout_sec=30.0,
+                        )
+                        self.adapter.upload_file(
+                            local_path=str(local_tmp),
+                            remote_path="content/qwen4_studio/worker.py",
+                            account=acc,
+                            session_name=plan["session_name"],
+                        )
+                    finally:
+                        with contextlib.suppress(OSError):
+                            local_tmp.unlink()
+
+                    if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                        self._safe_release_runtime(acc, plan["session_name"], f"部署已取消，自动释放 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
+                        return
+
+                    boot_msg = "正在沿用节点热重启远端部署器..." if reused_existing else "正在启动远端部署器..."
+                    launch_code = (
+                        "import json, os, signal, subprocess, time\n"
+                        "work_dir = '/content/qwen4_studio'\n"
+                        "os.makedirs(work_dir, exist_ok=True)\n"
+                        "pid_file = work_dir + '/worker.pid'\n"
+                        "kill_pids = set()\n"
+                        "try:\n"
+                        "    if os.path.isfile(pid_file):\n"
+                        "        old_p = int(open(pid_file, encoding='utf-8').read().strip() or 0)\n"
+                        "        if old_p > 1 and old_p != os.getpid():\n"
+                        "            kill_pids.add(old_p)\n"
+                        "except Exception:\n"
+                        "    pass\n"
+                        "try:\n"
+                        "    for ent in os.listdir('/proc'):\n"
+                        "        if not ent.isdigit():\n"
+                        "            continue\n"
+                        "        ep = int(ent)\n"
+                        "        if ep <= 1 or ep == os.getpid():\n"
+                        "            continue\n"
+                        "        try:\n"
+                        "            cmd = open(f'/proc/{ep}/cmdline', 'rb').read().decode('utf-8', 'ignore')\n"
+                        "            if '/content/qwen4_studio/worker.py' in cmd:\n"
+                        "                kill_pids.add(ep)\n"
+                        "        except Exception:\n"
+                        "            pass\n"
+                        "except Exception:\n"
+                        "    pass\n"
+                        "for kp in kill_pids:\n"
+                        "    try:\n"
+                        "        os.kill(kp, signal.SIGTERM)\n"
+                        "    except Exception:\n"
+                        "        pass\n"
+                        "subprocess.run(['pkill', '-x', 'llama-server'], stderr=subprocess.DEVNULL)\n"
+                        "subprocess.run(['pkill', '-x', 'cloudflared'], stderr=subprocess.DEVNULL)\n"
+                        "if kill_pids or subprocess.run(['pgrep', '-x', 'llama-server'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:\n"
+                        "    for _ in range(20):\n"
+                        "        if subprocess.run(['pgrep', '-x', 'llama-server'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+                        "            break\n"
+                        "        time.sleep(0.25)\n"
+                        "    if subprocess.run(['pgrep', '-x', 'llama-server'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:\n"
+                        "        subprocess.run(['pkill', '-9', '-x', 'llama-server'], stderr=subprocess.DEVNULL)\n"
+                        "        time.sleep(0.5)\n"
+                        "    for kp in kill_pids:\n"
+                        "        try:\n"
+                        "            os.kill(kp, signal.SIGKILL)\n"
+                        "        except Exception:\n"
+                        "            pass\n"
+                        f"init_st = {{'stage': 'booting', 'deploy_id': {deploy_id!r}, 'message': {boot_msg!r}, 'updated_at': time.time()}}\n"
+                        "st_tmp = work_dir + '/status.json.tmp'\n"
+                        "with open(st_tmp, 'w', encoding='utf-8') as sf:\n"
+                        "    json.dump(init_st, sf, ensure_ascii=False)\n"
+                        "os.replace(st_tmp, work_dir + '/status.json')\n"
+                        "with open(work_dir + '/worker_boot.log', 'w', encoding='utf-8') as fp:\n"
+                        "    p = subprocess.Popen(\n"
+                        "        ['python3', work_dir + '/worker.py'],\n"
+                        "        stdin=subprocess.DEVNULL,\n"
+                        "        stdout=fp,\n"
+                        "        stderr=subprocess.STDOUT,\n"
+                        "        start_new_session=True,\n"
+                        "    )\n"
+                        "with open(pid_file, 'w', encoding='utf-8') as pf:\n"
+                        "    pf.write(str(p.pid))\n"
+                        "print('WORKER_PID=' + str(p.pid))\n"
+                    )
                     self.adapter.exec_code(
-                        code="import os; os.makedirs('/content/qwen4_studio', exist_ok=True)",
+                        code=launch_code,
                         account=acc,
                         session_name=plan["session_name"],
-                        timeout_sec=30.0,
+                        timeout_sec=35.0,
                     )
-                    self.adapter.upload_file(
-                        local_path=str(local_tmp),
-                        remote_path="content/qwen4_studio/worker.py",
-                        account=acc,
-                        session_name=plan["session_name"],
+                    self.append_log(
+                        "远端部署器已在后台启动，正在实时追踪下载与显存装载进度...",
+                        f"Started /content/qwen4_studio/worker.py on {acc} (reused={reused_existing}, deploy_id={deploy_id})",
                     )
-                finally:
-                    with contextlib.suppress(OSError):
-                        local_tmp.unlink()
+                except Exception as exc:
+                    last_err = str(exc)
+                    self.append_log(f"账号 [{acc}] 上传/启动远端脚本失败: {exc}", level="error")
+                    self._safe_release_runtime(acc, plan["session_name"], f"部署异常，自动释放 [{acc}] 运行时...", owner_deploy_gen=deploy_gen)
+                    if plan["mode"] == "free" and acc_idx < len(plan["accounts"]) - 1:
+                        self.append_log("Free 池自动切换下一个候选账号重试...", level="warn")
+                        continue
+                    with self._lock:
+                        if self._deploy_gen == deploy_gen:
+                            self._state.update({"stage": "failed", "ready": False, "message": f"上传/启动远端脚本失败: {exc}", "error": last_err})
+                    return
+
+                # Poll remote status.json until ready, failed, cancelled, or timed out
+                deadline = time.monotonic() + poll_timeout_sec
+                last_stage = ""
+                last_logged_msg = ""
+                last_msg_prefix = ""
+                last_log_ts = 0.0
+                stage_entered_ts = time.monotonic()
+                last_boot_diag = ""
+                account_failed = False
+                while time.monotonic() < deadline and not self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                    st = self._poll_remote_status_once(
+                        acc,
+                        plan["session_name"],
+                        expected_deploy_gen=deploy_gen,
+                        expected_deploy_id=deploy_id,
+                    )
+                    if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                        self._safe_release_runtime(acc, plan["session_name"], f"部署已取消，自动释放 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
+                        return
+                    if st:
+                        stage = str(st.get("stage") or "")
+                        msg = str(st.get("message") or "")
+                        now_mono = time.monotonic()
+                        if not stage and isinstance(st.get("remote_logs"), dict):
+                            diag_str = json.dumps(st["remote_logs"], ensure_ascii=False)
+                            if diag_str != last_boot_diag:
+                                self.append_log("远端启动器尚未写入 status.json，已采集启动日志供排查", f"REMOTE BOOT LOGS: {diag_str}", level="warn")
+                                last_boot_diag = diag_str
+                        if stage:
+                            eff_msg = msg or _STAGE_PLAIN_MAP.get(stage, stage)
+                            cur_prefix = eff_msg.split("：", 1)[0].split("（", 1)[0].strip()
+                            if stage != last_stage:
+                                self.append_log(eff_msg, f"REMOTE STAGE={stage} {json.dumps(st, ensure_ascii=False)}")
+                                last_stage = stage
+                                last_logged_msg = eff_msg
+                                last_msg_prefix = cur_prefix
+                                last_log_ts = now_mono
+                                stage_entered_ts = now_mono
+                            elif stage not in {"ready", "failed"}:
+                                prefix_changed = bool(cur_prefix and cur_prefix != last_msg_prefix)
+                                if eff_msg != last_logged_msg and (prefix_changed or (now_mono - last_log_ts) >= progress_log_interval_sec):
+                                    self.append_log(eff_msg, f"REMOTE PROGRESS={stage} {json.dumps(st, ensure_ascii=False)}")
+                                    last_logged_msg = eff_msg
+                                    last_msg_prefix = cur_prefix
+                                    last_log_ts = now_mono
+                                elif (now_mono - last_log_ts) >= max(24.0, progress_log_interval_sec * 2.0):
+                                    el_stage = int(now_mono - stage_entered_ts)
+                                    self.append_log(
+                                        f"{eff_msg}（仍在执行，当前阶段已耗时 {el_stage}s）",
+                                        f"REMOTE HEARTBEAT={stage} elapsed={el_stage}s",
+                                    )
+                                    last_log_ts = now_mono
+                        if stage == "ready":
+                            tunnel_url = str(st.get("tunnel_url") or "")
+                            transport = str(st.get("transport") or ("tunnel" if tunnel_url else "kernel_relay"))
+                            stale_ready = False
+                            with self._lock:
+                                if self._deploy_gen != deploy_gen:
+                                    stale_ready = True
+                                else:
+                                    self._hb_consecutive_failures = 0
+                                    ready_prog = st.get("progress") if isinstance(st.get("progress"), dict) else {}
+                                    if not ready_prog:
+                                        ready_prog = {"phase": "ready", "phase_label": "服务就绪", "percent": 100.0, "overall_percent": 100.0}
+                                    self._state.update({
+                                        "stage": "ready",
+                                        "ready": True,
+                                        "message": msg or "Qwen4-35B-A3B 推理服务已就绪",
+                                        "deploy_progress": dict(ready_prog),
+                                        "transport": transport,
+                                        "base_url": tunnel_url,
+                                        "llama_tag": str(st.get("llama_tag") or plan.get("llama_tag") or "b13098"),
+                                        "ctx_size": int(st.get("ctx_size") or plan.get("ctx_size") or 8192),
+                                        "mtp_enabled": bool(st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0)),
+                                        "mtp_mode": str(st.get("mtp_mode") or (("external" if plan.get("mtp_model_file") else "builtin") if st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0) else "off")),
+                                        "mtp_draft_max": int(st.get("mtp_draft_max") if st.get("mtp_draft_max") is not None else plan.get("mtp_draft_max", 0)),
+                                        "mtp_model_file": str(st.get("mtp_model_file") if st.get("mtp_model_file") is not None else plan.get("mtp_model_file", "")),
+                                        "lora_file": str(st.get("lora_file") if st.get("lora_file") is not None else plan.get("lora_file", "")),
+                                        "lora_repo": str(plan.get("lora_repo") or ""),
+                                        "lora_scale": float(plan.get("lora_scale") or 1.0),
+                                        "mtp_fallback_warning": str(st.get("mtp_fallback_warning") or ""),
+                                        "oom_fallback_warning": str(st.get("oom_fallback_warning") or ""),
+                                        "kv_cache_type": str(st.get("kv_cache_type") or plan.get("kv_cache_type") or "q8_0"),
+                                        "sampling_profile": str(st.get("sampling_profile") or plan.get("sampling_profile") or "chat"),
+                                        "cache_ram_mb": int(st.get("cache_ram_mb") if st.get("cache_ram_mb") is not None else plan.get("cache_ram_mb", 2048)),
+                                        "cache_reuse": int(plan.get("cache_reuse", 256)),
+                                        "cache_reuse_active": int(st.get("cache_reuse_active") if st.get("cache_reuse_active") is not None else (0 if plan.get("enable_vision") else plan.get("cache_reuse", 256))),
+                                        "moe_cache_enabled": bool(st.get("moe_cache_enabled", plan.get("moe_cache_enabled", False))),
+                                        "moe_cache_mib": int(st.get("moe_cache_mib") if st.get("moe_cache_mib") is not None else plan.get("moe_cache_mib", 0)),
+                                        "moe_cache_cpu_share": float(st.get("moe_cache_cpu_share") if st.get("moe_cache_cpu_share") is not None else plan.get("moe_cache_cpu_share", 0.0)),
+                                        "moe_cache_note": str(st.get("moe_cache_note") or ""),
+                                        "n_parallel": int(st.get("n_parallel") if st.get("n_parallel") is not None else plan.get("n_parallel", 1)),
+                                        "coding_mode": bool(plan.get("coding_mode", False)),
+                                        "gpu_name": str(st.get("gpu_name") or plan["gpu"]),
+                                        "vram_used_mb": int(st.get("vram_used_mb") or 0),
+                                        "vram_total_mb": int(st.get("vram_total_mb") or 0),
+                                        "ram_used_gb": float(st.get("ram_used_gb") or 0.0),
+                                        "ram_total_gb": float(st.get("ram_total_gb") or 0.0),
+                                        "last_activity_at": time.time(),
+                                        "last_heartbeat_at": time.time(),
+                                    })
+                            if stale_ready:
+                                self._safe_release_runtime(acc, plan["session_name"], f"部署代际已过期，释放 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
+                                return
+                            if st.get("mtp_fallback_warning"):
+                                self.append_log(str(st["mtp_fallback_warning"]), level="warn")
+                            if st.get("oom_fallback_warning"):
+                                self.append_log(str(st["oom_fallback_warning"]), level="warn")
+                            if st.get("moe_cache_note"):
+                                self.append_log(f"动态 MoE 专家缓存：{st['moe_cache_note']}", level="info")
+                            if st.get("warmup_warning"):
+                                self.append_log(str(st["warmup_warning"]), level="warn")
+                            self._ensure_heartbeat_thread()
+                            return
+                        if stage == "failed":
+                            last_err = str(st.get("error") or msg or "远端部署失败")
+                            self.append_log(f"账号 [{acc}] 远端部署失败：{last_err}", level="error")
+                            self._safe_release_runtime(acc, plan["session_name"], f"远端部署失败，自动释放 [{acc}] 运行时以防资源泄漏...", owner_deploy_gen=deploy_gen)
+                            account_failed = True
+                            break
+                    cancel_ev.wait(poll_interval_sec)
 
                 if self._is_deploy_cancelled(deploy_gen, cancel_ev):
                     self._safe_release_runtime(acc, plan["session_name"], f"部署已取消，自动释放 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
                     return
 
-                launch_code = (
-                    "import subprocess\n"
-                    "with open('/content/qwen4_studio/worker_boot.log', 'w', encoding='utf-8') as fp:\n"
-                    "    p = subprocess.Popen(\n"
-                    "        ['python3', '/content/qwen4_studio/worker.py'],\n"
-                    "        stdin=subprocess.DEVNULL,\n"
-                    "        stdout=fp,\n"
-                    "        stderr=subprocess.STDOUT,\n"
-                    "        start_new_session=True,\n"
-                    "    )\n"
-                    "print('WORKER_PID=' + str(p.pid))\n"
-                )
-                self.adapter.exec_code(
-                    code=launch_code,
-                    account=acc,
-                    session_name=plan["session_name"],
-                    timeout_sec=30.0,
-                )
-                self.append_log(
-                    "远端部署器已在后台启动，正在实时追踪下载与显存装载进度...",
-                    f"Started /content/qwen4_studio/worker.py on {acc}",
-                )
-            except Exception as exc:
-                last_err = str(exc)
-                self.append_log(f"账号 [{acc}] 上传/启动远端脚本失败: {exc}", level="error")
-                self._safe_release_runtime(acc, plan["session_name"], f"部署异常，自动释放 [{acc}] 运行时...", owner_deploy_gen=deploy_gen)
+                if not account_failed:
+                    # Timed out waiting for ready
+                    last_err = "DEPLOY_TIMEOUT"
+                    self._safe_release_runtime(acc, plan["session_name"], f"等待 [{acc}] 远端部署超时，自动释放运行时以止损...", owner_deploy_gen=deploy_gen)
+
                 if plan["mode"] == "free" and acc_idx < len(plan["accounts"]) - 1:
                     self.append_log("Free 池自动切换下一个候选账号重试...", level="warn")
                     continue
+
                 with self._lock:
                     if self._deploy_gen == deploy_gen:
-                        self._state.update({"stage": "failed", "ready": False, "message": f"上传/启动远端脚本失败: {exc}", "error": last_err})
+                        fail_msg = "等待远端部署就绪超时（20分钟）" if last_err == "DEPLOY_TIMEOUT" else f"部署失败：{last_err}"
+                        self._state.update({"stage": "failed", "ready": False, "message": fail_msg, "error": last_err})
                 return
-
-            # Poll remote status.json until ready, failed, cancelled, or timed out
-            deadline = time.monotonic() + poll_timeout_sec
-            last_stage = ""
-            last_boot_diag = ""
-            account_failed = False
-            while time.monotonic() < deadline and not self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                st = self._poll_remote_status_once(acc, plan["session_name"], expected_deploy_gen=deploy_gen)
-                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                    self._safe_release_runtime(acc, plan["session_name"], f"部署已取消，自动释放 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
-                    return
-                if st:
-                    stage = str(st.get("stage") or "")
-                    msg = str(st.get("message") or "")
-                    if not stage and isinstance(st.get("remote_logs"), dict):
-                        diag_str = json.dumps(st["remote_logs"], ensure_ascii=False)
-                        if diag_str != last_boot_diag:
-                            self.append_log("远端启动器尚未写入 status.json，已采集启动日志供排查", f"REMOTE BOOT LOGS: {diag_str}", level="warn")
-                            last_boot_diag = diag_str
-                    if stage and stage != last_stage:
-                        self.append_log(msg or _STAGE_PLAIN_MAP.get(stage, stage), f"REMOTE STAGE={stage} {json.dumps(st, ensure_ascii=False)}")
-                        last_stage = stage
-                    if stage == "ready":
-                        tunnel_url = str(st.get("tunnel_url") or "")
-                        transport = str(st.get("transport") or ("tunnel" if tunnel_url else "kernel_relay"))
-                        stale_ready = False
-                        with self._lock:
-                            if self._deploy_gen != deploy_gen:
-                                stale_ready = True
-                            else:
-                                self._hb_consecutive_failures = 0
-                                self._state.update({
-                                    "stage": "ready",
-                                    "ready": True,
-                                    "message": msg or "Qwen4-35B-A3B 推理服务已就绪",
-                                    "transport": transport,
-                                    "base_url": tunnel_url,
-                                    "llama_tag": str(st.get("llama_tag") or plan.get("llama_tag") or "b13090"),
-                                    "ctx_size": int(st.get("ctx_size") or plan.get("ctx_size") or 8192),
-                                    "mtp_enabled": bool(st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0)),
-                                    "mtp_draft_max": int(st.get("mtp_draft_max") if st.get("mtp_draft_max") is not None else plan.get("mtp_draft_max", 0)),
-                                    "mtp_fallback_warning": str(st.get("mtp_fallback_warning") or ""),
-                                    "oom_fallback_warning": str(st.get("oom_fallback_warning") or ""),
-                                    "kv_cache_type": str(st.get("kv_cache_type") or plan.get("kv_cache_type") or "q8_0"),
-                                    "sampling_profile": str(st.get("sampling_profile") or plan.get("sampling_profile") or "chat"),
-                                    "cache_ram_mb": int(st.get("cache_ram_mb") if st.get("cache_ram_mb") is not None else plan.get("cache_ram_mb", 4096)),
-                                    "coding_mode": bool(plan.get("coding_mode", False)),
-                                    "gpu_name": str(st.get("gpu_name") or plan["gpu"]),
-                                    "vram_used_mb": int(st.get("vram_used_mb") or 0),
-                                    "vram_total_mb": int(st.get("vram_total_mb") or 0),
-                                    "ram_used_gb": float(st.get("ram_used_gb") or 0.0),
-                                    "ram_total_gb": float(st.get("ram_total_gb") or 0.0),
-                                    "last_activity_at": time.time(),
-                                    "last_heartbeat_at": time.time(),
-                                })
-                        if stale_ready:
-                            self._safe_release_runtime(acc, plan["session_name"], f"部署代际已过期，释放 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
-                            return
-                        if st.get("mtp_fallback_warning"):
-                            self.append_log(str(st["mtp_fallback_warning"]), level="warn")
-                        if st.get("oom_fallback_warning"):
-                            self.append_log(str(st["oom_fallback_warning"]), level="warn")
-                        if st.get("warmup_warning"):
-                            self.append_log(str(st["warmup_warning"]), level="warn")
-                        self._ensure_heartbeat_thread()
-                        return
-                    if stage == "failed":
-                        last_err = str(st.get("error") or msg or "远端部署失败")
-                        self.append_log(f"账号 [{acc}] 远端部署失败：{last_err}", level="error")
-                        self._safe_release_runtime(acc, plan["session_name"], f"远端部署失败，自动释放 [{acc}] 运行时以防资源泄漏...", owner_deploy_gen=deploy_gen)
-                        account_failed = True
-                        break
-                cancel_ev.wait(poll_interval_sec)
-
-            if self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                self._safe_release_runtime(acc, plan["session_name"], f"部署已取消，自动释放 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
-                return
-
-            if not account_failed:
-                # Timed out waiting for ready
-                last_err = "DEPLOY_TIMEOUT"
-                self._safe_release_runtime(acc, plan["session_name"], f"等待 [{acc}] 远端部署超时，自动释放运行时以止损...", owner_deploy_gen=deploy_gen)
-
-            if plan["mode"] == "free" and acc_idx < len(plan["accounts"]) - 1:
-                self.append_log("Free 池自动切换下一个候选账号重试...", level="warn")
-                continue
 
             with self._lock:
                 if self._deploy_gen == deploy_gen:
-                    fail_msg = "等待远端部署就绪超时（20分钟）" if last_err == "DEPLOY_TIMEOUT" else f"部署失败：{last_err}"
-                    self._state.update({"stage": "failed", "ready": False, "message": fail_msg, "error": last_err})
-            return
-
-        with self._lock:
-            if self._deploy_gen == deploy_gen:
-                self._state.update({
-                    "stage": "failed",
-                    "ready": False,
-                    "message": f"未能申请到可用 GPU 运行时：{last_err}",
-                    "error": last_err,
-                })
-        self.append_log(f"所有候选账号均未能完成部署：{last_err}", level="error")
+                    self._state.update({
+                        "stage": "failed",
+                        "ready": False,
+                        "message": f"未能申请到可用 GPU 运行时：{last_err}",
+                        "error": last_err,
+                    })
+            self.append_log(f"所有候选账号均未能完成部署：{last_err}", level="error")
+        finally:
+            with self._lock:
+                if self._deploy_gen == deploy_gen:
+                    self._reusing_runtime = None
 
     def _poll_remote_status_once(
         self,
@@ -872,6 +1255,7 @@ class RuntimeManager:
         session_name: str,
         *,
         expected_deploy_gen: Optional[int] = None,
+        expected_deploy_id: Optional[str] = None,
         check_liveness: bool = False,
     ) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -946,6 +1330,8 @@ class RuntimeManager:
                 if ln.startswith("__Q4_ST__"):
                     parsed = json.loads(ln[len("__Q4_ST__"):].strip())
                     if isinstance(parsed, dict) and parsed:
+                        if expected_deploy_id and parsed.get("deploy_id") and str(parsed.get("deploy_id")) != expected_deploy_id:
+                            return None
                         liveness_log: Optional[tuple[str, str]] = None
                         with self._lock:
                             if expected_deploy_gen is not None and self._deploy_gen != expected_deploy_gen:
@@ -967,6 +1353,11 @@ class RuntimeManager:
                                         self._state["stage"] = str(parsed["stage"])
                                     if parsed.get("message"):
                                         self._state["message"] = str(parsed["message"])
+                                    if isinstance(parsed.get("progress"), dict) and parsed["progress"]:
+                                        self._state["deploy_progress"] = dict(parsed["progress"])
+                                    elif parsed.get("stage") in _STAGE_OVERALL_PROGRESS:
+                                        ov, lbl = _STAGE_OVERALL_PROGRESS[str(parsed["stage"])]
+                                        self._state["deploy_progress"] = {"phase": str(parsed["stage"]), "phase_label": lbl, "overall_percent": ov}
                                 if check_liveness and self._state.get("transport") == "tunnel" and parsed.get("tunnel_alive") is False:
                                     self._state["transport"] = "kernel_relay"
                                     self._state["base_url"] = ""
@@ -1047,8 +1438,13 @@ class RuntimeManager:
             account = self._state["account"]
             session_name = self._state["session_name"]
             self._allocated_runtime = None
+            self._reusing_runtime = None
             self._state["stage"] = "stopping"
             self._state["ready"] = False
+
+        if callable(getattr(self.adapter, "close_stream_daemon", None)):
+            with contextlib.suppress(Exception):
+                self.adapter.close_stream_daemon()
 
         if release_colab and mode in {"free", "pro"} and account:
             try:
@@ -1070,6 +1466,8 @@ class RuntimeManager:
                 "vram_total_mb": 0,
                 "ram_used_gb": 0.0,
                 "ram_total_gb": 0.0,
+                "deploy_started_at": 0.0,
+                "deploy_progress": {},
                 "error": "",
             })
         return {"ok": True, "status": self.get_public_status()}
@@ -1080,11 +1478,15 @@ class RuntimeManager:
             self._deploy_cancel_event.set()
             self._deploy_gen += 1
             self._allocated_runtime = None
+            self._reusing_runtime = None
             mode = self._state["mode"]
             stage = self._state["stage"]
             ready = self._state["ready"]
             account = self._state["account"]
             session_name = self._state["session_name"]
+        if callable(getattr(self.adapter, "close_stream_daemon", None)):
+            with contextlib.suppress(Exception):
+                self.adapter.close_stream_daemon()
         # Pro mode: always auto-release on exit if ready or mid-deploy to protect CCU
         if mode == "pro" and account and (ready or stage not in {"idle", "failed"}):
             with contextlib.suppress(Exception):

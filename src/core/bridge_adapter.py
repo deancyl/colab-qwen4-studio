@@ -6,9 +6,11 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 try:
     from .storage_utils import CREATE_NO_WINDOW, safe_decode
@@ -60,6 +62,9 @@ class ColabBridgeAdapter:
         self.bridge_dir_override = (bridge_dir_override or "").strip()
         self.http_proxy = (http_proxy or "").strip()
         self.worker_cli = Path(__file__).resolve().parent / "bridge_worker_cli.py"
+        self._stream_lock = threading.Lock()
+        self._stream_proc: Optional[subprocess.Popen] = None
+        self._stream_key: Optional[Tuple[str, str]] = None
 
     def _resolve_runtime(self) -> Tuple[Path, Path, Path]:
         candidates: List[Path] = []
@@ -255,6 +260,194 @@ class ColabBridgeAdapter:
             timeout_sec=max(30.0, float(timeout_sec) + 25.0),
         )
         return res if isinstance(res, dict) else {}
+
+    def _close_stream_daemon_unlocked(self) -> None:
+        proc = self._stream_proc
+        self._stream_proc = None
+        self._stream_key = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None and proc.poll() is None:
+                proc.stdin.write(b'{"cmd": "close"}\n')
+                proc.stdin.flush()
+                proc.stdin.close()
+        except Exception:
+            pass
+        for stream_attr in ("stdout", "stderr"):
+            try:
+                st = getattr(proc, stream_attr, None)
+                if st is not None:
+                    st.close()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    def close_stream_daemon(self) -> None:
+        """Gracefully shut down the persistent kernel_relay WebSocket hot-line subprocess."""
+        with self._stream_lock:
+            self._close_stream_daemon_unlocked()
+
+    def _ensure_stream_daemon_unlocked(self, account: str, session_name: Optional[str]) -> subprocess.Popen:
+        key = (str(account or ""), str(session_name or ""))
+        if self._stream_proc is not None and self._stream_proc.poll() is None and self._stream_key == key:
+            return self._stream_proc
+        self._close_stream_daemon_unlocked()
+
+        bridge_home, bridge_src, py_exe = self._resolve_runtime()
+        env = os.environ.copy()
+        env["COLAB_BRIDGE_HOME"] = str(bridge_home)
+        env["COLAB_BRIDGE_SRC"] = str(bridge_src)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        if self.http_proxy:
+            env["HTTP_PROXY"] = self.http_proxy
+            env["HTTPS_PROXY"] = self.http_proxy
+
+        cmd = [str(py_exe), str(self.worker_cli), "--stream-daemon"]
+        kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "env": env,
+            "cwd": str(bridge_home),
+        }
+        if os.name == "nt":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 0
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+            kwargs["startupinfo"] = si
+
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)
+        except OSError as exc:
+            raise BridgeAdapterError(f"无法启动 Colab Bridge 长驻流式守护进程: {exc}", code="BRIDGE_SPAWN_ERROR") from exc
+
+        handshake = json.dumps(
+            {"action": "stream_daemon", "params": {"account": account, "session_name": session_name}},
+            ensure_ascii=False,
+        ).encode("utf-8") + b"\n"
+        try:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(handshake)
+            proc.stdin.flush()
+            while True:
+                raw_line = proc.stdout.readline()
+                if not raw_line:
+                    err_txt = ""
+                    try:
+                        if proc.stderr is not None:
+                            err_txt = safe_decode(proc.stderr.read()).strip()[-300:]
+                    except Exception:
+                        pass
+                    raise BridgeAdapterError(f"长驻流式守护进程意外退出: {err_txt or 'EOF'}", code="BRIDGE_STREAM_EOF")
+                line = safe_decode(raw_line).strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("event") == "ready":
+                    self._stream_proc = proc
+                    self._stream_key = key
+                    return proc
+                if ev.get("event") == "error":
+                    raise BridgeAdapterError(
+                        str(ev.get("error") or "无法建立 Colab 长驻流式连接"),
+                        code=str(ev.get("code") or "BRIDGE_STREAM_INIT_ERROR"),
+                    )
+        except Exception:
+            self._stream_proc = proc
+            self._stream_key = key
+            self._close_stream_daemon_unlocked()
+            raise
+
+    def exec_code_stream(
+        self,
+        *,
+        code: str,
+        account: str,
+        session_name: Optional[str] = None,
+        timeout_sec: float = 260.0,
+    ) -> Iterator[str]:
+        """Execute Python on Colab and yield stdout fragments in real time via a persistent iopub WebSocket hot-line."""
+        with self._stream_lock:
+            for attempt in range(2):
+                proc = self._ensure_stream_daemon_unlocked(account, session_name)
+                req_id = uuid.uuid4().hex[:10]
+                req_bytes = (
+                    json.dumps(
+                        {"req_id": req_id, "code": code, "timeout_sec": float(timeout_sec)},
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                yielded_any = False
+                completed_cleanly = False
+                try:
+                    assert proc.stdin is not None and proc.stdout is not None
+                    proc.stdin.write(req_bytes)
+                    proc.stdin.flush()
+                    while True:
+                        raw_line = proc.stdout.readline()
+                        if not raw_line:
+                            raise BridgeAdapterError("Colab 长驻流式连接中断 (EOF)", code="BRIDGE_STREAM_EOF")
+                        line = safe_decode(raw_line).strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        if ev.get("req_id") and str(ev.get("req_id")) != req_id:
+                            continue
+                        etype = str(ev.get("event") or "")
+                        if etype == "stdout":
+                            txt = str(ev.get("text") or "")
+                            if txt:
+                                yielded_any = True
+                                yield txt
+                        elif etype == "error":
+                            if ev.get("fatal"):
+                                self._close_stream_daemon_unlocked()
+                            raise BridgeAdapterError(
+                                str(ev.get("error") or "Colab 内核流式执行失败"),
+                                code=str(ev.get("code") or "BRIDGE_STREAM_ERROR"),
+                            )
+                        elif etype == "done":
+                            completed_cleanly = True
+                            return
+                except BridgeAdapterError:
+                    if attempt == 0 and not yielded_any:
+                        self._close_stream_daemon_unlocked()
+                        continue
+                    raise
+                except OSError as exc:
+                    self._close_stream_daemon_unlocked()
+                    if attempt == 0 and not yielded_any:
+                        continue
+                    raise BridgeAdapterError(f"Colab 长驻流式管道异常: {exc}", code="BRIDGE_STREAM_IO") from exc
+                finally:
+                    if not completed_cleanly:
+                        # Caller cancelled/aborted mid-stream or fatal error: reset daemon so next turn has clean stream
+                        self._close_stream_daemon_unlocked()
 
     def login_start(self, *, account_hint: Optional[str] = None, label: Optional[str] = None) -> Dict[str, Any]:
         res = self._call(

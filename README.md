@@ -1,6 +1,6 @@
 # Colab Qwen4 Studio
 
-[![Release](https://img.shields.io/badge/release-v0.0.3-blue)](#)
+[![Release](https://img.shields.io/badge/release-v0.0.4-blue)](#)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB)](#)
 [![Platform](https://img.shields.io/badge/Windows-Desktop%20WebUI-0078D6)](#)
 
@@ -13,15 +13,16 @@
 ## 核心特性
 
 ### 1. 类 Open-WebUI / Ollama 多模态流式对话
-- 实时 SSE 流式对话、自动折叠 `<think>` 推理链、安全纯 DOM Markdown 渲染（支持表格、标题、列表、引用与代码块一键复制）、实测 `tok/s` 速率与延迟展示。
+- 实时 SSE 流式对话（含 Cloudflare 429 限流后的 **Colab 内核长驻 WebSocket 真流式中继**）、自动折叠 `<think>` 推理链、安全纯 DOM Markdown 渲染（支持表格、标题、列表、引用与代码块一键复制）、实测 `tok/s` 速率与延迟展示。
+- **单句级智能自适应思考**（免重部署）：代码、数学公式/证明、附件或多行问题自动开满无限深度推理，短句寒暄秒回；支持单句随时切换「智能自适应 / 深度推理 / 快速直答」。
 - 支持拖拽/粘贴图片、上传短视频 via 本地 `FFmpeg` 自动抽帧进行多模态视觉分析。
 - 多会话本地原子持久化（`data/chats/`），支持一键导出 Markdown / JSON。
 
-### 2. 多模型选择与任意 HuggingFace GGUF 仓库探测
-- 内置一键精选模型预设：
-  - **官方原版**：`unsloth/Qwen4-35B-A3B-GGUF`
+### 2. 多模型选择、任意 HuggingFace GGUF 探测与轻量 LoRA 叠加
+- 内置一键精选模型预设与 **199 MiB Heretic-v2 无审查 LoRA 补丁**（官方 `UD-IQ2_XXS` 叠加 `--lora` 即可兼得无审查效果与 10.7 GiB 轻量词典高速）：
+  - **官方原版**：`unsloth/Qwen4-35B-A3B-GGUF`（含 `UD-IQ2_XXS`、`UD-Q4_K_XL` 与外挂 MTP 草案头）
   - **Uncensored 社区版**：`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`、`OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF`
-- 支持直接粘贴任意 HuggingFace 模型链接或 `owner/repo` 自动在线解析量化分片与多模态投影文件；若粘贴的是 Safetensors 原仓（如 `OpenUncensored/Qwen4-35B-A3B-Uncensored`），自动发现并推荐社区 GGUF 仓一键切换，且支持跨仓复用官方 `mmproj-F16.gguf` 保留视觉能力。
+- 支持直接粘贴任意 HuggingFace 模型链接或 `owner/repo` 自动在线解析量化分片、独立 `MTP`、轻量 `LoRA` 与多模态投影文件；若粘贴的是 Safetensors 原仓（如 `OpenUncensored/Qwen4-35B-A3B-Uncensored`），自动发现并推荐社区 GGUF 仓一键切换，且支持跨仓复用官方 `mmproj-F16.gguf` 保留视觉能力。
 
 ### 3. Colab 端零显存文档解析 + Google Drive 文档库
 - 不抢占 T4 宝贵的剩余显存，全部解析在 Colab CPU 端完成，支持 **PDF / Word (`.docx`/`.doc`) / Excel (`.xlsx`/`.xls`/`.csv`) / PPT (`.pptx`/`.ppt`) / Markdown / TXT / JSON / HTML**：
@@ -35,15 +36,15 @@
 - **6 个深度文档分析工具**：`doc_list`、`doc_outline`、`doc_search`、`doc_read`、`doc_query_table`（SQL 精算）、`doc_view_page`（PDF 页面视觉直读，自动将渲染页注入多模态上下文）。
 - 外部客户端直接将模型名设为 **`qwen4-35b-a3b-agent`**（或 `qwen4-35b-a3b:agent` / 请求头 `X-Agent-Mode: true`）即可透传调用内置 Agent。
 
-### 5. Google Colab Free / Pro 强隔离编排 + 推理极限提速
-- **Free 模式**：仅调用 Free 账号、锁定 T4 GPU 与低显存量化，零费用防误扣 CCU；支持多账号阶段级自动切换。
-- **Pro 模式**：仅调用 Pro 账号、支持 L4/A100/H100 + High-RAM，内置闲置自动停机止费倒计时与全路径异常释放保护。
-- **直连模式**：支持直连运行 `llama-server` 的远程/本地服务器、本地 Ollama 或任意 OpenAI 兼容服务。
-- **T4 / 编码提速特性**：默认 `llama.cpp b13090`（含 Qwen4 稀疏 FA `q8_0` KV 核与 Gated DeltaNet 融合核）+ 内置 **MTP 自投机解码**（`--spec-type draft-mtp --spec-draft-n-max 3`，几乎零额外显存提速 1.3~1.5x，并支持无 MTP 层的自动无感降级）+ 「⚡ 编码 Agent 极速预设」（关视觉省显存、32K/64K 上下文、`q4_0/q8_0` KV 量化、`--cache-ram`/`--swa-full` 缓存与 `presence_penalty=0` 编码采样）。
+### 5. Google Colab Free / Pro 强隔离编排、算力卡沿用与极致推理提速
+- **Free 模式**：仅调用 Free 账号、锁定 T4 GPU、单并发 `-np 1` 与低显存量化，零费用防误扣 CCU；支持多账号阶段级自动切换。
+- **Pro 模式**：仅调用 Pro 账号、支持 L4/A100/H100 + High-RAM 与 `1~4` 并发槽位（`-np`），内置闲置自动停机止费倒计时与全路径异常释放保护。
+- **在线算力卡沿用与零静默部署进度**：重启客户端或同卡热调参时自动核验远端规格与 GPU 真活，直接沿用未释放算力卡及 `/content` 已缓存引擎与模型；全链路实时显示下载 `GB / 百分比 / MB/s / 预计剩余时间` 与总进度条，`--no-warmup` 消除双重热身节省 ~3 分钟。
+- **T4 / L4 极致提速与一键微基准**：默认 **`llama.cpp b13098`** + 内置/可选外挂 **MTP 自投机解码**（草稿 KV 自动同步量化 + 底层 `--spec-draft-p-min 0.20` 无感早停）+ 非视觉 `--cache-reuse 256` 前缀复用 + 动态 MoE 专家缓存（`-cmoe / --moe-cache-mib` 解锁 4-bit `UD-Q4_K_XL`，且自动识别 2-bit 满显存档位跳过 `-cmoe` 防掉速）+ 四大一键预设（含 **「🚀 T4 2-bit 全显存极速」**）与 **「⚡ 一键实机微基准（Benchmark 横向对比）」**。
 
 ### 6. OpenAI / Codex / Claude Code / Ollama 多协议统一网关（默认 `http://127.0.0.1:18795`）
-- **OpenAI & Codex 原生**：`GET /v1/models`、`POST /v1/responses`（同步 + 标准 SSE，适配 Codex CLI/Desktop）、`POST /v1/chat/completions`（含非标准工具过滤、防双 Agent 抢权护栏与量化 `<tool_call>` 畸形 JSON 修复）、`POST /v1/completions`、`POST /v1/embeddings`
-- **Anthropic & Claude Code 原生**：`POST /v1/messages`（含 `thinking` / `tool_use` / `tool_result` / 标准 SSE）与 `POST /v1/messages/count_tokens`
+- **OpenAI & Codex 原生**：`GET /v1/models`、`POST /v1/responses`（同步 + 标准 SSE，适配 Codex CLI/Desktop，自动透传 `reasoning.effort` 思考预算）、`POST /v1/chat/completions`（含非标准工具过滤、防双 Agent 抢权护栏与量化 `<tool_call>` 畸形 JSON 修复）、`POST /v1/completions`、`POST /v1/embeddings`
+- **Anthropic & Claude Code 原生**：`POST /v1/messages`（含 `thinking.budget_tokens` 透传 / `tool_use` / `tool_result` / 标准 SSE）与 `POST /v1/messages/count_tokens`
 - **Ollama 兼容**：`GET /api/version`、`GET /api/tags`、`POST /api/show`、`GET /api/ps`、`POST /api/chat`、`POST /api/generate`
 - 内置一键复制配置向导，无缝接入 **Codex、OpenCode、Claude Code**、Cherry Studio、Open WebUI、Cline、Roo Code、Continue 与 Python SDK。
 
@@ -85,7 +86,7 @@ wscript.exe .\run-gui.vbs
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前版本包含 **45 项端到端与单元测试**（覆盖 OpenAI `/v1/responses` + `/v1/chat/completions` + Anthropic `/v1/messages` + Ollama 多协议网关、Qwen4 原生 XML `<tool_call>` 与流式抗切分修复、Codex `custom`/`reasoning` 双向闭环、防双 Agent 抢权护栏、`b13090` + MTP 静默降级诊断与 T4 OOM 自愈、心跳真活检测、ReAct Agent、多模型 HF 探测、多文档防边界逃逸/多轮挂载与 `ParsedCache` 水合恢复及 FFmpeg 真实 MP4 抽帧）。
+当前版本包含 **72 项端到端与单元测试**（覆盖 OpenAI `/v1/responses` + `/v1/chat/completions` + Anthropic `/v1/messages` + Ollama 多协议网关、Codex `reasoning.effort` 与 Claude `thinking` 透传、单句级代码/数学自适应思考、Qwen4 原生 XML `<tool_call>` 与流式抗切分修复、`b13098` + MTP 草稿 KV 量化/`p_min` 自适应早停、动态 MoE 缓存与 2-bit 满显存防误触、Heretic-v2 轻量 LoRA 叠加、去双重热身、在线算力卡沿用与零静默部署进度、内核长驻 WebSocket 真流式中继、一键 Benchmark 测速、多文档防边界逃逸/多轮挂载与 FFmpeg 真实 MP4 抽帧）。
 
 ---
 
@@ -98,8 +99,9 @@ colab-qwen4-studio/
 │   ├── main.py                    # FastAPI 主入口、托盘宿主与异常落盘
 │   ├── core/
 │   │   ├── agent_engine.py        # 13 工具沙箱 ReAct Agent 引擎
-│   │   ├── bridge_adapter.py      # 隔离进程 JSON-RPC 桥接适配器
-│   │   ├── bridge_worker_cli.py   # Colab 运行时与 Google Drive v3 桥接执行器
+│   │   ├── benchmark_runner.py    # 3 段确定性实机微基准与历史对比引擎
+│   │   ├── bridge_adapter.py      # 隔离进程 JSON-RPC 与长驻 WebSocket 热线适配器
+│   │   ├── bridge_worker_cli.py   # Colab 运行时、流式守护与 Google Drive v3 桥接执行器
 │   │   ├── chat_store.py          # 原子持久化多会话存储（含多轮活跃文档绑定）
 │   │   ├── coding_gateway_adapter.py # Codex/Claude/Qwen4 XML 工具调用与流式协议转译
 │   │   ├── desktop_shell.py       # Win32 单实例锁、Edge/Chrome --app 窗与托盘
@@ -115,7 +117,7 @@ colab-qwen4-studio/
 │   │   └── studio_router.py       # Studio 管理、模型、Drive、文档与调试接口
 │   └── static/                    # 纯原生 HTML/CSS/JS 前端工作台
 ├── vendor/colab-bridge/           # 零个人数据的 Google Colab 桥接纯源码骨架
-├── tests/test_qwen4_studio.py     # 45 项自动化测试套件
+├── tests/test_qwen4_studio.py     # 72 项自动化测试套件
 ├── install.ps1                    # 一键隔离装机脚本
 ├── export-portable.ps1            # 一键脱敏便携包打包脚本
 ├── run-gui.vbs / run.ps1 / stop.ps1

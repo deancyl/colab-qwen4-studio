@@ -564,21 +564,297 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
     raise ValueError(f"Unsupported bridge RPC action: {action!r}")
 
 
+def _emit_ndjson(obj: Dict[str, Any]) -> None:
+    line = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+
+
+def _exec_code_stream(params: Dict[str, Any]) -> int:
+    import contextlib
+    from datetime import datetime, timezone
+
+    bridge_home = _setup_sys_path()
+    svc = _build_local_service(bridge_home)
+    account = str(params.get("account") or "").strip()
+    session_name = str(params.get("session_name") or "").strip() or None
+    code = str(params.get("code") or "")
+    timeout_sec = float(params.get("timeout_sec", 260.0))
+    if not code.strip():
+        _emit_ndjson({"event": "error", "error": "Code cannot be empty.", "code": "EMPTY_CODE"})
+        return 1
+
+    session, _ = svc._acquire_or_create_session(
+        account=account or None,
+        session_name=session_name,
+        gpu=None,
+        tpu=None,
+        high_mem=False,
+        auto_create=False,
+    )
+    lock = svc._get_session_lock(session.account, session.session_name)
+    had_err = False
+    with lock, svc._mark_account_busy(session.account):
+        s = svc._ensure_fresh_session(session.account, session.session_name)
+
+        def on_kernel_started(kid: str) -> None:
+            s.kernel_id = kid
+            svc.repo.upsert_session(s)
+
+        def on_session_started(sid: str) -> None:
+            s.session_id = sid
+            svc.repo.upsert_session(s)
+
+        runtime = svc._runtime_factory(
+            url=s.url,
+            token=s.token,
+            session_name=s.session_name,
+            kernel_id=s.kernel_id,
+            session_id=s.session_id,
+            on_kernel_started=on_kernel_started,
+            on_session_started=on_session_started,
+        )
+
+        def on_iopub_msg(msg: Dict[str, Any]) -> None:
+            nonlocal had_err
+            hdr = msg.get("header") if isinstance(msg.get("header"), dict) else {}
+            mtype = str(hdr.get("msg_type") or "")
+            content = msg.get("content") if isinstance(msg.get("content"), dict) else {}
+            if mtype == "stream" and content.get("name") == "stdout":
+                txt = str(content.get("text") or "")
+                if txt:
+                    _emit_ndjson({"event": "stdout", "text": txt})
+            elif mtype == "error":
+                had_err = True
+                ename = str(content.get("ename") or "KernelError")
+                evalue = str(content.get("evalue") or "")
+                _emit_ndjson({"event": "error", "error": f"{ename}: {evalue}", "code": "KERNEL_ERROR"})
+
+        try:
+            if callable(getattr(runtime, "_execute_streaming", None)):
+                runtime._execute_streaming(code, on_iopub_msg, timeout_sec)
+            else:
+                def _out_hook(out: Dict[str, Any]) -> None:
+                    nonlocal had_err
+                    if out.get("output_type") == "stream" and out.get("name") == "stdout":
+                        txt = str(out.get("text") or "")
+                        if txt:
+                            _emit_ndjson({"event": "stdout", "text": txt})
+                    elif out.get("output_type") == "error":
+                        had_err = True
+                        _emit_ndjson({
+                            "event": "error",
+                            "error": f"{out.get('ename', 'KernelError')}: {out.get('evalue', '')}",
+                            "code": "KERNEL_ERROR",
+                        })
+
+                runtime.execute_code(code, allow_stdin=False, timeout=timeout_sec, output_hook=_out_hook)
+        finally:
+            with contextlib.suppress(Exception):
+                runtime.stop(shutdown_kernel=False)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        s.last_used_at = now_iso
+        svc.repo.upsert_session(s)
+
+    _emit_ndjson({"event": "done", "ok": not had_err})
+    return 1 if had_err else 0
+
+
+def _run_stream_daemon(init_params: Dict[str, Any]) -> int:
+    """Persistent Jupyter iopub WebSocket daemon keeping one ColabRuntime alive across turns."""
+    import contextlib
+    from datetime import datetime, timezone
+
+    bridge_home = _setup_sys_path()
+    svc = _build_local_service(bridge_home)
+    account = str(init_params.get("account") or "").strip()
+    session_name = str(init_params.get("session_name") or "").strip() or None
+
+    runtime: Any = None
+    session_rec: Any = None
+
+    def _connect() -> None:
+        nonlocal runtime, session_rec
+        if runtime is not None:
+            with contextlib.suppress(Exception):
+                runtime.stop(shutdown_kernel=False)
+            runtime = None
+        sess, _ = svc._acquire_or_create_session(
+            account=account or None,
+            session_name=session_name,
+            gpu=None,
+            tpu=None,
+            high_mem=False,
+            auto_create=False,
+        )
+        s = svc._ensure_fresh_session(sess.account, sess.session_name)
+
+        def on_kernel_started(kid: str) -> None:
+            s.kernel_id = kid
+            svc.repo.upsert_session(s)
+
+        def on_session_started(sid: str) -> None:
+            s.session_id = sid
+            svc.repo.upsert_session(s)
+
+        rt = svc._runtime_factory(
+            url=s.url,
+            token=s.token,
+            session_name=s.session_name,
+            kernel_id=s.kernel_id,
+            session_id=s.session_id,
+            on_kernel_started=on_kernel_started,
+            on_session_started=on_session_started,
+        )
+        # Warm up kernel_client WebSocket connection upfront so first turn has minimal latency
+        _ = rt.kernel_client
+        runtime = rt
+        session_rec = s
+
+    try:
+        _connect()
+        _emit_ndjson({
+            "event": "ready",
+            "account": session_rec.account,
+            "session_name": session_rec.session_name,
+        })
+    except Exception as exc:
+        _emit_ndjson({"event": "error", "error": str(exc), "code": str(getattr(exc, "code", type(exc).__name__)), "fatal": True})
+        return 1
+
+    try:
+        while True:
+            raw_line = sys.stdin.buffer.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8-sig", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                cmd = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(cmd, dict):
+                continue
+            if cmd.get("cmd") == "close":
+                break
+            req_id = str(cmd.get("req_id") or "")
+            code = str(cmd.get("code") or "")
+            timeout_sec = float(cmd.get("timeout_sec", 260.0))
+            if not code.strip():
+                _emit_ndjson({"req_id": req_id, "event": "error", "error": "Code cannot be empty.", "code": "EMPTY_CODE"})
+                continue
+
+            emitted_any = False
+            had_err = False
+            for attempt in range(2):
+                emitted_any = False
+                had_err = False
+
+                def on_iopub_msg(msg: Dict[str, Any]) -> None:
+                    nonlocal emitted_any, had_err
+                    hdr = msg.get("header") if isinstance(msg.get("header"), dict) else {}
+                    mtype = str(hdr.get("msg_type") or "")
+                    content = msg.get("content") if isinstance(msg.get("content"), dict) else {}
+                    if mtype == "stream" and content.get("name") == "stdout":
+                        txt = str(content.get("text") or "")
+                        if txt:
+                            emitted_any = True
+                            _emit_ndjson({"req_id": req_id, "event": "stdout", "text": txt})
+                    elif mtype == "error":
+                        had_err = True
+                        ename = str(content.get("ename") or "KernelError")
+                        evalue = str(content.get("evalue") or "")
+                        _emit_ndjson({"req_id": req_id, "event": "error", "error": f"{ename}: {evalue}", "code": "KERNEL_ERROR"})
+
+                try:
+                    if runtime is None:
+                        _connect()
+                    if callable(getattr(runtime, "_execute_streaming", None)):
+                        runtime._execute_streaming(code, on_iopub_msg, timeout_sec)
+                    else:
+                        def _out_hook(out: Dict[str, Any]) -> None:
+                            nonlocal emitted_any, had_err
+                            if out.get("output_type") == "stream" and out.get("name") == "stdout":
+                                txt = str(out.get("text") or "")
+                                if txt:
+                                    emitted_any = True
+                                    _emit_ndjson({"req_id": req_id, "event": "stdout", "text": txt})
+                            elif out.get("output_type") == "error":
+                                had_err = True
+                                _emit_ndjson({
+                                    "req_id": req_id,
+                                    "event": "error",
+                                    "error": f"{out.get('ename', 'KernelError')}: {out.get('evalue', '')}",
+                                    "code": "KERNEL_ERROR",
+                                })
+
+                        runtime.execute_code(code, allow_stdin=False, timeout=timeout_sec, output_hook=_out_hook)
+                    if session_rec is not None:
+                        session_rec.last_used_at = datetime.now(timezone.utc).isoformat()
+                        svc.repo.upsert_session(session_rec)
+                    _emit_ndjson({"req_id": req_id, "event": "done", "ok": not had_err})
+                    break
+                except Exception as exc:
+                    if attempt == 0 and not emitted_any:
+                        with contextlib.suppress(Exception):
+                            _connect()
+                        if runtime is not None:
+                            continue
+                    _emit_ndjson({
+                        "req_id": req_id,
+                        "event": "error",
+                        "error": str(exc),
+                        "code": str(getattr(exc, "code", type(exc).__name__)),
+                        "fatal": True,
+                    })
+                    with contextlib.suppress(Exception):
+                        if runtime is not None:
+                            runtime.stop(shutdown_kernel=False)
+                    runtime = None
+                    break
+    finally:
+        if runtime is not None:
+            with contextlib.suppress(Exception):
+                runtime.stop(shutdown_kernel=False)
+    return 0
+
+
 def main() -> int:
+    if "--stream-daemon" in sys.argv[1:]:
+        raw_first = sys.stdin.buffer.readline().decode("utf-8-sig", errors="replace").strip()
+        if not raw_first:
+            _emit_ndjson({"event": "error", "error": "Empty daemon handshake", "code": "EMPTY_REQUEST", "fatal": True})
+            return 1
+        try:
+            req = json.loads(raw_first)
+            params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        except Exception as exc:
+            _emit_ndjson({"event": "error", "error": f"Invalid daemon handshake: {exc}", "code": "BAD_REQUEST", "fatal": True})
+            return 1
+        return _run_stream_daemon(params)
+
     raw = sys.stdin.buffer.read().decode("utf-8-sig").strip()
     if not raw:
         sys.stdout.write(json.dumps({"ok": False, "error": "Empty RPC request", "code": "EMPTY_REQUEST"}))
         return 1
+    action = ""
     try:
         req = json.loads(raw)
         action = str(req.get("action") or "").strip()
         params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        if action == "exec_code_stream":
+            return _exec_code_stream(params)
         data = _dispatch(action, params)
         sys.stdout.write(json.dumps({"ok": True, "data": data}, ensure_ascii=False))
         return 0
     except Exception as exc:
         code = getattr(exc, "code", type(exc).__name__)
         details = getattr(exc, "details", None)
+        if action == "exec_code_stream":
+            _emit_ndjson({"event": "error", "error": str(exc), "code": str(code)})
+            return 1
         payload = {"ok": False, "error": str(exc), "code": str(code)}
         if details is not None:
             payload["details"] = details
