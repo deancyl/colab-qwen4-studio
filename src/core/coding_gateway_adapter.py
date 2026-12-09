@@ -15,8 +15,11 @@ import uuid
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_QWEN4_FUNC_RE = re.compile(r"<function\s*=\s*([^>\s]+)\s*>(.*?)(?:</function>|$)", re.DOTALL | re.IGNORECASE)
+_QWEN4_PARAM_RE = re.compile(r"<parameter\s*=\s*([^>\s]+)\s*>(.*?)</parameter>", re.DOTALL | re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_OPEN_TAG_LIT = "<tool_call"
 _UNSUPPORTED_TOOL_TYPES = frozenset({
     "web_search",
     "web_search_preview",
@@ -28,6 +31,12 @@ _UNSUPPORTED_TOOL_TYPES = frozenset({
     "computer_use_preview",
     "mcp",
 })
+_ANTHROPIC_SERVER_TOOL_PREFIXES = (
+    "web_search",
+    "computer_",
+    "code_execution",
+    "mcp",
+)
 
 
 def has_client_tools(payload: Dict[str, Any]) -> bool:
@@ -43,14 +52,65 @@ def has_client_tools(payload: Dict[str, Any]) -> bool:
     return False
 
 
+def extract_custom_tool_names(raw_tools: Any) -> set[str]:
+    """Return tool names declared with Responses API `type='custom'` (e.g. Codex `apply_patch`)."""
+    names: set[str] = set()
+    if not isinstance(raw_tools, list):
+        return names
+    for t in raw_tools:
+        if isinstance(t, dict) and str(t.get("type") or "").strip().lower() == "custom":
+            nm = str(t.get("name") or "").strip()
+            if nm:
+                names.add(nm)
+    return names
+
+
 def _normalize_single_tool(tool: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(tool, dict):
         return None
     ttype = str(tool.get("type") or "function").strip().lower()
-    if ttype in _UNSUPPORTED_TOOL_TYPES:
+    if ttype in _UNSUPPORTED_TOOL_TYPES or any(ttype.startswith(p) for p in _ANTHROPIC_SERVER_TOOL_PREFIXES):
         return None
+    if ttype == "local_shell":
+        return {
+            "type": "function",
+            "function": {
+                "name": str(tool.get("name") or "local_shell").strip() or "local_shell",
+                "description": str(tool.get("description") or "Execute a shell command in the local workspace."),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "array", "items": {"type": "string"}, "description": "Command argv array"},
+                        "working_directory": {"type": "string", "description": "Optional working directory"},
+                        "timeout_ms": {"type": "integer", "description": "Optional timeout in milliseconds"},
+                    },
+                    "required": ["command"],
+                },
+            },
+        }
+    if ttype == "custom":
+        cname = str(tool.get("name") or "").strip()
+        if not cname:
+            return None
+        params = tool.get("parameters") if isinstance(tool.get("parameters"), dict) else (
+            tool.get("input_schema") if isinstance(tool.get("input_schema"), dict) else {
+                "type": "object",
+                "properties": {
+                    "input": {"type": "string", "description": "Raw text or grammar-formatted payload for this custom tool."},
+                },
+                "required": ["input"],
+            }
+        )
+        return {
+            "type": "function",
+            "function": {
+                "name": cname,
+                "description": str(tool.get("description") or f"Custom tool {cname}"),
+                "parameters": params,
+            },
+        }
     if ttype != "function":
-        # Some coding clients pass custom/local_shell tools with name + parameters/input_schema
+        # Some coding clients pass other custom tools with name + parameters/input_schema
         if tool.get("name") and (isinstance(tool.get("parameters"), dict) or isinstance(tool.get("input_schema"), dict)):
             return {
                 "type": "function",
@@ -154,8 +214,44 @@ def repair_json_args(raw: Any) -> Tuple[Any, str]:
     return {"raw": s}, json.dumps({"raw": s}, ensure_ascii=False)
 
 
+def _coerce_qwen4_param_value(raw_val: str) -> Any:
+    """Coerce Qwen4 XML parameter body into JSON primitive/container if valid, else preserve text."""
+    val = raw_val.strip("\r\n")
+    s = val.strip()
+    if not s:
+        return ""
+    if (
+        s in {"true", "false", "null"}
+        or (s.startswith("{") and s.endswith("}"))
+        or (s.startswith("[") and s.endswith("]"))
+        or re.fullmatch(r"-?(?:0|[1-9]\d*)(?:\.\d+)?", s)
+    ):
+        try:
+            return json.loads(s)
+        except json.JSONDecodeError:
+            pass
+    return val
+
+
+def _parse_qwen4_xml_inner(inner: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Parse Qwen4 official Jinja XML format: `<function=name><parameter=k>v</parameter></function>`."""
+    m = _QWEN4_FUNC_RE.search(inner or "")
+    if not m:
+        return None
+    fname = (m.group(1) or "").strip()
+    if not fname:
+        return None
+    body = m.group(2) or ""
+    args: Dict[str, Any] = {}
+    for pm in _QWEN4_PARAM_RE.finditer(body):
+        pname = (pm.group(1) or "").strip()
+        if pname:
+            args[pname] = _coerce_qwen4_param_value(pm.group(2) or "")
+    return fname, args
+
+
 def extract_fallback_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
-    """Extract leaked `<tool_call>{...}</tool_call>` blocks into standard OpenAI `tool_calls`."""
+    """Extract leaked `<tool_call>` blocks (both Qwen4 native XML `<function=...>` and JSON) into OpenAI `tool_calls`."""
     if not text or "<tool_call>" not in text.lower():
         return text, []
 
@@ -165,6 +261,19 @@ def extract_fallback_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
         inner = (match.group(1) or "").strip()
         if not inner:
             return match.group(0)
+
+        # 1. Try Qwen4 official XML format first: <function=name><parameter=k>v</parameter></function>
+        qwen_xml = _parse_qwen4_xml_inner(inner)
+        if qwen_xml is not None:
+            q_name, q_args = qwen_xml
+            extracted.append({
+                "id": f"call_{uuid.uuid4().hex[:12]}",
+                "type": "function",
+                "function": {"name": q_name, "arguments": json.dumps(q_args, ensure_ascii=False)},
+            })
+            return ""
+
+        # 2. Fall back to JSON format: {"name": "...", "arguments": {...}}
         parsed, _ = repair_json_args(inner)
         if not isinstance(parsed, dict):
             return match.group(0)
@@ -232,16 +341,27 @@ def patch_openai_chat_response(resp: Dict[str, Any], *, had_tools: bool) -> Dict
     return resp
 
 
+def _partial_open_tag_suffix_len(text: str) -> int:
+    """Return length of longest suffix of `text` that is a prefix of `<tool_call` (case-insensitive)."""
+    low = text.lower()
+    max_k = min(len(low), len(_OPEN_TAG_LIT) - 1)
+    for k in range(max_k, 0, -1):
+        if low.endswith(_OPEN_TAG_LIT[:k]):
+            return k
+    return 0
+
+
 def wrap_openai_stream_with_tool_repair(
     chunks: Iterator[Dict[str, Any]],
     *,
     had_tools: bool,
 ) -> Iterator[Dict[str, Any]]:
-    """Zero-latency pass-through for normal tokens; buffers only if `<tool_call>` tag appears."""
+    """Zero-latency pass-through for normal tokens; BPE-split-safe buffering if `<tool_call>` appears."""
     if not had_tools:
         yield from chunks
         return
 
+    pending_open = ""
     tag_buf = ""
     in_tag = False
     saw_native_tool = False
@@ -249,6 +369,42 @@ def wrap_openai_stream_with_tool_repair(
     meta_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     meta_created = int(time.time())
     meta_model = "qwen4-35b-a3b"
+
+    def _text_chunk(txt: str) -> Dict[str, Any]:
+        return {
+            "id": meta_id,
+            "object": "chat.completion.chunk",
+            "created": meta_created,
+            "model": meta_model,
+            "choices": [{"index": 0, "delta": {"content": txt}, "finish_reason": None}],
+        }
+
+    def _tool_chunk(extracted: List[Dict[str, Any]]) -> Dict[str, Any]:
+        nonlocal next_tc_idx
+        indexed = [{"index": next_tc_idx + i, **tc} for i, tc in enumerate(extracted)]
+        next_tc_idx += len(extracted)
+        return {
+            "id": meta_id,
+            "object": "chat.completion.chunk",
+            "created": meta_created,
+            "model": meta_model,
+            "choices": [{"index": 0, "delta": {"tool_calls": indexed}, "finish_reason": None}],
+        }
+
+    def _flush_tag_buffer() -> Iterator[Dict[str, Any]]:
+        nonlocal tag_buf, in_tag, pending_open
+        if pending_open:
+            txt = pending_open
+            pending_open = ""
+            yield _text_chunk(txt)
+        if tag_buf:
+            clean_txt, extracted = extract_fallback_tool_calls(tag_buf)
+            tag_buf = ""
+            in_tag = False
+            if clean_txt:
+                yield _text_chunk(clean_txt)
+            if extracted:
+                yield _tool_chunk(extracted)
 
     for chunk in chunks:
         if not isinstance(chunk, dict):
@@ -262,110 +418,89 @@ def wrap_openai_stream_with_tool_repair(
             continue
         c0 = choices[0]
         delta = c0.get("delta") if isinstance(c0, dict) and isinstance(c0.get("delta"), dict) else {}
+        finish = c0.get("finish_reason") if isinstance(c0, dict) else None
+
         if delta.get("tool_calls"):
+            if pending_open:
+                yield _text_chunk(pending_open)
+                pending_open = ""
             saw_native_tool = True
             yield chunk
             continue
 
         piece = delta.get("content")
-        finish = c0.get("finish_reason")
+        handled_piece = False
         if isinstance(piece, str) and piece and not saw_native_tool:
-            if in_tag:
-                tag_buf += piece
-                if "</tool_call>" in tag_buf.lower():
-                    clean_txt, extracted = extract_fallback_tool_calls(tag_buf)
-                    tag_buf = ""
-                    in_tag = False
-                    if clean_txt:
-                        yield {
-                            "id": meta_id,
-                            "object": "chat.completion.chunk",
-                            "created": meta_created,
-                            "model": meta_model,
-                            "choices": [{"index": 0, "delta": {"content": clean_txt}, "finish_reason": None}],
-                        }
-                    if extracted:
-                        indexed = [{"index": next_tc_idx + i, **tc} for i, tc in enumerate(extracted)]
-                        next_tc_idx += len(extracted)
-                        yield {
-                            "id": meta_id,
-                            "object": "chat.completion.chunk",
-                            "created": meta_created,
-                            "model": meta_model,
-                            "choices": [{"index": 0, "delta": {"tool_calls": indexed}, "finish_reason": None}],
-                        }
-                continue
+            handled_piece = True
+            # Preserve any non-content delta fields (role / reasoning_content) on the same chunk
+            other_delta = {k: v for k, v in delta.items() if k != "content" and v is not None}
+            if other_delta:
+                extra_chunk = dict(chunk)
+                extra_c0 = dict(c0)
+                extra_c0["delta"] = other_delta
+                extra_c0["finish_reason"] = None
+                extra_chunk["choices"] = [extra_c0]
+                yield extra_chunk
 
-            low = piece.lower()
-            if "<tool_call" in low:
-                pos = low.index("<tool_call")
-                prefix = piece[:pos]
-                tag_buf = piece[pos:]
-                in_tag = True
-                if prefix:
-                    out_chunk = dict(chunk)
-                    out_c0 = dict(c0)
-                    out_d = dict(delta)
-                    out_d["content"] = prefix
-                    out_c0["delta"] = out_d
-                    out_chunk["choices"] = [out_c0]
-                    yield out_chunk
-                if "</tool_call>" in tag_buf.lower():
-                    clean_txt, extracted = extract_fallback_tool_calls(tag_buf)
-                    tag_buf = ""
-                    in_tag = False
-                    if clean_txt:
-                        yield {
-                            "id": meta_id,
-                            "object": "chat.completion.chunk",
-                            "created": meta_created,
-                            "model": meta_model,
-                            "choices": [{"index": 0, "delta": {"content": clean_txt}, "finish_reason": None}],
-                        }
-                    if extracted:
-                        indexed = [{"index": next_tc_idx + i, **tc} for i, tc in enumerate(extracted)]
-                        next_tc_idx += len(extracted)
-                        yield {
-                            "id": meta_id,
-                            "object": "chat.completion.chunk",
-                            "created": meta_created,
-                            "model": meta_model,
-                            "choices": [{"index": 0, "delta": {"tool_calls": indexed}, "finish_reason": None}],
-                        }
-                continue
+            work = pending_open + piece
+            pending_open = ""
+            while work or (in_tag and "</tool_call>" in tag_buf.lower()):
+                if in_tag:
+                    if work:
+                        tag_buf += work
+                        work = ""
+                    low_buf = tag_buf.lower()
+                    close_pos = low_buf.find("</tool_call>")
+                    if close_pos != -1:
+                        end_idx = close_pos + len("</tool_call>")
+                        block = tag_buf[:end_idx]
+                        rest = tag_buf[end_idx:]
+                        tag_buf = ""
+                        in_tag = False
+                        clean_txt, extracted = extract_fallback_tool_calls(block)
+                        if clean_txt:
+                            yield _text_chunk(clean_txt)
+                        if extracted:
+                            yield _tool_chunk(extracted)
+                        work = rest
+                        continue
+                    break
+
+                low_work = work.lower()
+                open_pos = low_work.find(_OPEN_TAG_LIT)
+                if open_pos != -1:
+                    prefix = work[:open_pos]
+                    if prefix:
+                        yield _text_chunk(prefix)
+                    in_tag = True
+                    tag_buf = work[open_pos:]
+                    work = ""
+                    continue
+
+                hold = _partial_open_tag_suffix_len(work)
+                safe = work[:-hold] if hold else work
+                pending_open = work[-hold:] if hold else ""
+                work = ""
+                if safe:
+                    yield _text_chunk(safe)
 
         if finish is not None:
-            if tag_buf:
-                clean_txt, extracted = extract_fallback_tool_calls(tag_buf)
-                tag_buf = ""
-                in_tag = False
-                if clean_txt:
-                    yield {
-                        "id": meta_id,
-                        "object": "chat.completion.chunk",
-                        "created": meta_created,
-                        "model": meta_model,
-                        "choices": [{"index": 0, "delta": {"content": clean_txt}, "finish_reason": None}],
-                    }
-                if extracted:
-                    indexed = [{"index": next_tc_idx + i, **tc} for i, tc in enumerate(extracted)]
-                    next_tc_idx += len(extracted)
-                    yield {
-                        "id": meta_id,
-                        "object": "chat.completion.chunk",
-                        "created": meta_created,
-                        "model": meta_model,
-                        "choices": [{"index": 0, "delta": {"tool_calls": indexed}, "finish_reason": None}],
-                    }
+            yield from _flush_tag_buffer()
+            out_chunk = dict(chunk)
+            out_c0 = dict(c0)
+            if handled_piece:
+                out_c0["delta"] = {}
             if next_tc_idx > 0 and finish == "stop":
-                out_chunk = dict(chunk)
-                out_c0 = dict(c0)
                 out_c0["finish_reason"] = "tool_calls"
-                out_chunk["choices"] = [out_c0]
-                yield out_chunk
-                continue
+            out_chunk["choices"] = [out_c0]
+            yield out_chunk
+            continue
 
-        yield chunk
+        if not handled_piece:
+            yield chunk
+
+    # EOF flush (handles streams that end without an explicit finish_reason chunk)
+    yield from _flush_tag_buffer()
 
 
 # ========================= OpenAI Responses API (/v1/responses) =========================
@@ -403,11 +538,12 @@ def _convert_responses_content(content: Any) -> Any:
 
 def responses_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Translate OpenAI Responses API request (Codex CLI/Desktop) to OpenAI Chat Completions request."""
-    messages: List[Dict[str, Any]] = []
+    leading_sys_parts: List[str] = []
     instructions = str(payload.get("instructions") or "").strip()
     if instructions:
-        messages.append({"role": "system", "content": instructions})
+        leading_sys_parts.append(instructions)
 
+    messages: List[Dict[str, Any]] = []
     raw_input = payload.get("input")
     if isinstance(raw_input, str):
         messages.append({"role": "user", "content": raw_input})
@@ -415,9 +551,14 @@ def responses_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
         pending_tool_calls: List[Dict[str, Any]] = []
 
         def _flush_pending_calls() -> None:
-            if pending_tool_calls:
+            if not pending_tool_calls:
+                return
+            # Merge into immediately preceding assistant text turn to keep strict role alternation
+            if messages and messages[-1].get("role") == "assistant" and not messages[-1].get("tool_calls"):
+                messages[-1]["tool_calls"] = list(pending_tool_calls)
+            else:
                 messages.append({"role": "assistant", "content": None, "tool_calls": list(pending_tool_calls)})
-                pending_tool_calls.clear()
+            pending_tool_calls.clear()
 
         for item in raw_input:
             if isinstance(item, str):
@@ -439,7 +580,28 @@ def responses_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
                         "function": {"name": name, "arguments": args_str},
                     })
                 continue
-            if itype == "function_call_output":
+            if itype == "custom_tool_call":
+                cid = str(item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:10]}")
+                name = str(item.get("name") or "").strip()
+                raw_inp = item.get("input")
+                args_str = json.dumps({"input": raw_inp if isinstance(raw_inp, str) else json.dumps(raw_inp or "", ensure_ascii=False)}, ensure_ascii=False)
+                if name:
+                    pending_tool_calls.append({
+                        "id": cid,
+                        "type": "function",
+                        "function": {"name": name, "arguments": args_str},
+                    })
+                continue
+            if itype == "local_shell_call":
+                cid = str(item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:10]}")
+                action = item.get("action") if isinstance(item.get("action"), dict) else {}
+                pending_tool_calls.append({
+                    "id": cid,
+                    "type": "function",
+                    "function": {"name": "local_shell", "arguments": json.dumps(action, ensure_ascii=False)},
+                })
+                continue
+            if itype in {"function_call_output", "custom_tool_call_output", "local_shell_call_output"}:
                 _flush_pending_calls()
                 cid = str(item.get("call_id") or "")
                 out_val = item.get("output")
@@ -452,35 +614,64 @@ def responses_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
             # Standard message item (type="message" or role-only dict)
             _flush_pending_calls()
             role = str(item.get("role") or "user").strip().lower()
-            if role == "developer":
-                role = "system"
-            if role not in {"system", "user", "assistant", "tool"}:
-                role = "user"
             content = _convert_responses_content(item.get("content"))
-            messages.append({"role": role, "content": content})
+            if role in {"system", "developer"}:
+                txt = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+                if not messages:
+                    if txt.strip():
+                        leading_sys_parts.append(txt.strip())
+                else:
+                    # Mid-conversation developer/system context becomes a tagged user turn (Jinja templates forbid mid-stream system!)
+                    messages.append({"role": "user", "content": f"[Developer Context]\n{txt}"})
+                continue
+            if role not in {"user", "assistant", "tool"}:
+                role = "user"
+            if (
+                role == "assistant"
+                and messages
+                and messages[-1].get("role") == "assistant"
+                and not messages[-1].get("tool_calls")
+                and isinstance(messages[-1].get("content"), str)
+                and isinstance(content, str)
+            ):
+                messages[-1]["content"] = (messages[-1]["content"] + "\n" + content).strip()
+            else:
+                messages.append({"role": role, "content": content})
 
         _flush_pending_calls()
 
-    if not messages:
-        messages.append({"role": "user", "content": ""})
+    final_messages: List[Dict[str, Any]] = []
+    if leading_sys_parts:
+        final_messages.append({"role": "system", "content": "\n\n".join(leading_sys_parts)})
+    final_messages.extend(messages)
+    if not final_messages:
+        final_messages.append({"role": "user", "content": ""})
 
+    is_stream = bool(payload.get("stream", False))
     chat_req: Dict[str, Any] = {
         "model": str(payload.get("model") or "qwen4-35b-a3b"),
-        "messages": messages,
-        "stream": bool(payload.get("stream", False)),
+        "messages": final_messages,
+        "stream": is_stream,
     }
+    if is_stream:
+        chat_req["stream_options"] = {"include_usage": True}
     if payload.get("temperature") is not None:
         chat_req["temperature"] = payload["temperature"]
     if payload.get("top_p") is not None:
         chat_req["top_p"] = payload["top_p"]
     max_out = payload.get("max_output_tokens") or payload.get("max_tokens")
-    if max_out is not None:
-        chat_req["max_tokens"] = int(max_out)
+    if max_out is not None and str(max_out).strip():
+        try:
+            mv = int(max_out)
+            if mv > 0:
+                chat_req["max_tokens"] = max(1, min(mv, 65536))
+        except (TypeError, ValueError):
+            pass
     if payload.get("tools") is not None:
         chat_req["tools"] = payload["tools"]
     if payload.get("tool_choice") is not None:
         tc = payload["tool_choice"]
-        if isinstance(tc, dict) and tc.get("type") == "function" and tc.get("name") and "function" not in tc:
+        if isinstance(tc, dict) and tc.get("type") in {"function", "custom"} and tc.get("name") and "function" not in tc:
             chat_req["tool_choice"] = {"type": "function", "function": {"name": tc["name"]}}
         else:
             chat_req["tool_choice"] = tc
@@ -501,22 +692,42 @@ def _format_responses_usage(raw_usage: Any) -> Dict[str, Any]:
     }
 
 
+def _extract_custom_input_str(raw_args: Any) -> str:
+    parsed, args_json = repair_json_args(raw_args)
+    if isinstance(parsed, dict) and "input" in parsed:
+        val = parsed["input"]
+        return val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+    if isinstance(parsed, dict) and "raw" in parsed and len(parsed) == 1:
+        return str(parsed["raw"])
+    return args_json
+
+
 def chat_resp_to_responses_resp(
     chat_resp: Dict[str, Any],
     *,
     req_model: str,
     resp_id: Optional[str] = None,
+    custom_tool_names: Optional[set[str]] = None,
 ) -> Dict[str, Any]:
     """Translate non-streaming OpenAI Chat Completions response to OpenAI Responses API object."""
     rid = resp_id or f"resp_{uuid.uuid4().hex[:16]}"
     created = int(chat_resp.get("created") or time.time())
     choice = (chat_resp.get("choices") or [{}])[0]
     msg = choice.get("message") if isinstance(choice, dict) and isinstance(choice.get("message"), dict) else {}
+    reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
     text = str(msg.get("content") or "")
     tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
+    custom_set = custom_tool_names or set()
 
     output_items: List[Dict[str, Any]] = []
-    if text or not tool_calls:
+    if reasoning:
+        output_items.append({
+            "id": f"rs_{uuid.uuid4().hex[:12]}",
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": reasoning}],
+        })
+    if text or (not tool_calls and not reasoning):
         output_items.append({
             "id": f"msg_{uuid.uuid4().hex[:12]}",
             "type": "message",
@@ -532,15 +743,25 @@ def chat_resp_to_responses_resp(
         if not name:
             continue
         cid = str(tc.get("id") or f"call_{uuid.uuid4().hex[:10]}")
-        _, args_json = repair_json_args(fn.get("arguments"))
-        output_items.append({
-            "id": f"fc_{uuid.uuid4().hex[:12]}",
-            "type": "function_call",
-            "status": "completed",
-            "call_id": cid,
-            "name": name,
-            "arguments": args_json,
-        })
+        if name in custom_set:
+            output_items.append({
+                "id": f"ctc_{uuid.uuid4().hex[:12]}",
+                "type": "custom_tool_call",
+                "status": "completed",
+                "call_id": cid,
+                "name": name,
+                "input": _extract_custom_input_str(fn.get("arguments")),
+            })
+        else:
+            _, args_json = repair_json_args(fn.get("arguments"))
+            output_items.append({
+                "id": f"fc_{uuid.uuid4().hex[:12]}",
+                "type": "function_call",
+                "status": "completed",
+                "call_id": cid,
+                "name": name,
+                "arguments": args_json,
+            })
 
     return {
         "id": rid,
@@ -561,11 +782,13 @@ def stream_chat_to_responses_sse(
     *,
     req_model: str,
     resp_id: Optional[str] = None,
+    custom_tool_names: Optional[set[str]] = None,
 ) -> Iterator[str]:
     """Stream OpenAI Chat Completions chunks as strict OpenAI Responses API SSE events."""
     rid = resp_id or f"resp_{uuid.uuid4().hex[:16]}"
     created = int(time.time())
     seq = 0
+    custom_set = custom_tool_names or set()
 
     def _emit(event_type: str, data: Dict[str, Any]) -> str:
         nonlocal seq
@@ -584,6 +807,11 @@ def stream_chat_to_responses_sse(
     yield _emit("response.created", {"response": base_resp})
     yield _emit("response.in_progress", {"response": base_resp})
 
+    reason_started = False
+    reason_item_id = f"rs_{uuid.uuid4().hex[:12]}"
+    reason_output_idx = 0
+    full_reason_parts: List[str] = []
+
     msg_started = False
     msg_item_id = f"msg_{uuid.uuid4().hex[:12]}"
     msg_output_idx = 0
@@ -593,6 +821,27 @@ def stream_chat_to_responses_sse(
     output_items: List[Dict[str, Any]] = []
     next_out_idx = 0
     usage_obj: Dict[str, Any] = {}
+
+    def _close_reason_if_open() -> Iterator[str]:
+        nonlocal reason_started
+        if not reason_started:
+            return
+        full_r = "".join(full_reason_parts)
+        yield _emit("response.reasoning_summary_text.done", {
+            "item_id": reason_item_id,
+            "output_index": reason_output_idx,
+            "summary_index": 0,
+            "text": full_r,
+        })
+        done_r = {
+            "id": reason_item_id,
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": full_r}],
+        }
+        output_items.append(done_r)
+        yield _emit("response.output_item.done", {"output_index": reason_output_idx, "item": done_r})
+        reason_started = False
 
     def _close_msg_if_open() -> Iterator[str]:
         nonlocal msg_started
@@ -622,6 +871,44 @@ def stream_chat_to_responses_sse(
         yield _emit("response.output_item.done", {"output_index": msg_output_idx, "item": done_item})
         msg_started = False
 
+    def _emit_fc_added(rec: Dict[str, Any]) -> Iterator[str]:
+        if rec["added"]:
+            return
+        rec["added"] = True
+        is_custom = rec["name"] in custom_set
+        rec["is_custom"] = is_custom
+        if is_custom:
+            yield _emit("response.output_item.added", {
+                "output_index": rec["output_index"],
+                "item": {
+                    "id": rec["item_id"],
+                    "type": "custom_tool_call",
+                    "status": "in_progress",
+                    "call_id": rec["call_id"],
+                    "name": rec["name"],
+                    "input": "",
+                },
+            })
+        else:
+            yield _emit("response.output_item.added", {
+                "output_index": rec["output_index"],
+                "item": {
+                    "id": rec["item_id"],
+                    "type": "function_call",
+                    "status": "in_progress",
+                    "call_id": rec["call_id"],
+                    "name": rec["name"],
+                    "arguments": "",
+                },
+            })
+            for pending_arg in rec["pending_arg_deltas"]:
+                yield _emit("response.function_call_arguments.delta", {
+                    "item_id": rec["item_id"],
+                    "output_index": rec["output_index"],
+                    "delta": pending_arg,
+                })
+            rec["pending_arg_deltas"].clear()
+
     for chunk in chunks:
         if not isinstance(chunk, dict):
             continue
@@ -632,8 +919,39 @@ def stream_chat_to_responses_sse(
             continue
         delta = choices[0].get("delta") if isinstance(choices[0], dict) and isinstance(choices[0].get("delta"), dict) else {}
 
+        reason = delta.get("reasoning_content") or delta.get("reasoning")
+        if isinstance(reason, str) and reason:
+            if not reason_started:
+                reason_started = True
+                reason_output_idx = next_out_idx
+                next_out_idx += 1
+                yield _emit("response.output_item.added", {
+                    "output_index": reason_output_idx,
+                    "item": {
+                        "id": reason_item_id,
+                        "type": "reasoning",
+                        "status": "in_progress",
+                        "summary": [],
+                    },
+                })
+                yield _emit("response.reasoning_summary_part.added", {
+                    "item_id": reason_item_id,
+                    "output_index": reason_output_idx,
+                    "summary_index": 0,
+                    "part": {"type": "summary_text", "text": ""},
+                })
+            full_reason_parts.append(reason)
+            yield _emit("response.reasoning_summary_text.delta", {
+                "item_id": reason_item_id,
+                "output_index": reason_output_idx,
+                "summary_index": 0,
+                "delta": reason,
+            })
+
         txt = delta.get("content")
         if isinstance(txt, str) and txt:
+            if reason_started:
+                yield from _close_reason_if_open()
             if not msg_started:
                 msg_started = True
                 msg_output_idx = next_out_idx
@@ -664,6 +982,8 @@ def stream_chat_to_responses_sse(
 
         tcs = delta.get("tool_calls")
         if isinstance(tcs, list):
+            if reason_started:
+                yield from _close_reason_if_open()
             if msg_started:
                 yield from _close_msg_if_open()
             for pos, tc in enumerate(tcs):
@@ -675,67 +995,107 @@ def stream_chat_to_responses_sse(
                 if rec is None:
                     out_idx = next_out_idx
                     next_out_idx += 1
-                    item_id = f"fc_{uuid.uuid4().hex[:12]}"
-                    call_id = str(tc.get("id") or f"call_{idx}_{uuid.uuid4().hex[:8]}")
-                    name = str(fn.get("name") or "").strip()
                     rec = {
-                        "item_id": item_id,
+                        "item_id": f"fc_{uuid.uuid4().hex[:12]}",
                         "output_index": out_idx,
-                        "call_id": call_id,
-                        "name": name,
+                        "call_id": str(tc.get("id") or f"call_{idx}_{uuid.uuid4().hex[:8]}"),
+                        "name": str(fn.get("name") or "").strip(),
                         "args_parts": [],
+                        "pending_arg_deltas": [],
+                        "added": False,
+                        "is_custom": False,
                     }
                     fc_map[idx] = rec
-                    yield _emit("response.output_item.added", {
-                        "output_index": out_idx,
-                        "item": {
-                            "id": item_id,
-                            "type": "function_call",
-                            "status": "in_progress",
-                            "call_id": call_id,
-                            "name": name,
-                            "arguments": "",
-                        },
-                    })
                 else:
                     if tc.get("id"):
                         rec["call_id"] = str(tc["id"])
-                    if fn.get("name") and not rec["name"]:
-                        rec["name"] = str(fn["name"]).strip()
+                    if fn.get("name"):
+                        new_nm = str(fn["name"]).strip()
+                        if not rec["name"]:
+                            rec["name"] = new_nm
+                        elif new_nm != rec["name"] and not rec["added"]:
+                            rec["name"] = new_nm if new_nm.startswith(rec["name"]) else (rec["name"] + new_nm)
+
+                if rec["name"] and not rec["added"]:
+                    yield from _emit_fc_added(rec)
 
                 arg_delta = fn.get("arguments")
                 if isinstance(arg_delta, dict):
                     arg_delta = json.dumps(arg_delta, ensure_ascii=False)
                 if isinstance(arg_delta, str) and arg_delta:
                     rec["args_parts"].append(arg_delta)
-                    yield _emit("response.function_call_arguments.delta", {
-                        "item_id": rec["item_id"],
-                        "output_index": rec["output_index"],
-                        "delta": arg_delta,
-                    })
+                    if rec["added"]:
+                        if not rec["is_custom"]:
+                            yield _emit("response.function_call_arguments.delta", {
+                                "item_id": rec["item_id"],
+                                "output_index": rec["output_index"],
+                                "delta": arg_delta,
+                            })
+                    else:
+                        rec["pending_arg_deltas"].append(arg_delta)
 
+    if reason_started:
+        yield from _close_reason_if_open()
     if msg_started:
         yield from _close_msg_if_open()
 
     for idx in sorted(fc_map.keys()):
         rec = fc_map[idx]
+        if not rec["name"]:
+            continue
+        if not rec["added"]:
+            yield from _emit_fc_added(rec)
         raw_args = "".join(rec["args_parts"])
-        _, final_args = repair_json_args(raw_args)
-        yield _emit("response.function_call_arguments.done", {
-            "item_id": rec["item_id"],
-            "output_index": rec["output_index"],
-            "arguments": final_args,
-        })
-        done_fc = {
-            "id": rec["item_id"],
-            "type": "function_call",
+        if rec["is_custom"]:
+            final_inp = _extract_custom_input_str(raw_args)
+            if final_inp:
+                yield _emit("response.custom_tool_call_input.delta", {
+                    "item_id": rec["item_id"],
+                    "output_index": rec["output_index"],
+                    "delta": final_inp,
+                })
+            yield _emit("response.custom_tool_call_input.done", {
+                "item_id": rec["item_id"],
+                "output_index": rec["output_index"],
+                "input": final_inp,
+            })
+            done_ctc = {
+                "id": rec["item_id"],
+                "type": "custom_tool_call",
+                "status": "completed",
+                "call_id": rec["call_id"],
+                "name": rec["name"],
+                "input": final_inp,
+            }
+            output_items.append(done_ctc)
+            yield _emit("response.output_item.done", {"output_index": rec["output_index"], "item": done_ctc})
+        else:
+            _, final_args = repair_json_args(raw_args)
+            yield _emit("response.function_call_arguments.done", {
+                "item_id": rec["item_id"],
+                "output_index": rec["output_index"],
+                "arguments": final_args,
+            })
+            done_fc = {
+                "id": rec["item_id"],
+                "type": "function_call",
+                "status": "completed",
+                "call_id": rec["call_id"],
+                "name": rec["name"],
+                "arguments": final_args,
+            }
+            output_items.append(done_fc)
+            yield _emit("response.output_item.done", {"output_index": rec["output_index"], "item": done_fc})
+
+    if not output_items:
+        empty_item = {
+            "id": msg_item_id,
+            "type": "message",
             "status": "completed",
-            "call_id": rec["call_id"],
-            "name": rec["name"],
-            "arguments": final_args,
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "", "annotations": []}],
         }
-        output_items.append(done_fc)
-        yield _emit("response.output_item.done", {"output_index": rec["output_index"], "item": done_fc})
+        output_items.append(empty_item)
 
     final_resp = {
         "id": rid,
@@ -828,6 +1188,19 @@ def anthropic_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
                     tid = str(blk.get("tool_use_id") or "")
                     rc = blk.get("content")
                     rtxt = _extract_anthropic_text(rc) if isinstance(rc, list) else str(rc or "")
+                    if isinstance(rc, list):
+                        for sub_b in rc:
+                            if isinstance(sub_b, dict) and sub_b.get("type") == "image":
+                                src = sub_b.get("source") if isinstance(sub_b.get("source"), dict) else {}
+                                if src.get("type") == "base64" and src.get("data"):
+                                    mime = str(src.get("media_type") or "image/png")
+                                    has_image = True
+                                    user_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{src['data']}"}})
+                                elif src.get("type") == "url" and src.get("url"):
+                                    has_image = True
+                                    user_parts.append({"type": "image_url", "image_url": {"url": str(src["url"])}})
+                    if blk.get("is_error"):
+                        rtxt = f"[TOOL ERROR]\n{rtxt}" if rtxt else "[TOOL ERROR] (tool returned an error)"
                     tool_results.append({"role": "tool", "tool_call_id": tid, "content": rtxt})
                 elif btype == "text":
                     user_parts.append({"type": "text", "text": str(blk.get("text") or "")})
@@ -856,6 +1229,14 @@ def anthropic_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
     for t in (payload.get("tools") or []):
         if not isinstance(t, dict):
             continue
+        ttype = str(t.get("type") or "").strip().lower()
+        has_schema = isinstance(t.get("input_schema"), dict)
+        # Filter Anthropic server-side tools (e.g. web_search_20250305, computer_20250124) lacking client input_schema
+        if ttype and not has_schema and (
+            ttype in _UNSUPPORTED_TOOL_TYPES
+            or any(ttype.startswith(p) for p in _ANTHROPIC_SERVER_TOOL_PREFIXES)
+        ):
+            continue
         tname = str(t.get("name") or "").strip()
         if not tname:
             continue
@@ -864,16 +1245,23 @@ def anthropic_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
             "function": {
                 "name": tname,
                 "description": str(t.get("description") or ""),
-                "parameters": t.get("input_schema") if isinstance(t.get("input_schema"), dict) else {"type": "object", "properties": {}},
+                "parameters": t.get("input_schema") if has_schema else {"type": "object", "properties": {}},
             },
         })
 
+    is_stream = bool(payload.get("stream", False))
+    try:
+        max_tok = max(1, min(int(payload.get("max_tokens") or 4096), 65536))
+    except (TypeError, ValueError):
+        max_tok = 4096
     chat_req: Dict[str, Any] = {
         "model": str(payload.get("model") or "qwen4-35b-a3b"),
         "messages": messages,
-        "max_tokens": int(payload.get("max_tokens") or 4096),
-        "stream": bool(payload.get("stream", False)),
+        "max_tokens": max_tok,
+        "stream": is_stream,
     }
+    if is_stream:
+        chat_req["stream_options"] = {"include_usage": True}
     if payload.get("temperature") is not None:
         chat_req["temperature"] = payload["temperature"]
     if payload.get("top_p") is not None:
@@ -983,24 +1371,61 @@ def stream_chat_to_anthropic_sse(
 
     block_idx = -1
     cur_block_type = ""  # thinking | text | tool_use
-    tool_block_map: Dict[int, int] = {}
+    active_tool_idx: Optional[int] = None
+    tool_state: Dict[int, Dict[str, Any]] = {}
     has_tool_use = False
     finish_reason: Optional[str] = None
     in_tokens = 0
     out_tokens = 0
+    cache_read_tokens = 0
 
     def _close_cur_block() -> Iterator[str]:
-        nonlocal cur_block_type
+        nonlocal cur_block_type, active_tool_idx
         if cur_block_type:
             yield _ev("content_block_stop", {"type": "content_block_stop", "index": block_idx})
             cur_block_type = ""
+            active_tool_idx = None
+
+    def _start_tool_block(idx: int, rec: Dict[str, Any]) -> Iterator[str]:
+        nonlocal block_idx, cur_block_type, active_tool_idx
+        if rec["started"]:
+            return
+        yield from _close_cur_block()
+        block_idx += 1
+        cur_block_type = "tool_use"
+        active_tool_idx = idx
+        rec["block_idx"] = block_idx
+        rec["started"] = True
+        yield _ev("content_block_start", {
+            "type": "content_block_start",
+            "index": block_idx,
+            "content_block": {
+                "type": "tool_use",
+                "id": rec["id"],
+                "name": rec["name"],
+                "input": {},
+            },
+        })
+        for p_arg in rec["pending_args"]:
+            yield _ev("content_block_delta", {
+                "type": "content_block_delta",
+                "index": block_idx,
+                "delta": {"type": "input_json_delta", "partial_json": p_arg},
+            })
+        rec["pending_args"].clear()
 
     for chunk in chunks:
         if not isinstance(chunk, dict):
             continue
         if isinstance(chunk.get("usage"), dict):
-            in_tokens = int(chunk["usage"].get("prompt_tokens") or in_tokens)
-            out_tokens = int(chunk["usage"].get("completion_tokens") or out_tokens)
+            u = chunk["usage"]
+            in_tokens = int(u.get("prompt_tokens") or u.get("input_tokens") or in_tokens)
+            out_tokens = int(u.get("completion_tokens") or u.get("output_tokens") or out_tokens)
+            ptd = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+            if ptd.get("cached_tokens"):
+                cache_read_tokens = int(ptd["cached_tokens"])
+        if isinstance(chunk.get("timings"), dict) and chunk["timings"].get("cache_n") and not cache_read_tokens:
+            cache_read_tokens = int(chunk["timings"]["cache_n"])
         choices = chunk.get("choices")
         if not isinstance(choices, list) or not choices:
             continue
@@ -1051,36 +1476,59 @@ def stream_chat_to_anthropic_sse(
                 has_tool_use = True
                 idx = int(tc.get("index")) if tc.get("index") is not None else pos
                 fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-                if idx not in tool_block_map:
-                    yield from _close_cur_block()
-                    block_idx += 1
-                    cur_block_type = "tool_use"
-                    tool_block_map[idx] = block_idx
-                    yield _ev("content_block_start", {
-                        "type": "content_block_start",
-                        "index": block_idx,
-                        "content_block": {
-                            "type": "tool_use",
-                            "id": str(tc.get("id") or f"toolu_{idx}_{uuid.uuid4().hex[:10]}"),
-                            "name": str(fn.get("name") or "").strip(),
-                            "input": {},
-                        },
-                    })
+                rec = tool_state.get(idx)
+                if rec is None:
+                    rec = {
+                        "id": str(tc.get("id") or f"toolu_{idx}_{uuid.uuid4().hex[:10]}"),
+                        "name": str(fn.get("name") or "").strip(),
+                        "started": False,
+                        "block_idx": -1,
+                        "pending_args": [],
+                    }
+                    tool_state[idx] = rec
+                else:
+                    if tc.get("id"):
+                        rec["id"] = str(tc["id"])
+                    if fn.get("name"):
+                        nm = str(fn["name"]).strip()
+                        if not rec["name"]:
+                            rec["name"] = nm
+                        elif not rec["started"] and nm != rec["name"]:
+                            rec["name"] = nm if nm.startswith(rec["name"]) else (rec["name"] + nm)
+
+                if rec["name"] and not rec["started"]:
+                    yield from _start_tool_block(idx, rec)
+
                 arg_piece = fn.get("arguments")
                 if isinstance(arg_piece, dict):
                     arg_piece = json.dumps(arg_piece, ensure_ascii=False)
                 if isinstance(arg_piece, str) and arg_piece:
-                    yield _ev("content_block_delta", {
-                        "type": "content_block_delta",
-                        "index": tool_block_map[idx],
-                        "delta": {"type": "input_json_delta", "partial_json": arg_piece},
-                    })
+                    if rec["started"] and active_tool_idx == idx:
+                        yield _ev("content_block_delta", {
+                            "type": "content_block_delta",
+                            "index": rec["block_idx"],
+                            "delta": {"type": "input_json_delta", "partial_json": arg_piece},
+                        })
+                    elif not rec["started"]:
+                        rec["pending_args"].append(arg_piece)
+
+    # Flush any tool call that arrived with delayed name
+    for idx in sorted(tool_state.keys()):
+        rec = tool_state[idx]
+        if rec["name"] and not rec["started"]:
+            yield from _start_tool_block(idx, rec)
 
     yield from _close_cur_block()
+    delta_usage: Dict[str, Any] = {
+        "input_tokens": in_tokens,
+        "output_tokens": out_tokens,
+    }
+    if cache_read_tokens > 0:
+        delta_usage["cache_read_input_tokens"] = cache_read_tokens
     yield _ev("message_delta", {
         "type": "message_delta",
         "delta": {"stop_reason": _map_stop_reason(finish_reason, has_tool_use), "stop_sequence": None},
-        "usage": {"output_tokens": out_tokens},
+        "usage": delta_usage,
     })
     yield _ev("message_stop", {"type": "message_stop"})
 

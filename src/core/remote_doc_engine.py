@@ -195,6 +195,22 @@ def _drive_save_cache(token: str, qp: str, cache_fid: str, cache_name: str, bund
         return False
 
 
+_DRIVE_MIME_TO_EXT = {
+    "application/pdf": ".pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/msword": ".doc",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "text/csv": ".csv",
+    "text/markdown": ".md",
+    "text/html": ".html",
+    "text/plain": ".txt",
+    "application/json": ".json",
+}
+
+
 def _download_from_drive(file_id: str, mime: str, orig_name: str, token: str, qp: str, dest_dir: Path):
     dest_dir.mkdir(parents=True, exist_ok=True)
     hdrs = _drive_headers(token, qp)
@@ -215,6 +231,9 @@ def _download_from_drive(file_id: str, mime: str, orig_name: str, token: str, qp
         parser_hint = "google_slide_pptx"
     else:
         url = f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(file_id)}?alt=media"
+        inferred_ext = _DRIVE_MIME_TO_EXT.get((mime or "").strip().lower(), "")
+        if inferred_ext and not Path(safe_base).suffix:
+            safe_base = f"{safe_base}{inferred_ext}"
         out_p = dest_dir / safe_base
         parser_hint = ""
     req = urllib.request.Request(url, headers=hdrs)

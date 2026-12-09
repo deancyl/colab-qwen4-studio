@@ -6,6 +6,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -66,7 +67,7 @@ class DocManager:
         self.local_parsed_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
-        self._uploaded_engine_sessions: Dict[Tuple[str, str], str] = {}
+        self._uploaded_engine_sessions: Dict[Tuple[str, str, int], str] = {}
         self._drive_cache: Dict[str, Any] = {}
         self._docs: Dict[str, Dict[str, Any]] = {}
         self._load_index()
@@ -196,9 +197,15 @@ class DocManager:
 
     # ========================= Engine Invocation (Colab Primary + Local Fallback) =========================
 
+    def _current_deploy_gen(self) -> int:
+        with contextlib.suppress(Exception):
+            st = self.runtime_mgr.get_active_upstream()
+            return int(st.get("deploy_gen") or 0)
+        return 0
+
     def _ensure_remote_engine(self, account: str, session_name: str) -> None:
         sha = remote_doc_engine_sha()
-        key = (account, session_name)
+        key = (account, session_name, self._current_deploy_gen())
         with self._lock:
             if self._uploaded_engine_sessions.get(key) == sha:
                 return
@@ -300,12 +307,26 @@ class DocManager:
 
     def _dispatch_doc_engine(self, doc_id: str, action: str, params: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
-            rec = self._docs.get(doc_id)
+            rec = dict(self._docs.get(doc_id) or {}) if doc_id in self._docs else None
         engine_target = str((rec or {}).get("engine_location") or "")
         colab = self._active_colab_session()
         if engine_target == "local" or colab is None:
             return self._run_local_doc_engine(action, params)
-        return self._run_remote_doc_engine(colab[0], colab[1], action, params)
+        try:
+            return self._run_remote_doc_engine(colab[0], colab[1], action, params)
+        except Exception as exc:
+            err_low = str(exc).lower()
+            is_missing = any(tok in err_low for tok in ("文档索引不存在", "未找到已解析文档", "no such file", "filenotfound"))
+            if is_missing and action != "delete" and rec and rec.get("drive_file_id"):
+                # Auto-rehydrate missing Colab parsed index from Google Drive ParsedCache / raw file
+                self.ingest_drive_file(
+                    file_id=str(rec["drive_file_id"]),
+                    name=str(rec.get("name") or doc_id),
+                    mime_type=str(rec.get("drive_mime") or ""),
+                    md5=str(rec.get("md5") or ""),
+                )
+                return self._run_remote_doc_engine(colab[0], colab[1], action, params)
+            raise
 
     # ========================= High-Level Document Operations =========================
 
@@ -317,8 +338,8 @@ class DocManager:
 
         colab = self._active_colab_session()
 
-        # Path 1: Drive enabled + Colab ready -> upload once to Drive, then Colab parses via Google backbone & caches!
-        if save_to_drive and bool(self.cfg.get("drive_enabled", True)):
+        # Path 1: Colab ready + Drive enabled -> upload once to Drive, then Colab parses via Google backbone & caches!
+        if colab is not None and save_to_drive and bool(self.cfg.get("drive_enabled", True)):
             drv_status = self.get_drive_status(auto_enable=False, include_token=False)
             if drv_status.get("enabled"):
                 up = self.upload_file_to_drive(raw_bytes, safe_name)
@@ -413,6 +434,10 @@ class DocManager:
         doc["engine_location"] = "colab"
         doc["colab_account"] = account
         doc["drive_account"] = ctx.get("account", "")
+        if mime_type:
+            doc["drive_mime"] = mime_type
+        if md5:
+            doc["md5"] = md5
         with self._lock:
             self._docs[str(doc["doc_id"])] = doc
         self._save_index()
@@ -476,6 +501,19 @@ class DocManager:
                 if meta:
                     names.append(str(meta.get("name") or did))
         return names
+
+    @staticmethod
+    def _escape_boundary_tags(text: str) -> str:
+        """Neutralize literal boundary tags inside untrusted document text to prevent XML tag breakout."""
+        if not text:
+            return ""
+        return re.sub(r"<(/?(?:attached_documents|document)\b)", r"&lt;\1", str(text), flags=re.IGNORECASE)
+
+    def _is_vision_enabled(self) -> bool:
+        with contextlib.suppress(Exception):
+            pub = self.runtime_mgr.get_public_status()
+            return bool(pub.get("enable_vision", False))
+        return False
 
     @staticmethod
     def _truncate_clean(text: str, limit: int) -> str:
@@ -609,23 +647,36 @@ class DocManager:
             if used_sections:
                 loaded_indices = [int(s.get("section_index") or 0) for s in used_sections]
                 for sec in used_sections:
-                    body_parts.append(f"#### [片段 {sec.get('section_index', '?')} · {sec.get('title', '')}]\n{sec.get('content', '')}")
+                    safe_title = self._escape_boundary_tags(str(sec.get("title") or ""))
+                    safe_content = self._escape_boundary_tags(str(sec.get("content") or ""))
+                    body_parts.append(f"#### [片段 {sec.get('section_index', '?')} · {safe_title}]\n{safe_content}")
                 if len(used_sections) < sec_count:
                     body_parts.append(
                         f"> [注：本文档共 {sec_count} 个片段，当前已注入片段 {loaded_indices}；如需深读其余片段请继续追问或切换至「🤖 Agent 智能体」模式。]"
                     )
             elif meta.get("summary_preview"):
-                body_parts.append(self._truncate_clean(str(meta["summary_preview"]), per_doc_budget))
+                safe_preview = self._escape_boundary_tags(self._truncate_clean(str(meta["summary_preview"]), per_doc_budget))
+                body_parts.append(safe_preview)
+                if meta.get("engine_location") == "colab":
+                    body_parts.append(
+                        "> [提示：原 Colab 远端文档索引当前不可用（可能已重启容器），已回退使用本地摘要预览；重新上传或从 Drive 重新解析即可恢复全文。]"
+                    )
 
-            # If PDF has scanned pages and vision is enabled, auto-render first up to 2 scanned pages for Qwen4 vision!
+            # Only render scanned PDF pages into multimodal image_url blocks when runtime actually has vision enabled!
             scanned = meta.get("scanned_pages") if isinstance(meta.get("scanned_pages"), list) else []
+            vision_enabled = self._is_vision_enabled()
             if scanned and len(extra_images) < 4:
-                for pg in scanned[:2]:
-                    with contextlib.suppress(Exception):
-                        rendered = self.render_doc_page(did, page=int(pg))
-                        if rendered.get("data_url"):
-                            extra_images.append(str(rendered["data_url"]))
-                            body_parts.append(f"> [已自动渲染第 {pg} 页扫描图像供多模态视觉分析]")
+                if vision_enabled:
+                    for pg in scanned[:2]:
+                        with contextlib.suppress(Exception):
+                            rendered = self.render_doc_page(did, page=int(pg))
+                            if rendered.get("data_url"):
+                                extra_images.append(str(rendered["data_url"]))
+                                body_parts.append(f"> [已自动渲染第 {pg} 页扫描图像供多模态视觉分析]")
+                else:
+                    body_parts.append(
+                        f"> [提示：本文档第 {scanned[:4]} 页为扫描件或纯图表页，但当前运行时未启用多模态视觉投影（mmproj），已跳过图像渲染以防报错；如需看图识字请在「算力与部署」页勾选视觉投影后重部署。]"
+                    )
 
             doc_body = "\n\n".join(body_parts)
             if len(doc_body) > per_doc_budget + 800:

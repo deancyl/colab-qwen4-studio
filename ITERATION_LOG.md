@@ -1,5 +1,21 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.0.3 (2026-12-09) — 全链路 16 项高危/边界漏洞修复与稳定性加固
+- **远端推理与显存自愈加固**（`remote_qwen4_worker.py` / `model_catalog.py` / `runtime_manager.py`）：
+  - **MTP 草案头隔离与精确量化匹配**：`model_catalog.py` 与远端下载器强制将 `MTP/` 目录及 `mtp-*` 草案头与主模型量化分片分离，禁止误选为底座模型；支持嵌套目录（如 `recompute-20261205/gguf/`）独立拆解，并用负向后顾边界正则防止 `IQ2_XXS` 误匹配 `UD-IQ2_XXS`。
+  - **T4 OOM 主动防御与静默降级探测**：T4 开启视觉且 `ctx >= 16384` 时主动下调 `-ub 512`；检测 CUDA OOM 退出时自动以 `-ub 512 / ctx<=16384 / 关闭 MTP` 无感降级重启并回传 `oom_fallback_warning`；补齐 `llama_server.log` 后置诊断，识别 `llama.cpp b13090` 静默 MTP 创建失败并如实下报 `mtp_enabled=False`。
+  - **热身超时扩容与僵尸进程回收**：1-token 预热超时从 `240s` 放宽至 `420s`（兼容 Free T4 首次加载 230s+ 实测窗口）；`cloudflared` 失败回收后清空 `tunnel_pid`；部署遇残余同名会话 `already exists` 自动停止清理并重试；心跳探活新增远端 `127.0.0.1:8081/health` 与 `/proc/{tunnel_pid}` 真活检测（隧道断开自动回退 `kernel_relay`，服务崩退标记 `LLAMA_SERVER_EXITED`，连续 3 次失联标记 `HEARTBEAT_LOST`）。
+  - **配置校验与退出清理闭环**：移除默认仓库硬编码 5 项量化白名单（放行全部合法社区/官方分片，仅拒绝 `MTP` 作为主模型）；补全 `llama_tag` 字符白名单与空字符串数值参数容错；注册 `cleanup_fn` 供 `/api/system/shutdown` 释放锁与 PID 文件。
+- **编码 Agent 网关协议深化（Qwen4 XML / Codex / Claude Code / Ollama）**（`coding_gateway_adapter.py` / `gateway_router.py` / `agent_engine.py`）：
+  - **Qwen4 官方原生 XML `<tool_call>` 解析器**：完整支持 `<tool_call><function=name><parameter=k>v</parameter></function></tool_call>` 与畸形 JSON 双模提取，流式修复器改用抗 BPE 切分的后缀缓冲，保留同块 `finish_reason` 并在 EOF 完整冲刷。
+  - **Codex `/v1/responses` 全特性补齐**：支持 `custom` 工具（如 `apply_patch` -> `custom_tool_call`）与 `local_shell` 双向闭环、首部 `instructions`+`developer` 合并为单 system 消息、对话中 `developer` 转上下文、连续 assistant+tool_calls 合并、`reasoning` 输出项与 `response.reasoning_summary_text.delta` SSE 事件、`stream_options.include_usage` 及非空工具名就绪后再发 `output_item.added`。
+  - **Claude Code `/v1/messages` & Ollama `/api/chat` 加固**：过滤无 `input_schema` 的 Anthropic 服务端工具（如 `web_search_20250305`），保留 `tool_result` 的 `is_error` 与内嵌图片，补齐 `message_delta.usage` 真实 token 统计并延后非空工具名 `content_block_start`；Ollama `/api/chat` 同步接入防双 Agent 抢权护栏、工具清洗与 `<tool_call>` 修复。
+- **文档解析、安全边界与多轮体验修复**（`doc_manager.py` / `remote_doc_engine.py` / `chat_store.py` / `studio_router.py` / `app.js`）：
+  - 远端引擎上传缓存键引入 `deploy_gen`（重部署自动重传），缺失远端索引时自动从 Drive `ParsedCache` 水合恢复；未连接 Colab 时跳过路径 1 直走本地离线解析，避免遗留孤儿云端文件；Drive 无后缀文件按 MIME 自动推导扩展名。
+  - 新增 `_escape_boundary_tags` 转义不可信文档内的 `</document>` / `</attached_documents>` 防边界逃逸；关闭视觉时显式拒绝新传图片（HTTP 400）、过滤历史视觉块并阻止扫描 PDF 视觉渲染；阻塞式文档/Drive/视频解析移入 `asyncio.to_thread` 防卡死事件循环。
+  - 会话持久化新增 `active_doc_ids` 与前端固定标签同步，支持多轮追问持续挂载已选文档；部署偏好持久化落盘并在重启/切换模式后完整还原，同步修复 HF 探测后误选索引 0（如 `BF16`）默认量化的问题。
+- 新增 9 项红灯先验 TDD 回归用例，全量测试升级至 **45/45 全通过**，通过 3 层零隐私门禁并发布 GitHub Release **`v0.0.3`**。
+
 ## v0.0.2 (2026-12-09) — T4 极限提速（b13090 + MTP）、三轨编码 Agent 网关与多文档防注入解析
 - **推理引擎极限提速与 T4 显存优化**（`config.json` / `remote_qwen4_worker.py` / `runtime_manager.py`）：
   - `llama.cpp` 默认升级至 **`b13090`**（含 `#33682` 稀疏 Flash Attention `q8_0` KV 解码核、`#33868` Gated DeltaNet 卷积融合核、`#34030` 显存复用）；

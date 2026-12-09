@@ -1,9 +1,9 @@
 """Generator for the self-contained headless Qwen4-35B-A3B Colab worker script.
 
 Runs inside Google Colab (/content/qwen4_studio/worker.py):
-- Downloads precompiled llama.cpp b13075 CUDA 12.8 + cudart (explicit LD_LIBRARY_PATH)
-- Downloads unsloth/Qwen4-35B-A3B-GGUF (UD-IQ2_XXS / UD-IQ3_XXS) + optional mmproj-F16.gguf
-- Launches llama-server on port 8081 with Engram mmap CPU offload, --jinja, and per-session --api-key
+- Downloads precompiled llama.cpp b13090 CUDA 12.8 + cudart (explicit LD_LIBRARY_PATH)
+- Downloads selected Qwen4-35B-A3B GGUF + optional mmproj
+- Launches llama-server on port 8081 with Engram mmap CPU offload, MTP speculative decoding (with silent-failure verification & OOM fallback), --jinja, and per-session --api-key
 - Optionally launches zero-signup cloudflared quick tunnel for low-latency SSE streaming
 - Writes atomic status snapshots to /content/qwen4_studio/status.json
 """
@@ -185,14 +185,39 @@ def main():
 
         all_ggufs = []
         for root_d, _, fnames in os.walk(repo_model_dir):
+            rel_dir = os.path.relpath(root_d, repo_model_dir).replace("\\", "/").lower()
+            if rel_dir == "mtp" or rel_dir.startswith("mtp/") or "/mtp/" in f"/{rel_dir}/":
+                continue
             for fn in fnames:
                 low = fn.lower()
-                if not low.endswith(".gguf") or "mmproj" in low or "lora" in low:
+                if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith("mtp-"):
                     continue
                 all_ggufs.append(os.path.join(root_d, fn))
         all_ggufs.sort()
         q_low = quant.lower()
-        q_matched = [p for p in all_ggufs if q_low in p.lower()] if q_low else all_ggufs
+        q_matched = []
+        if q_low:
+            if "/" in q_low:
+                q_dir, q_tail = q_low.rsplit("/", 1)
+                q_tail_pat = re.compile(rf"(?:^|(?<!ud)(?<!ad)(?<!rco)[-_/\.]|/){re.escape(q_tail)}(?:$|[-_/\.])")
+                q_matched = [
+                    p for p in all_ggufs
+                    if os.path.relpath(p, repo_model_dir).replace("\\", "/").lower().startswith(q_dir + "/")
+                    and q_tail_pat.search(os.path.basename(p).lower())
+                ]
+            else:
+                q_matched = [
+                    p for p in all_ggufs
+                    if q_low in os.path.relpath(p, repo_model_dir).replace("\\", "/").lower().split("/")[:-1]
+                ]
+                if not q_matched:
+                    q_pat = re.compile(rf"(?:^|(?<!ud)(?<!ad)(?<!rco)[-_/\.]|/){re.escape(q_low)}(?:$|[-_/\.])")
+                    q_matched = [
+                        p for p in all_ggufs
+                        if q_pat.search(os.path.relpath(p, repo_model_dir).replace("\\", "/").lower())
+                    ]
+            if not q_matched:
+                q_matched = [p for p in all_ggufs if q_low in p.lower()]
         pool = q_matched or all_ggufs
         first_shards = [p for p in pool if "-00001-of-" in os.path.basename(p).lower()]
         shards = first_shards or pool
@@ -224,7 +249,8 @@ def main():
         except Exception:
             help_text = ""
 
-        def _build_llama_cmd(use_mtp: bool):
+        def _build_llama_cmd(use_mtp: bool, ubatch: int = 1024, eff_ctx: int = 0):
+            use_ctx = int(eff_ctx or ctx_size)
             c = [
                 f"{server_dir}/llama-server",
                 "-m", model_file,
@@ -238,10 +264,10 @@ def main():
                 c.extend(["-ot", "per_layer_token_embd=CPU"])
             c.extend([
                 "-ngl", "99",
-                "-c", str(ctx_size),
+                "-c", str(use_ctx),
                 "-np", "1",
                 "-b", "2048",
-                "-ub", "1024",
+                "-ub", str(ubatch),
                 "-ctk", kv_cache_type,
                 "-ctv", kv_cache_type,
                 "-fa", "on",
@@ -281,8 +307,16 @@ def main():
                 c.extend(["--api-key", api_key])
             return c
 
-        def _launch_and_wait(use_mtp: bool):
-            cmd = _build_llama_cmd(use_mtp)
+        def _read_llama_log_tail(max_chars: int = 8000):
+            try:
+                with open(LLAMA_LOG, "r", encoding="utf-8", errors="replace") as lf:
+                    return lf.read()[-max_chars:]
+            except Exception:
+                return ""
+
+        def _launch_and_wait(use_mtp: bool, ubatch: int = 1024, eff_ctx: int = 0):
+            use_ctx = int(eff_ctx or ctx_size)
+            cmd = _build_llama_cmd(use_mtp, ubatch=ubatch, eff_ctx=use_ctx)
             with open(LLAMA_LOG, "w", encoding="utf-8") as llama_log_fp:
                 proc = subprocess.Popen(
                     cmd,
@@ -294,13 +328,7 @@ def main():
                 )
             for sec in range(240):
                 if proc.poll() is not None:
-                    tail = ""
-                    try:
-                        with open(LLAMA_LOG, "r", encoding="utf-8", errors="replace") as lf:
-                            tail = lf.read()[-1400:]
-                    except Exception:
-                        pass
-                    return None, proc.returncode, tail
+                    return None, proc.returncode, _read_llama_log_tail(2000)
                 try:
                     req = urllib.request.Request(f"http://127.0.0.1:{port}/health")
                     if api_key:
@@ -314,31 +342,84 @@ def main():
                     mtp_tag = f"MTP n={mtp_draft_max}" if use_mtp else "标准解码"
                     write_status(
                         "loading_model",
-                        f"正在加载权重至显存与 mmap（{mtp_tag} · KV={kv_cache_type} · 已等待 {sec}s）...",
+                        f"正在加载权重至显存与 mmap（{mtp_tag} · KV={kv_cache_type} · ub={ubatch} · 已等待 {sec}s）...",
                         llama_pid=proc.pid,
                         mtp_enabled=use_mtp,
+                        ctx_size=use_ctx,
                     )
                 time.sleep(1)
             return None, -1, "等待 llama-server /health 超时（240s）"
 
+        # Proactive VRAM protection on 16GB T4 when vision + large ctx are enabled together
+        init_ubatch = 512 if (stats["vram_total_mb"] and stats["vram_total_mb"] <= 16500 and enable_vision and ctx_size >= 16384) else 1024
         want_mtp = bool(is_qwen4 and mtp_draft_max > 0)
         mtp_enabled = want_mtp
         mtp_fallback_warn = ""
-        llama_proc, exit_code, err_tail = _launch_and_wait(want_mtp)
-        if llama_proc is None and want_mtp:
+        oom_fallback_warn = ""
+        eff_ctx = ctx_size
+
+        llama_proc, exit_code, err_tail = _launch_and_wait(want_mtp, ubatch=init_ubatch, eff_ctx=eff_ctx)
+        if llama_proc is None:
             low_err = (err_tail or "").lower()
-            if any(k in low_err for k in ("mtp", "spec-type", "spec_type", "draft", "speculative", "blk.40", "unknown argument")):
-                mtp_fallback_warn = "当前 GGUF 未包含兼容 MTP 预测层，已自动降级为标准解码启动"
+            is_oom = any(k in low_err for k in (
+                "out of memory", "cudamalloc failed", "failed to allocate",
+                "ggml_backend_cuda_buffer_type_alloc_buffer", "cuda error", "oom",
+            ))
+            is_mtp_err = want_mtp and any(k in low_err for k in (
+                "mtp", "spec-type", "spec_type", "draft", "speculative",
+                "blk.40", "unknown argument", "failed to create mtp",
+            ))
+            if is_oom:
+                eff_ctx = min(ctx_size, 16384)
                 mtp_enabled = False
-                write_status("starting_server", f"{mtp_fallback_warn}...", mtp_enabled=False, mtp_fallback_warning=mtp_fallback_warn)
+                oom_fallback_warn = f"显存不足已自动降级稳健参数（ub=512, ctx={eff_ctx}, 关闭 MTP）"
+                write_status(
+                    "starting_server",
+                    f"{oom_fallback_warn}...",
+                    mtp_enabled=False,
+                    ctx_size=eff_ctx,
+                    oom_fallback_warning=oom_fallback_warn,
+                )
                 subprocess.run(["pkill", "-x", "llama-server"], stderr=subprocess.DEVNULL)
                 time.sleep(1)
-                llama_proc, exit_code, err_tail = _launch_and_wait(False)
+                llama_proc, exit_code, err_tail = _launch_and_wait(False, ubatch=512, eff_ctx=eff_ctx)
+            elif is_mtp_err:
+                mtp_fallback_warn = "当前 GGUF 未包含兼容 MTP 预测层，已自动降级为标准解码启动"
+                mtp_enabled = False
+                write_status(
+                    "starting_server",
+                    f"{mtp_fallback_warn}...",
+                    mtp_enabled=False,
+                    mtp_fallback_warning=mtp_fallback_warn,
+                )
+                subprocess.run(["pkill", "-x", "llama-server"], stderr=subprocess.DEVNULL)
+                time.sleep(1)
+                llama_proc, exit_code, err_tail = _launch_and_wait(False, ubatch=init_ubatch, eff_ctx=eff_ctx)
 
         if llama_proc is None:
             raise RuntimeError(f"llama-server 启动失败 (code={exit_code}): {err_tail}")
 
-        write_status("warming_up", "模型已载入，正在执行 1-token 内存热身（大幅加速首次对话）...", llama_pid=llama_proc.pid)
+        # Verify llama-server did NOT silently disable MTP (b13090 logs 'failed to create MTP context' and stays 200 OK!)
+        if mtp_enabled:
+            boot_log = _read_llama_log_tail(12000).lower()
+            if any(k in boot_log for k in (
+                "failed to create mtp", "mtp block missing", "n_layer_nextn == 0",
+                "unknown speculative type", "disabling speculative",
+            )):
+                mtp_enabled = False
+                mtp_fallback_warn = "当前 GGUF 未包含兼容内置 MTP 层，llama-server 已静默回退为标准解码"
+
+        ctx_size = eff_ctx
+        write_status(
+            "warming_up",
+            "模型已载入，正在执行 1-token 内存热身（首次 Engram 分页可能需要 2~4 分钟）...",
+            llama_pid=llama_proc.pid,
+            ctx_size=ctx_size,
+            mtp_enabled=mtp_enabled,
+            mtp_fallback_warning=mtp_fallback_warn,
+            oom_fallback_warning=oom_fallback_warn,
+        )
+        warmup_warn = ""
         try:
             warm_body = json.dumps({
                 "model": model_alias,
@@ -355,16 +436,24 @@ def main():
             warm_req.add_header("Content-Type", "application/json")
             if api_key:
                 warm_req.add_header("Authorization", f"Bearer {api_key}")
-            with urllib.request.urlopen(warm_req, timeout=240) as wresp:
+            with urllib.request.urlopen(warm_req, timeout=420) as wresp:
                 wresp.read()
-        except Exception:
-            pass
+        except Exception as w_exc:
+            warmup_warn = f"预热阶段提示: {w_exc}"
 
         tunnel_url = ""
         tunnel_pid = None
         tunnel_warn = ""
         if enable_tunnel:
-            write_status("starting_tunnel", "热身完成，正在建立安全零注册 Cloudflared 流式隧道...", llama_pid=llama_proc.pid)
+            write_status(
+                "starting_tunnel",
+                "热身完成，正在建立安全零注册 Cloudflared 流式隧道...",
+                llama_pid=llama_proc.pid,
+                ctx_size=ctx_size,
+                mtp_enabled=mtp_enabled,
+                mtp_fallback_warning=mtp_fallback_warn,
+                oom_fallback_warning=oom_fallback_warn,
+            )
             try:
                 cf_bin = f"{WORK_DIR}/cloudflared"
                 if not os.path.isfile(cf_bin) or os.path.getsize(cf_bin) == 0:
@@ -410,10 +499,16 @@ def main():
                         pass
                     if tproc.poll() is None:
                         tproc.terminate()
+                        try:
+                            tproc.wait(timeout=3)
+                        except Exception:
+                            tproc.kill()
+                    tunnel_pid = None
                     if attempt == 0:
                         time.sleep(2)
             except Exception as cf_exc:
                 tunnel_warn = str(cf_exc)
+                tunnel_pid = None
 
         transport = "tunnel" if tunnel_url else "kernel_relay"
         if tunnel_url:
@@ -430,8 +525,11 @@ def main():
             tunnel_url=tunnel_url,
             transport=transport,
             tunnel_warning=tunnel_warn,
+            warmup_warning=warmup_warn,
+            ctx_size=ctx_size,
             mtp_enabled=mtp_enabled,
             mtp_fallback_warning=mtp_fallback_warn,
+            oom_fallback_warning=oom_fallback_warn,
         )
         return 0
     except Exception as exc:

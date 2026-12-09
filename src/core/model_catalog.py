@@ -29,6 +29,10 @@ _QUANT_EXTRACT_RE = re.compile(
     r"((?:UD|AD|GSQ-RCO|IQ|Q)[-_]?[A-Za-z0-9_]+(?:_(?:XXS|XS|S|M|L|XL|K_S|K_M|K_L|K_XL|NL|0|1))?)$",
     re.IGNORECASE,
 )
+_QUANT_DIR_RE = re.compile(
+    r"^(?:(?:UD|AD|GSQ-RCO|IQ|Q)[-_]?[A-Za-z0-9_]+|BF16|F16|F32|FP16|FP8|MXFP4|NVFP4)$",
+    re.IGNORECASE,
+)
 
 MODEL_PRESETS: List[Dict[str, Any]] = [
     {
@@ -192,44 +196,60 @@ def resolve_quant_patterns(repo_id: str, quant: str, explicit_patterns: Optional
 
 
 def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
-    """Classify a HuggingFace repo's file list into selectable GGUF quants and mmproj files."""
+    """Classify a HuggingFace repo's file list into selectable GGUF quants, mmproj, and standalone MTP heads."""
     mmproj_files: List[str] = []
+    mtp_files: List[str] = []
     grouped: Dict[str, Dict[str, Any]] = {}
     safetensors_count = 0
 
     for fn in filenames:
         if not isinstance(fn, str) or not fn.strip():
             continue
-        low = fn.lower()
+        norm_fn = fn.replace("\\", "/").strip("/")
+        low = norm_fn.lower()
         if low.endswith(".safetensors"):
             safetensors_count += 1
             continue
         if not low.endswith(".gguf"):
             continue
-        base = fn.rsplit("/", 1)[-1]
+        parts = norm_fn.split("/")
+        base = parts[-1]
         base_low = base.lower()
+        dir_parts_low = [p.lower() for p in parts[:-1]]
         if "mmproj" in base_low:
-            mmproj_files.append(fn)
+            mmproj_files.append(norm_fn)
             continue
-        if "lora" in base_low:
+        if "lora" in base_low or "lora" in dir_parts_low:
+            continue
+        if "mtp" in dir_parts_low or base_low.startswith("mtp-"):
+            mtp_files.append(norm_fn)
             continue
 
-        if "/" in fn:
-            quant_key = fn.split("/", 1)[0]
+        if len(parts) == 2 and _QUANT_DIR_RE.fullmatch(parts[0]):
+            quant_key = parts[0]
+            display_label = quant_key
             pattern = f"{quant_key}/*"
         else:
+            parent_dir = "/".join(parts[:-1])
             stem = _SHARD_RE.sub("", base)
             if stem.lower().endswith(".gguf"):
                 stem = stem[:-5]
             m = _QUANT_EXTRACT_RE.search(stem)
-            quant_key = m.group(1) if m else stem
-            pattern = f"*{quant_key}*.gguf" if _SHARD_RE.search(base) else fn
+            q_name = m.group(1) if m else stem
+            if parent_dir:
+                quant_key = f"{parent_dir}/{q_name}"
+                display_label = f"{q_name} [{parent_dir}]"
+                pattern = f"{parent_dir}/*{q_name}*.gguf" if _SHARD_RE.search(base) else norm_fn
+            else:
+                quant_key = q_name
+                display_label = q_name
+                pattern = f"*{q_name}*.gguf" if _SHARD_RE.search(base) else norm_fn
 
         slot = grouped.setdefault(
             quant_key,
-            {"id": quant_key, "label": quant_key, "patterns": [pattern], "files": []},
+            {"id": quant_key, "label": display_label, "patterns": [pattern], "files": []},
         )
-        slot["files"].append(fn)
+        slot["files"].append(norm_fn)
 
     quants: List[Dict[str, Any]] = []
     for key in sorted(grouped.keys()):
@@ -238,12 +258,13 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
         shard_note = f" ({len(files)} 分片)" if len(files) > 1 else ""
         quants.append({
             "id": item["id"],
-            "label": f"{item['id']}{shard_note}",
+            "label": f"{item['label']}{shard_note}",
             "patterns": item["patterns"],
             "files": files,
         })
 
     mmproj_files.sort(key=lambda x: (0 if "f16" in x.lower() else 1, x))
+    mtp_files.sort()
     chosen_mmproj = mmproj_files[0] if mmproj_files else ""
     is_qwen4 = "qwen4" in repo_id.lower()
     fallback_mmproj_repo = DEFAULT_MMPROJ_REPO if (not chosen_mmproj and is_qwen4 and "35b" in repo_id.lower()) else ""
@@ -257,6 +278,7 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
         "safetensors_count": safetensors_count,
         "quants": quants,
         "mmproj_files": mmproj_files,
+        "mtp_files": mtp_files,
         "mmproj_repo": repo_id if chosen_mmproj else fallback_mmproj_repo,
         "mmproj_file": chosen_mmproj or fallback_mmproj_file,
         "uses_fallback_mmproj": bool(not chosen_mmproj and fallback_mmproj_repo),

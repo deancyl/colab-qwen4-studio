@@ -76,6 +76,7 @@ class ChatStore:
             "system_prompt": system_prompt or DEFAULT_SYSTEM_PROMPTS[0]["prompt"],
             "created_at": now,
             "updated_at": now,
+            "active_doc_ids": [],
             "messages": [],
         }
         with self._lock:
@@ -109,7 +110,14 @@ class ChatStore:
         with self._lock:
             return safe_read_json(self._chat_path(chat_id))
 
-    def update_chat(self, chat_id: str, *, title: Optional[str] = None, system_prompt: Optional[str] = None) -> Dict[str, Any]:
+    def update_chat(
+        self,
+        chat_id: str,
+        *,
+        title: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        active_doc_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         with self._lock:
             chat = self.get_chat(chat_id)
             if not chat:
@@ -118,6 +126,15 @@ class ChatStore:
                 chat["title"] = title.strip()[:80] or "未命名对话"
             if system_prompt is not None:
                 chat["system_prompt"] = system_prompt
+            if active_doc_ids is not None:
+                seen: set[str] = set()
+                cleaned_ids: List[str] = []
+                for did in active_doc_ids:
+                    s = str(did or "").strip()
+                    if s and s not in seen:
+                        seen.add(s)
+                        cleaned_ids.append(s)
+                chat["active_doc_ids"] = cleaned_ids[:8]
             chat["updated_at"] = time.time()
             atomic_write_json(self._chat_path(chat_id), chat)
             return chat

@@ -17,6 +17,7 @@ try:
         chat_resp_to_anthropic_resp,
         chat_resp_to_responses_resp,
         estimate_anthropic_tokens,
+        extract_custom_tool_names,
         has_client_tools,
         patch_openai_chat_response,
         responses_req_to_chat_req,
@@ -32,6 +33,7 @@ except (ImportError, ValueError):
         chat_resp_to_anthropic_resp,
         chat_resp_to_responses_resp,
         estimate_anthropic_tokens,
+        extract_custom_tool_names,
         has_client_tools,
         patch_openai_chat_response,
         responses_req_to_chat_req,
@@ -375,6 +377,7 @@ def create_gateway_router(
             raise HTTPException(status_code=400, detail="Request body must be a JSON object")
         req_model = str(payload.get("model") or "qwen4-35b-a3b")
         stream = bool(payload.get("stream", False))
+        custom_tool_names = extract_custom_tool_names(payload.get("tools"))
         chat_req = responses_req_to_chat_req(payload)
         caller_had_tools = has_client_tools(chat_req)
         resp_id = f"resp_{uuid.uuid4().hex[:16]}"
@@ -382,13 +385,23 @@ def create_gateway_router(
             if not stream:
                 raw_resp = upstream.chat_completion(chat_req)
                 patched = patch_openai_chat_response(raw_resp, had_tools=caller_had_tools)
-                return chat_resp_to_responses_resp(patched, req_model=req_model, resp_id=resp_id)
+                return chat_resp_to_responses_resp(
+                    patched,
+                    req_model=req_model,
+                    resp_id=resp_id,
+                    custom_tool_names=custom_tool_names,
+                )
 
             def _responses_sse() -> Iterator[str]:
                 try:
                     raw_iter = upstream.stream_chat_completion(chat_req)
                     repaired_iter = wrap_openai_stream_with_tool_repair(raw_iter, had_tools=caller_had_tools)
-                    yield from stream_chat_to_responses_sse(repaired_iter, req_model=req_model, resp_id=resp_id)
+                    yield from stream_chat_to_responses_sse(
+                        repaired_iter,
+                        req_model=req_model,
+                        resp_id=resp_id,
+                        custom_tool_names=custom_tool_names,
+                    )
                 except UpstreamError as exc:
                     err_ev = {"type": "error", "error": {"message": str(exc), "type": "upstream_error"}}
                     yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
@@ -615,8 +628,8 @@ def create_gateway_router(
         options = payload.get("options") if isinstance(payload.get("options"), dict) else {}
         openai_msgs = _convert_ollama_messages(raw_msgs)
 
-        # Agent mode via qwen4-35b-a3b:agent
-        if _is_agent_request(req_model, request):
+        # Agent mode via qwen4-35b-a3b:agent (unless external caller supplies its own client tools)
+        if _is_agent_request(req_model, request, payload):
             agent_temp = _safe_float(options.get("temperature"), 0.4, lo=0.0, hi=2.0, field="options.temperature")
             agent_max_tok = _safe_positive_int(options.get("num_predict"), 1536, field="options.num_predict")
             base_model = str(runtime_mgr.get_public_status().get("model") or "qwen4-35b-a3b")
@@ -690,12 +703,16 @@ def create_gateway_router(
             oai_payload["stop"] = options["stop"]
         if payload.get("format") == "json":
             oai_payload["response_format"] = {"type": "json_object"}
+        caller_had_tools = has_client_tools(payload)
         if payload.get("tools"):
             oai_payload["tools"] = payload["tools"]
+        if caller_had_tools:
+            oai_payload = sanitize_openai_tools_and_payload(oai_payload, strip_history_thinking=True)
 
         try:
             if not stream:
                 res = upstream.chat_completion(oai_payload)
+                res = patch_openai_chat_response(res, had_tools=caller_had_tools)
                 choice = (res.get("choices") or [{}])[0]
                 msg = choice.get("message") if isinstance(choice, dict) else {}
                 out_msg: Dict[str, Any] = {
@@ -717,7 +734,8 @@ def create_gateway_router(
                 tool_call_acc: Dict[int, Dict[str, Any]] = {}
                 last_finish_reason = "stop"
                 try:
-                    for chunk in upstream.stream_chat_completion(oai_payload):
+                    raw_iter = upstream.stream_chat_completion(oai_payload)
+                    for chunk in wrap_openai_stream_with_tool_repair(raw_iter, had_tools=caller_had_tools):
                         choice = (chunk.get("choices") or [{}])[0]
                         if isinstance(choice, dict) and choice.get("finish_reason"):
                             last_finish_reason = str(choice["finish_reason"])

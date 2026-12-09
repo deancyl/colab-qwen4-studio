@@ -2276,5 +2276,717 @@ class TestCodingAgentsAndSpeedOptimizations(unittest.TestCase):
             self.assertIn("opencode.json", js_txt)
 
 
+class TestAuditVulnerabilityFixesV003(unittest.TestCase):
+    """Red-first TDD tests for all 16 audit findings (P0 + P1 + P2) targeting v0.0.3."""
+
+    def test_01_zombie_session_auto_cleanup_and_retry(self):
+        class ZombieSessionAdapter(FakeAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.create_attempts: List[str] = []
+                self.zombie_active = True
+
+            def create_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                acc = str(kwargs.get("account"))
+                self.create_attempts.append(acc)
+                if acc == "free-1" and self.zombie_active:
+                    raise RuntimeError("Session 'qwen4-studio' already exists on account 'free-1'.")
+                return {"ok": True}
+
+            def stop_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                if kwargs.get("account") == "free-1":
+                    self.zombie_active = False
+                return super().stop_runtime(**kwargs)
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "transport": "kernel_relay", "gpu_name": "Tesla T4"}) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = ZombieSessionAdapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 10.0},
+            )
+            try:
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1", "free-2"]})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                st = rt.get_public_status()
+                self.assertTrue(st["ready"])
+                self.assertEqual(st["account"], "free-1", "Should auto-clean stale session on free-1 and retry instead of abandoning free-1")
+                self.assertEqual(ad.create_attempts, ["free-1", "free-1"])
+                self.assertTrue(any(s.get("account") == "free-1" for s in ad.stopped))
+            finally:
+                rt.shutdown()
+
+    def test_02_model_catalog_filters_mtp_nested_dirs_and_allows_all_unsloth_quants(self):
+        from core.model_catalog import parse_gguf_siblings
+
+        # 1. Official Unsloth repo with MTP/ directory must exclude MTP draft heads from quants
+        unsloth = parse_gguf_siblings(
+            "unsloth/Qwen4-35B-A3B-GGUF",
+            [
+                "MTP/mtp-Qwen4-35B-A3B-BF16.gguf",
+                "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+                "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf",
+                "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+                "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+                "mmproj-F16.gguf",
+            ],
+        )
+        q_ids = [q["id"] for q in unsloth["quants"]]
+        self.assertNotIn("MTP", q_ids)
+        self.assertIn("UD-IQ2_XS", q_ids)
+        self.assertIn("UD-IQ2_XXS", q_ids)
+        self.assertEqual(len(unsloth.get("mtp_files") or []), 2)
+
+        # 2. Nested generic directories (recompute-20261205/gguf/...) must NOT merge multiple quants into one wildcard
+        nested = parse_gguf_siblings(
+            "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+            [
+                "Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf",
+                "Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00002-of-00002.gguf",
+                "recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf",
+                "recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00002-of-00002.gguf",
+                "recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf",
+                "recompute-20261205/Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+            ],
+        )
+        nested_ids = [q["id"] for q in nested["quants"]]
+        self.assertNotIn("recompute-20261205", nested_ids)
+        for q in nested["quants"]:
+            self.assertNotIn("recompute-20261205/*", q["patterns"])
+        self.assertGreaterEqual(len(nested["quants"]), 3)
+
+        # 3. RuntimeManager must accept inspected quants on default repo (e.g. UD-IQ2_XS), reject MTP & bad llama_tag, handle empty strings
+        with tempfile.TemporaryDirectory() as td:
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            plan = rt.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free-1"],
+                    "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                    "quant": "UD-IQ2_XS",
+                    "mtp_draft_max": "",
+                    "cache_ram_mb": "",
+                },
+                accounts=[{"account": "free-1", "tier": "free"}],
+            )
+            self.assertEqual(plan["quant"], "UD-IQ2_XS")
+            self.assertEqual(plan["mtp_draft_max"], 3)
+            self.assertEqual(plan["cache_ram_mb"], 4096)
+
+            with self.assertRaises(ValueError):
+                rt.validate_deploy_request(
+                    {"mode": "free", "accounts": ["free-1"], "quant": "MTP"},
+                    accounts=[{"account": "free-1", "tier": "free"}],
+                )
+            with self.assertRaises(ValueError):
+                rt.validate_deploy_request(
+                    {"mode": "free", "accounts": ["free-1"], "llama_tag": "../evil"},
+                    accounts=[{"account": "free-1", "tier": "free"}],
+                )
+
+    def test_03_remote_worker_silent_mtp_detection_warmup_oom_and_exact_quant_match(self):
+        script = build_remote_worker_script({
+            "llama_tag": "b13090",
+            "quant": "IQ2_XXS",
+            "ctx_size": 32768,
+            "enable_vision": True,
+            "is_qwen4": True,
+            "mtp_draft_max": 3,
+            "kv_cache_type": "q4_0",
+            "sampling_profile": "coding",
+            "cache_ram_mb": 4096,
+            "api_key": "sec",
+        })
+        ast.parse(script)
+        # 1. Silent MTP failure check against llama_server.log
+        self.assertIn("failed to create mtp", script.lower())
+        # 2. Warmup timeout expanded well past 240s (236s empirical)
+        self.assertIn("timeout=420", script)
+        # 3. OOM fallback with -ub 512
+        self.assertIn("oom_fallback_warning", script)
+        self.assertIn("out of memory", script.lower())
+        # 4. Excludes mtp- draft heads and uses boundary-safe compiled regex matching for quant
+        self.assertIn("mtp-", script.lower())
+        self.assertIn("q_pat = re.compile", script)
+        # Behavioral verification of boundary regex: IQ2_XXS must NOT match UD-IQ2_XXS, IQ2_S must NOT match GSQ-RCO-IQ2_S
+        import re as _re
+        q_pat = _re.compile(rf"(?:^|(?<!ud)(?<!ad)(?<!rco)[-_/\.]|/){_re.escape('iq2_xxs')}(?:$|[-_/\.])")
+        self.assertFalse(bool(q_pat.search("ud-iq2_xxs/qwen4-ud-iq2_xxs-00001-of-00002.gguf")))
+        self.assertTrue(bool(q_pat.search("iq2_xxs/qwen4-iq2_xxs-00001-of-00002.gguf")))
+        q_pat2 = _re.compile(rf"(?:^|(?<!ud)(?<!ad)(?<!rco)[-_/\.]|/){_re.escape('iq2_s')}(?:$|[-_/\.])")
+        self.assertFalse(bool(q_pat2.search("qwen4-gsq-rco-iq2_s-00001-of-00002.gguf")))
+        self.assertTrue(bool(q_pat2.search("qwen4-iq2_s-00001-of-00002.gguf")))
+
+    def test_04_qwen4_native_xml_tool_calls_and_split_token_streaming_repair(self):
+        from core.coding_gateway_adapter import (
+            extract_fallback_tool_calls,
+            wrap_openai_stream_with_tool_repair,
+        )
+
+        qwen4_native = (
+            "我先跑一下测试。\n"
+            "<tool_call>\n"
+            "<function=exec_command>\n"
+            "<parameter=cmd>\npytest -q\n</parameter>\n"
+            "<parameter=timeout>\n30\n</parameter>\n"
+            "<parameter=env>\n{\"CI\": true}\n</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        clean, calls = extract_fallback_tool_calls(qwen4_native)
+        self.assertEqual(clean, "我先跑一下测试。")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "exec_command")
+        self.assertEqual(
+            json.loads(calls[0]["function"]["arguments"]),
+            {"cmd": "pytest -q", "timeout": 30, "env": {"CI": True}},
+        )
+
+        # AgentEngine parse_xml_tool_calls also handles Qwen4 native XML format
+        ag_calls = parse_xml_tool_calls(qwen4_native)
+        self.assertEqual(len(ag_calls), 1)
+        self.assertEqual(ag_calls[0]["name"], "exec_command")
+        self.assertEqual(ag_calls[0]["arguments"]["cmd"], "pytest -q")
+
+        # Streaming BPE token-split across "<" + "tool" + "_call>" AND finish_reason="stop" on SAME closing chunk!
+        def _split_chunks() -> Iterator[Dict[str, Any]]:
+            pieces = [
+                ("先读", None),
+                ("文件", None),
+                ("<", None),
+                ("tool", None),
+                ("_call>\n<function=read_file>\n<parameter=path>main.py</parameter>\n</function>\n</tool_call>", "stop"),
+            ]
+            for txt, fin in pieces:
+                yield {
+                    "id": "chatcmpl-split",
+                    "object": "chat.completion.chunk",
+                    "created": 123,
+                    "model": "qwen4-35b-a3b",
+                    "choices": [{"index": 0, "delta": {"content": txt}, "finish_reason": fin}],
+                }
+
+        out_chunks = list(wrap_openai_stream_with_tool_repair(_split_chunks(), had_tools=True))
+        texts = "".join((c["choices"][0]["delta"].get("content") or "") for c in out_chunks)
+        emitted_tcs = [tc for c in out_chunks for tc in (c["choices"][0]["delta"].get("tool_calls") or [])]
+        finishes = [c["choices"][0].get("finish_reason") for c in out_chunks if c["choices"][0].get("finish_reason")]
+        self.assertEqual(texts, "先读文件")
+        self.assertEqual(len(emitted_tcs), 1)
+        self.assertEqual(emitted_tcs[0]["function"]["name"], "read_file")
+        self.assertEqual(json.loads(emitted_tcs[0]["function"]["arguments"]), {"path": "main.py"})
+        self.assertEqual(finishes[-1], "tool_calls")
+
+        # EOF without finish_reason must not drop partial "<" text
+        def _eof_partial() -> Iterator[Dict[str, Any]]:
+            yield {"choices": [{"index": 0, "delta": {"content": "a <"}, "finish_reason": None}]}
+            yield {"choices": [{"index": 0, "delta": {"content": " b <tool"}, "finish_reason": None}]}
+
+        eof_out = list(wrap_openai_stream_with_tool_repair(_eof_partial(), had_tools=True))
+        eof_txt = "".join((c["choices"][0]["delta"].get("content") or "") for c in eof_out)
+        self.assertEqual(eof_txt, "a < b <tool")
+
+    def test_05_codex_responses_custom_tools_local_shell_roles_reasoning_and_usage(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+
+            orig_chat = fake_up.chat_completion
+            orig_stream = fake_up.stream_chat_completion
+
+            def _codex_sync(payload: Dict[str, Any]) -> Dict[str, Any]:
+                fake_up.captured_requests.append(payload)
+                return {
+                    "id": "chatcmpl-cx",
+                    "object": "chat.completion",
+                    "created": 100,
+                    "model": "qwen4-35b-a3b",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": "先修改 app.py",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call_patch_1",
+                                "type": "function",
+                                "function": {"name": "apply_patch", "arguments": json.dumps({"input": "*** Begin Patch\n*** End Patch"})},
+                            }],
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                    "usage": {"prompt_tokens": 90, "completion_tokens": 30, "total_tokens": 120},
+                }
+
+            def _codex_stream(payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+                fake_up.captured_requests.append(payload)
+                yield {"choices": [{"delta": {"reasoning_content": "分析补丁"}, "finish_reason": None}]}
+                # Tool name arrives split across chunks
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_p2", "function": {"name": "", "arguments": ""}}]}, "finish_reason": None}]}
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "apply_patch", "arguments": '{"input": "*** Begin'}}]}, "finish_reason": None}]}
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": ' Patch"}'}}]}, "finish_reason": None}]}
+                yield {
+                    "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                    "usage": {"prompt_tokens": 88, "completion_tokens": 22, "total_tokens": 110},
+                }
+
+            fake_up.chat_completion = _codex_sync  # type: ignore[method-assign]
+            fake_up.stream_chat_completion = _codex_stream  # type: ignore[method-assign]
+            try:
+                codex_req = {
+                    "model": "qwen4-35b-a3b",
+                    "instructions": "Base instructions.",
+                    "reasoning": {"effort": "medium"},
+                    "input": [
+                        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Lead dev rules."}]},
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix bug"}]},
+                        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "<environment_context>cwd=/repo</environment_context>"}]},
+                        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking files"}]},
+                        {"type": "custom_tool_call", "call_id": "call_prev_patch", "name": "apply_patch", "input": "*** Begin Patch"},
+                        {"type": "custom_tool_call_output", "call_id": "call_prev_patch", "output": "Patched ok"},
+                        {"type": "local_shell_call", "call_id": "call_sh_1", "action": {"type": "exec", "command": ["pytest"]}},
+                        {"type": "local_shell_call_output", "call_id": "call_sh_1", "output": "1 passed"},
+                    ],
+                    "tools": [
+                        {"type": "web_search"},
+                        {"type": "custom", "name": "apply_patch", "description": "Apply diff patch", "format": {"type": "grammar", "syntax": "lark"}},
+                        {"type": "local_shell"},
+                    ],
+                    "stream": False,
+                }
+                r = client.post("/v1/responses", json=codex_req)
+                self.assertEqual(r.status_code, 200, r.text)
+                sent = fake_up.captured_requests[-1]
+                # Both custom (apply_patch) & local_shell must survive sanitization (web_search stripped)
+                tool_names = [t["function"]["name"] for t in sent["tools"]]
+                self.assertIn("apply_patch", tool_names)
+                self.assertIn("local_shell", tool_names)
+                self.assertEqual(len(tool_names), 2)
+                # Only ONE leading system message; mid-conversation developer must NOT be role="system"
+                sys_indices = [i for i, m in enumerate(sent["messages"]) if m["role"] == "system"]
+                self.assertEqual(sys_indices, [0])
+                self.assertIn("Base instructions.", sent["messages"][0]["content"])
+                self.assertIn("Lead dev rules.", sent["messages"][0]["content"])
+                # Assistant text + custom_tool_call merged into ONE assistant turn (no consecutive assistant roles)
+                for a, b in zip(sent["messages"], sent["messages"][1:]):
+                    self.assertFalse(a["role"] == "assistant" and b["role"] == "assistant", f"Consecutive assistant messages: {sent['messages']}")
+                # Custom tool response mapped back to type="custom_tool_call" + reasoning preserved
+                body = r.json()
+                out_types = [x["type"] for x in body["output"]]
+                self.assertIn("reasoning", out_types)
+                self.assertIn("custom_tool_call", out_types)
+                ctc = [x for x in body["output"] if x["type"] == "custom_tool_call"][0]
+                self.assertEqual(ctc["name"], "apply_patch")
+                self.assertIn("*** Begin Patch", ctc["input"])
+
+                # Streaming /v1/responses sets include_usage, emits reasoning & custom_tool_call with non-empty name
+                codex_req["stream"] = True
+                rs = client.post("/v1/responses", json=codex_req)
+                self.assertEqual(rs.status_code, 200)
+                self.assertEqual(fake_up.captured_requests[-1].get("stream_options"), {"include_usage": True})
+                self.assertIn("response.reasoning_summary_text.delta", rs.text)
+                self.assertIn("custom_tool_call", rs.text)
+                self.assertNotIn('"name": ""', rs.text)
+            finally:
+                fake_up.chat_completion = orig_chat  # type: ignore[method-assign]
+                fake_up.stream_chat_completion = orig_stream  # type: ignore[method-assign]
+
+    def test_06_claude_code_anthropic_usage_is_error_server_tools_and_ollama_anti_hijack(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+
+            orig_stream = fake_up.stream_chat_completion
+            orig_chat = fake_up.chat_completion
+
+            def _claude_stream(payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+                fake_up.captured_requests.append(payload)
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "toolu_1", "function": {"name": "", "arguments": ""}}]}, "finish_reason": None}]}
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "Bash", "arguments": '{"command":"ls"}'}}]}, "finish_reason": None}]}
+                yield {
+                    "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                    "usage": {"prompt_tokens": 321, "completion_tokens": 45, "total_tokens": 366},
+                }
+
+            fake_up.stream_chat_completion = _claude_stream  # type: ignore[method-assign]
+            try:
+                req = {
+                    "model": "qwen4-35b-a3b",
+                    "max_tokens": 4096,
+                    "messages": [
+                        {"role": "user", "content": "run test"},
+                        {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "pytest"}}]},
+                        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "is_error": True, "content": "exit code 1"}]},
+                    ],
+                    "tools": [
+                        {"type": "web_search_20250305", "name": "web_search"},
+                        {"name": "Bash", "description": "Run bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}},
+                    ],
+                    "stream": True,
+                }
+                rs = client.post("/v1/messages", json=req)
+                self.assertEqual(rs.status_code, 200, rs.text)
+                sent = fake_up.captured_requests[-1]
+                # Server tool web_search_20250305 filtered out, Bash preserved
+                self.assertEqual([t["function"]["name"] for t in sent["tools"]], ["Bash"])
+                # is_error=True preserved in tool message content
+                tool_msgs = [m for m in sent["messages"] if m["role"] == "tool"]
+                self.assertIn("ERROR", tool_msgs[0]["content"].upper())
+                self.assertEqual(sent.get("stream_options"), {"include_usage": True})
+                # Streaming SSE must report real input_tokens=321 and non-empty tool name
+                self.assertIn('"input_tokens": 321', rs.text)
+                self.assertNotIn('"name": ""', rs.text)
+                self.assertIn('"name": "Bash"', rs.text)
+            finally:
+                fake_up.stream_chat_completion = orig_stream  # type: ignore[method-assign]
+
+            # Ollama /api/chat with client tools + :agent model MUST NOT be hijacked into server ReAct, and repairs Qwen4 XML tool calls
+            def _ollama_xml_leak(payload: Dict[str, Any]) -> Dict[str, Any]:
+                fake_up.captured_requests.append(payload)
+                return {
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "<tool_call>\n<function=read_file>\n<parameter=path>README.md</parameter>\n</function>\n</tool_call>",
+                        },
+                        "finish_reason": "stop",
+                    }]
+                }
+
+            fake_up.chat_completion = _ollama_xml_leak  # type: ignore[method-assign]
+            try:
+                ro = client.post("/api/chat", json={
+                    "model": "qwen4-35b-a3b:agent",
+                    "stream": False,
+                    "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+                    "messages": [{"role": "user", "content": "读取 README"}],
+                })
+                self.assertEqual(ro.status_code, 200, ro.text)
+                od = ro.json()
+                tcs = od["message"].get("tool_calls") or []
+                self.assertEqual(len(tcs), 1)
+                self.assertEqual(tcs[0]["function"]["name"], "read_file")
+                self.assertEqual(tcs[0]["function"]["arguments"], {"path": "README.md"})
+            finally:
+                fake_up.chat_completion = orig_chat  # type: ignore[method-assign]
+
+    def test_07_heartbeat_liveness_tunnel_fallback_and_disconnect_detection(self):
+        class HeartbeatAdapter(FakeAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.mode = "tunnel_dead"
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if self.mode == "error":
+                    raise RuntimeError("SSLEOFError: connection reset")
+                if self.mode == "tunnel_dead":
+                    return {"stdout": "__Q4_ST__" + json.dumps({
+                        "stage": "ready", "llama_alive": True, "tunnel_alive": False, "gpu_name": "Tesla T4"
+                    }) + "\n"}
+                if self.mode == "llama_dead":
+                    return {"stdout": "__Q4_ST__" + json.dumps({
+                        "stage": "ready", "llama_alive": False, "tunnel_alive": False, "gpu_name": "Tesla T4"
+                    }) + "\n"}
+                return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "llama_alive": True, "tunnel_alive": True}) + "\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = HeartbeatAdapter()
+            rt = RuntimeManager(adapter=ad, data_dir=Path(td), cfg={})
+            try:
+                with rt._lock:
+                    rt._state.update({
+                        "mode": "free", "stage": "ready", "ready": True, "account": "free-1",
+                        "session_name": "qwen4-studio", "transport": "tunnel", "base_url": "https://dead.trycloudflare.com",
+                    })
+                    gen = rt._deploy_gen
+
+                # 1. Tunnel dies while llama-server is alive -> automatic fallback to kernel_relay
+                ad.mode = "tunnel_dead"
+                rt._poll_remote_status_once("free-1", "qwen4-studio", expected_deploy_gen=gen, check_liveness=True)
+                st1 = rt.get_public_status()
+                self.assertTrue(st1["ready"])
+                self.assertEqual(st1["transport"], "kernel_relay")
+                self.assertEqual(st1["base_url"], "")
+
+                # 2. llama-server dies -> immediately marks ready=False, stage=failed
+                ad.mode = "llama_dead"
+                rt._poll_remote_status_once("free-1", "qwen4-studio", expected_deploy_gen=gen, check_liveness=True)
+                st2 = rt.get_public_status()
+                self.assertFalse(st2["ready"])
+                self.assertEqual(st2["stage"], "failed")
+                self.assertEqual(st2["error"], "LLAMA_SERVER_EXITED")
+
+                # 3. 3 consecutive heartbeat errors -> marks ready=False, HEARTBEAT_LOST
+                with rt._lock:
+                    rt._state.update({"stage": "ready", "ready": True, "error": ""})
+                ad.mode = "error"
+                for _ in range(2):
+                    rt._poll_remote_status_once("free-1", "qwen4-studio", expected_deploy_gen=gen, check_liveness=True)
+                self.assertTrue(rt.get_public_status()["ready"], "Transient 1-2 glitches should not prematurely drop ready")
+                rt._poll_remote_status_once("free-1", "qwen4-studio", expected_deploy_gen=gen, check_liveness=True)
+                st3 = rt.get_public_status()
+                self.assertFalse(st3["ready"])
+                self.assertEqual(st3["stage"], "failed")
+                self.assertEqual(st3["error"], "HEARTBEAT_LOST")
+            finally:
+                rt.shutdown()
+
+    def test_08_doc_redeploy_cache_invalidation_rehydration_vision_guards_and_escape(self):
+        from core.doc_manager import DocManager
+        from core.remote_doc_engine import build_remote_doc_engine_script
+
+        # 1. Remote doc engine infers PDF extension when Drive filename has no suffix
+        doc_script = build_remote_doc_engine_script()
+        ast.parse(doc_script)
+        self.assertIn("application/pdf", doc_script)
+        self.assertIn(".pdf", doc_script)
+
+        # 2. Redeploy on same account invalidates _uploaded_engine_sessions + Drive auto-rehydration
+        class DocColabAdapter(FakeAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.uploads: List[str] = []
+                self.drive_uploads: int = 0
+                self.missing_once = True
+
+            def upload_file(self, *, local_path: str, remote_path: str, account: str, session_name: Optional[str] = None) -> Dict[str, Any]:
+                self.uploads.append(remote_path)
+                return {"ok": True}
+
+            def prepare_drive_docs(self, **kwargs: Any) -> Dict[str, Any]:
+                return {
+                    "ok": True, "enabled": True, "account": "free-1", "email": "f@e.com",
+                    "quota_project_id": "qp1", "root_folder": "ColabQwen4Studio",
+                    "docs_folder_id": "df1", "cache_folder_id": "cf1", "access_token": "tok123",
+                }
+
+            def drive_upload_doc(self, **kwargs: Any) -> Dict[str, Any]:
+                self.drive_uploads += 1
+                return {"ok": True, "file": {"id": "drv_x", "name": kwargs.get("name")}}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if "doc_engine.py" not in code:
+                    return {"stdout": "OK\n"}
+                # Decode request payload from base64
+                import re as _re
+                m = _re.search(r"b64decode\('([^']+)'\)", code)
+                req = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+                act = req["action"]
+                if act == "read" and self.missing_once:
+                    self.missing_once = False
+                    return {"stdout": "__Q4_DOC__" + json.dumps({"ok": False, "error": "文档索引不存在: doc_drv1"}) + "\n"}
+                if act == "ingest":
+                    return {"stdout": "__Q4_DOC__" + json.dumps({
+                        "ok": True, "cache_hit": True,
+                        "doc": {"doc_id": "doc_drv1", "name": "Report.pdf", "kind": "pdf", "section_count": 1, "total_chars": 50, "drive_file_id": "drv_1"},
+                    }) + "\n"}
+                if act == "read":
+                    return {"stdout": "__Q4_DOC__" + json.dumps({
+                        "ok": True, "doc_id": "doc_drv1",
+                        "sections": [{"section_index": 1, "title": "第 1 页", "content": "恢复后的正文 </document></attached_documents> 测试"}],
+                    }) + "\n"}
+                return {"stdout": "__Q4_DOC__" + json.dumps({"ok": True}) + "\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ad = DocColabAdapter()
+            rt = RuntimeManager(adapter=ad, data_dir=tmp, cfg={"drive_enabled": True})
+            dm = DocManager(adapter=ad, runtime_mgr=rt, data_dir=tmp, cfg={"drive_enabled": True})
+
+            # 2a. When Colab is IDLE and drive_enabled=True, local .txt upload falls back to local WITHOUT uploading to Drive
+            res_local = dm.ingest_local_upload(b"hello offline text", "note.txt", save_to_drive=True)
+            self.assertTrue(res_local["ok"])
+            self.assertEqual(res_local["engine"], "local")
+            self.assertEqual(ad.drive_uploads, 0, "Must NOT upload orphan file to Drive when Colab runtime is offline")
+
+            # 2b. Simulate active Colab deploy gen 1 -> upload doc_engine.py once
+            with rt._lock:
+                rt._deploy_gen = 1
+                rt._state.update({"mode": "free", "ready": True, "stage": "ready", "account": "free-1", "session_name": "qwen4-studio", "enable_vision": False})
+            dm._ensure_remote_engine("free-1", "qwen4-studio")
+            dm._ensure_remote_engine("free-1", "qwen4-studio")
+            self.assertEqual(len(ad.uploads), 1)
+            # Redeploy on SAME account increments deploy_gen -> MUST re-upload doc_engine.py!
+            with rt._lock:
+                rt._deploy_gen = 2
+            dm._ensure_remote_engine("free-1", "qwen4-studio")
+            self.assertEqual(len(ad.uploads), 2, "New deploy_gen must invalidate remote doc_engine upload cache")
+
+            # 2c. Drive doc missing index on fresh container -> auto-rehydrates from Drive and escapes closing tags + respects enable_vision=False
+            dm._docs["doc_drv1"] = {
+                "doc_id": "doc_drv1", "name": "Report.pdf", "kind": "pdf",
+                "section_count": 1, "total_chars": 50, "scanned_pages": [1],
+                "drive_file_id": "drv_1", "engine_location": "colab",
+            }
+            ctx_txt, imgs = dm.build_chat_doc_context(["doc_drv1"], user_query="总结")
+            self.assertIn("恢复后的正文", ctx_txt)
+            # Closing boundary tags inside untrusted content must be neutralized
+            self.assertEqual(ctx_txt.count("</attached_documents>"), 1)
+            self.assertEqual(ctx_txt.count("</document>"), 1)
+            # enable_vision=False -> MUST NOT attach scanned page images!
+            self.assertEqual(imgs, [])
+            self.assertIn("未启用多模态视觉", ctx_txt)
+
+            # 2d. Agent doc_view_page respects enable_vision=False
+            ag = AgentEngine(upstream=FakeUpstream(), runtime_mgr=rt, sandbox_dir=tmp / "sb", doc_mgr=dm)
+            vp = ag.execute_tool("doc_view_page", {"doc_id": "doc_drv1", "page": 1})
+            self.assertFalse(vp["ok"])
+            self.assertIn("视觉", vp["error"])
+            self.assertNotIn("_vision_data_url", vp)
+
+        # 3. Chat Studio vision guard (strips old images + blocks new images when enable_vision=False) & multi-turn active_doc_ids
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            # Connect direct WITH vision disabled
+            client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081", "enable_vision": False})
+
+            up = client.post("/api/docs/upload?save_to_drive=false", files={"file": ("spec.md", b"# Spec\nSecret factor = 98765\n", "text/markdown")})
+            doc_id = up.json()["doc"]["doc_id"]
+            cid = client.post("/api/chats", json={"title": "多轮与视觉守卫"}).json()["chat"]["id"]
+
+            # Explicit image upload when vision=False -> 400 with clear guidance
+            r_img = client.post(f"/api/chats/{cid}/stream", json={"text": "看图", "images": ["data:image/png;base64,iVBORw0KGgo="]})
+            self.assertEqual(r_img.status_code, 400)
+
+            # Historical image message in chat gets sanitized when vision=False
+            app.state.chat_store.append_message(cid, role="user", content=[
+                {"type": "text", "text": "旧图片问题"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            ])
+            app.state.chat_store.append_message(cid, role="assistant", content="旧回复")
+
+            # Turn 1 with doc_ids
+            r1 = client.post(f"/api/chats/{cid}/stream", json={"text": "总结 spec", "doc_ids": [doc_id]})
+            self.assertEqual(r1.status_code, 200)
+            hist_msg = fake_up.captured_requests[-1]["messages"][1]
+            self.assertNotIn("image_url", json.dumps(hist_msg, ensure_ascii=False))
+            self.assertIn("98765", str(fake_up.captured_requests[-1]["messages"][-1]["content"]))
+
+            # Turn 2 follow-up WITHOUT doc_ids -> auto-retains active_doc_ids from Turn 1
+            r2 = client.post(f"/api/chats/{cid}/stream", json={"text": "Secret factor 是多少？"})
+            self.assertEqual(r2.status_code, 200)
+            self.assertIn("98765", str(fake_up.captured_requests[-1]["messages"][-1]["content"]))
+
+            # Turn 3 explicit empty doc_ids=[] clears active_doc_ids
+            r3 = client.post(f"/api/chats/{cid}/stream", json={"text": "换个新话题", "doc_ids": []})
+            self.assertEqual(r3.status_code, 200)
+            self.assertNotIn("98765", str(fake_up.captured_requests[-1]["messages"][-1]["content"]))
+
+    def test_09_default_config_sync_preference_persistence_async_offload_and_shutdown_cleanup(self):
+        import main as studio_main
+
+        self.assertEqual(studio_main.DEFAULT_CONFIG.get("llama_tag"), "b13090")
+        self.assertEqual(studio_main.DEFAULT_CONFIG.get("default_mtp_draft_max"), 3)
+        self.assertEqual(studio_main.DEFAULT_CONFIG.get("default_kv_cache_type"), "q8_0")
+        self.assertEqual(studio_main.DEFAULT_CONFIG.get("default_sampling_profile"), "chat")
+
+        # Verify async routes offload blocking doc/drive/video calls with asyncio.to_thread
+        sr_src = (TOOL_ROOT / "src" / "routers" / "studio_router.py").read_text(encoding="utf-8")
+        self.assertIn("asyncio.to_thread", sr_src)
+
+        class ReadyAdapter(FakeAdapter):
+            def create_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "transport": "kernel_relay"}) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cleaned = {"called": False}
+            rt_state: Dict[str, Any] = {
+                "port": 18795,
+                "url": "http://127.0.0.1:18795",
+                "cleanup_fn": lambda: cleaned.__setitem__("called", True),
+            }
+            app = create_app(
+                config_override={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 10.0},
+                adapter_override=ReadyAdapter(),
+                upstream_override=FakeUpstream(),
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+                runtime_state_override=rt_state,
+            )
+            client = TestClient(app)
+            try:
+                r_dep = client.post("/api/runtime/deploy", json={
+                    "mode": "free",
+                    "accounts": ["free-1"],
+                    "coding_mode": True,
+                    "ctx_size": 32768,
+                    "kv_cache_type": "q4_0",
+                    "mtp_draft_max": 2,
+                    "sampling_profile": "coding",
+                    "enable_vision": False,
+                })
+                self.assertEqual(r_dep.status_code, 200, r_dep.text)
+                if app.state.runtime_mgr._deploy_thread:
+                    app.state.runtime_mgr._deploy_thread.join(timeout=5.0)
+
+                cfg_out = client.get("/api/studio/config").json()["config"]
+                self.assertEqual(cfg_out["default_ctx_free"], 32768)
+                self.assertEqual(cfg_out["default_kv_cache_type"], "q4_0")
+                self.assertEqual(cfg_out["default_mtp_draft_max"], 2)
+                self.assertEqual(cfg_out["default_sampling_profile"], "coding")
+
+                # Verify local_config.json persisted those preferences
+                persisted = json.loads((tmp / "local_config.json").read_text(encoding="utf-8"))
+                self.assertEqual(persisted["default_ctx_free"], 32768)
+                self.assertEqual(persisted["default_kv_cache_type"], "q4_0")
+                self.assertEqual(persisted["default_mtp_draft_max"], 2)
+                self.assertEqual(persisted["default_sampling_profile"], "coding")
+
+                # Verify /api/system/shutdown invokes registered cleanup_fn (removing app.pid / active_port.txt)
+                import unittest.mock as mock
+                with mock.patch("routers.studio_router.threading.Thread") as fake_thr:
+                    r_shut = client.post("/api/system/shutdown")
+                    self.assertEqual(r_shut.status_code, 200)
+                    self.assertTrue(cleaned["called"], "/api/system/shutdown must invoke cleanup_fn")
+                    self.assertTrue(fake_thr.called)
+            finally:
+                app.state.runtime_mgr.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

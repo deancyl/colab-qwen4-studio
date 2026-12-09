@@ -362,6 +362,8 @@ def run_desktop_main(
                 if p.is_file():
                     p.unlink()
 
+    runtime_state["cleanup_fn"] = cleanup_runtime_files
+
     app = app_factory(cfg, runtime_state, log_line)
     log_line(f"{shell_cfg.app_title} 启动 (PID={os.getpid()}, URL={app_url})")
 

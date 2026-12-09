@@ -9,6 +9,8 @@
   "default_quant_pro": "UD-IQ3_XXS",
   "default_ctx_free": 8192,
   "default_ctx_pro": 16384,
+  "default_enable_vision_free": false,
+  "default_enable_vision_pro": true,
   "llama_tag": "b13090",
   "default_mtp_draft_max": 3,
   "default_kv_cache_type": "q8_0",

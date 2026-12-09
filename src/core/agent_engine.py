@@ -27,11 +27,13 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 import httpx
 
 try:
+    from .coding_gateway_adapter import extract_fallback_tool_calls
     from .storage_utils import atomic_write_text, create_safe_httpx_client, safe_resolve_under
 except (ImportError, ValueError):
+    from core.coding_gateway_adapter import extract_fallback_tool_calls  # type: ignore
     from core.storage_utils import atomic_write_text, create_safe_httpx_client, safe_resolve_under  # type: ignore
 
-_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*.*?\s*</tool_call>", re.DOTALL | re.IGNORECASE)
 _HTML_SCRIPT_RE = re.compile(r"<(script|style|noscript)[^>]*>.*?</\1>", re.DOTALL | re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -182,24 +184,27 @@ def validate_public_http_url(url: str) -> str:
 
 
 def parse_xml_tool_calls(text: str) -> List[Dict[str, Any]]:
-    """Extract fallback `<tool_call>{...}</tool_call>` payloads emitted by quantized GGUF models."""
+    """Extract fallback `<tool_call>` payloads (Qwen4 native XML `<function=...>` and JSON) emitted by GGUF models."""
+    _, extracted = extract_fallback_tool_calls(text or "")
     calls: List[Dict[str, Any]] = []
-    for idx, match in enumerate(_TOOL_CALL_TAG_RE.finditer(text or ""), start=1):
-        try:
-            obj = json.loads(match.group(1))
-        except json.JSONDecodeError:
+    for idx, tc in enumerate(extracted, start=1):
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = str(fn.get("name") or "").strip()
+        if not name:
             continue
-        if not isinstance(obj, dict) or not obj.get("name"):
-            continue
-        args = obj.get("arguments")
-        if isinstance(args, str):
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, str):
             try:
-                args = json.loads(args)
+                args = json.loads(raw_args) if raw_args.strip() else {}
             except json.JSONDecodeError:
-                args = {"raw": args}
+                args = {"raw": raw_args}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            args = {}
         calls.append({
-            "id": f"call_tag_{idx}",
-            "name": str(obj["name"]).strip(),
+            "id": str(tc.get("id") or f"call_tag_{idx}"),
+            "name": name,
             "arguments": args if isinstance(args, dict) else {},
         })
     return calls
@@ -558,6 +563,11 @@ class AgentEngine:
             if name == "doc_view_page":
                 if self.doc_mgr is None:
                     return {"ok": False, "error": "文档引擎未初始化"}
+                if not bool(self.runtime_mgr.get_public_status().get("enable_vision", False)):
+                    return {
+                        "ok": False,
+                        "error": "当前运行时未启用多模态视觉投影（mmproj），无法看图读页；请在「算力与部署」页勾选视觉投影并重新部署后再试。",
+                    }
                 rendered = self.doc_mgr.render_doc_page(
                     str(args.get("doc_id") or ""),
                     page=int(args.get("page") or 1),

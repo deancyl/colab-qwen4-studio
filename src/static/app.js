@@ -419,8 +419,14 @@
         opt.textContent = label;
         gpuSel.appendChild(opt);
       }
-      $("#deploy-ctx").value = isPro ? "16384" : "8192";
-      $("#deploy-vision").checked = isPro;
+      const savedCtx = isPro
+        ? Number(state.config.default_ctx_pro || 16384)
+        : Number(state.config.default_ctx_free || 8192);
+      const savedVision = isPro
+        ? (state.config.default_enable_vision_pro !== undefined ? Boolean(state.config.default_enable_vision_pro) : true)
+        : Boolean(state.config.default_enable_vision_free);
+      $("#deploy-ctx").value = String(savedCtx);
+      $("#deploy-vision").checked = savedVision;
       $("#wrap-high-mem").hidden = !isPro;
       $("#wrap-pro-idle").hidden = !isPro;
       $("#free-ram-warning").hidden = isPro;
@@ -458,8 +464,11 @@
     if (!presetSel) return;
     const preset = state.modelPresets.find((p) => p.id === presetSel.value);
     if (preset) {
-      const defQ = state.runtimeMode === "pro" ? preset.default_quant_pro : preset.default_quant_free;
-      populateQuantOptions(preset.quants || [], defQ);
+      const savedQ = state.runtimeMode === "pro" ? state.config.default_quant_pro : state.config.default_quant_free;
+      const fallbackQ = state.runtimeMode === "pro" ? preset.default_quant_pro : preset.default_quant_free;
+      const quants = preset.quants || [];
+      const chosen = (savedQ && quants.some((q) => q.id === savedQ)) ? savedQ : fallbackQ;
+      populateQuantOptions(quants, chosen);
     }
   }
 
@@ -528,7 +537,14 @@
           : (info.mmproj_file ? ` · 自带视觉投影 ${info.mmproj_file}` : " · 纯文本模型");
         msg.textContent = `✅ 探测成功：${info.repo_id} 共发现 ${info.quants.length} 个 GGUF 量化档位${mmNote}`;
         box.appendChild(msg);
-        populateQuantOptions(info.quants, info.quants[0]?.id || "");
+        const prefList = state.runtimeMode === "pro"
+          ? ["UD-IQ3_XXS", "GSQ-RCO-IQ3_XXS", "AD-IQ3_S", "UD-Q3_K_XL", "UD-IQ2_XXS"]
+          : ["UD-IQ2_XXS", "GSQ-RCO-IQ2_S", "AD-IQ2_XXS", "UD-IQ2_XS", "UD-Q2_K_XL"];
+        const bestQ = prefList.find((id) => info.quants.some((q) => q.id === id))
+          || (presetMatch ? (state.runtimeMode === "pro" ? presetMatch.default_quant_pro : presetMatch.default_quant_free) : "")
+          || info.quants[0]?.id
+          || "";
+        populateQuantOptions(info.quants, bestQ);
         toast(`已加载 ${info.quants.length} 个量化档位`);
       } else {
         box.className = "notice-box notice-warn";
@@ -636,6 +652,16 @@
 
   const MAX_CHAT_DOCS = 8;
 
+  function syncActiveChatDocsRemote() {
+    if (!state.activeChatId) return;
+    const ids = state.pendingDocs.map((d) => d.doc_id);
+    fetch(`/api/chats/${encodeURIComponent(state.activeChatId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ active_doc_ids: ids }),
+    }).catch(() => {});
+  }
+
   function renderPendingDocChips() {
     const strip = $("#chat-doc-attachments");
     if (!strip) return;
@@ -650,10 +676,11 @@
       const rm = document.createElement("button");
       rm.type = "button";
       rm.textContent = "×";
-      rm.title = "移除文档附件";
+      rm.title = "从当前会话移除此文档";
       rm.addEventListener("click", () => {
         state.pendingDocs.splice(idx, 1);
         renderPendingDocChips();
+        syncActiveChatDocsRemote();
       });
       chip.append(txt, rm);
       strip.appendChild(chip);
@@ -666,6 +693,7 @@
       clearBtn.addEventListener("click", () => {
         state.pendingDocs = [];
         renderPendingDocChips();
+        syncActiveChatDocsRemote();
       });
       strip.appendChild(clearBtn);
     }
@@ -1066,7 +1094,7 @@
     meta.replaceChildren();
     const mtpLabel = rt.mtp_enabled
       ? `MTP n=${rt.mtp_draft_max || 3} (提速中)`
-      : (Number(rt.mtp_draft_max || 0) > 0 ? `计划 MTP n=${rt.mtp_draft_max}` : "标准解码");
+      : (rt.ready ? "标准解码（未启用/已降级）" : (Number(rt.mtp_draft_max || 0) > 0 ? `计划 MTP n=${rt.mtp_draft_max}` : "标准解码"));
     const pairs = [
       ["运行模式", rt.mode || "-"],
       ["传输通道", rt.transport || "-"],
@@ -1254,6 +1282,11 @@
     const chat = res.chat;
     $("#active-chat-title").textContent = chat.title || "新对话";
     $("#chat-system-prompt").value = chat.system_prompt || "";
+    const activeIds = Array.isArray(chat.active_doc_ids) ? chat.active_doc_ids : [];
+    state.pendingDocs = activeIds
+      .map((did) => state.parsedDocs.find((d) => d.doc_id === did))
+      .filter(Boolean);
+    renderPendingDocChips();
 
     const msgBox = $("#chat-messages");
     msgBox.replaceChildren();
@@ -1465,7 +1498,6 @@
 
     inputEl.value = "";
     state.pendingImages = [];
-    state.pendingDocs = [];
     renderPendingAttachments();
     renderPendingDocChips();
 
@@ -2140,6 +2172,21 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(deployBody),
         });
+        if (res.status) {
+          state.config.preferred_mode = res.status.mode || deployBody.mode;
+          state.config.default_mtp_draft_max = res.status.mtp_draft_max ?? deployBody.mtp_draft_max;
+          state.config.default_kv_cache_type = res.status.kv_cache_type || deployBody.kv_cache_type;
+          state.config.default_sampling_profile = res.status.sampling_profile || deployBody.sampling_profile;
+          if (state.config.preferred_mode === "pro") {
+            state.config.default_quant_pro = res.status.quant || deployBody.quant;
+            state.config.default_ctx_pro = res.status.ctx_size || deployBody.ctx_size;
+            state.config.default_enable_vision_pro = Boolean(res.status.enable_vision);
+          } else {
+            state.config.default_quant_free = res.status.quant || deployBody.quant;
+            state.config.default_ctx_free = res.status.ctx_size || deployBody.ctx_size;
+            state.config.default_enable_vision_free = Boolean(res.status.enable_vision);
+          }
+        }
         updateRuntimeUI(res.status);
         toast("已提交云端部署任务，请查看右侧实时日志");
       } catch (err) {
@@ -2366,15 +2413,25 @@
       presetSel.appendChild(opt);
     }
 
+    if ($("#deploy-mtp") && state.config.default_mtp_draft_max !== undefined) {
+      $("#deploy-mtp").value = String(state.config.default_mtp_draft_max);
+    }
+    if ($("#deploy-kv-cache") && state.config.default_kv_cache_type) {
+      $("#deploy-kv-cache").value = state.config.default_kv_cache_type;
+    }
+    if ($("#deploy-sampling") && state.config.default_sampling_profile) {
+      $("#deploy-sampling").value = state.config.default_sampling_profile;
+    }
+
     initModelCatalogUI();
     setRuntimeModeUI(state.config.preferred_mode || "free");
     renderSnippets();
 
+    await refreshParsedDocs();
     await Promise.all([
       loadChats(),
       loadAgentTools(),
       refreshSandboxFiles(),
-      refreshParsedDocs(),
       refreshAccounts(false),
       pollRuntimeAndLogs(),
       checkDriveStatus(false),

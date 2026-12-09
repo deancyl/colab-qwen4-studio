@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import secrets
 import tempfile
 import threading
@@ -41,6 +42,7 @@ except (ImportError, ValueError):
 PRO_ALLOWED_GPUS = ("L4", "T4", "A100", "G4", "H100")
 FREE_ALLOWED_GPUS = ("T4",)
 ALLOWED_QUANTS = ("UD-IQ2_XXS", "UD-IQ3_XXS", "UD-Q2_K_XL", "UD-Q3_K_XL", "Q4_K_M")
+_LLAMA_TAG_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 
 _STAGE_PLAIN_MAP = {
     "idle": "待机中（尚未连接推理引擎）",
@@ -87,6 +89,7 @@ class RuntimeManager:
         self._deploy_thread: Optional[threading.Thread] = None
         self._allocated_runtime: Optional[tuple[str, str]] = None
         self._heartbeat_thread: Optional[threading.Thread] = None
+        self._hb_consecutive_failures = 0
         self._relay_inflight = 0
         self._logs: List[Dict[str, Any]] = []
         self._log_seq = 0
@@ -236,6 +239,7 @@ class RuntimeManager:
                 "enable_vision": self._state["enable_vision"],
                 "ctx_size": self._state["ctx_size"],
                 "quant": self._state["quant"],
+                "deploy_gen": self._deploy_gen,
             }
 
     def connect_direct(
@@ -352,14 +356,20 @@ class RuntimeManager:
         coding_mode = bool(payload.get("coding_mode", False))
         is_qwen4 = bool(payload.get("is_qwen4", "qwen4" in model_repo.lower()))
 
+        def _opt_int(raw_val: Any, default_val: int) -> int:
+            if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+                return int(default_val)
+            return int(raw_val)
+
         if mode == "free":
             gpu = "T4"
             high_mem = False
             default_q = (preset["default_quant_free"] if preset else str(self.cfg.get("default_quant_free") or "UD-IQ2_XXS"))
             quant = str(payload.get("quant") or default_q).strip()
             default_ctx = 32768 if coding_mode else int(self.cfg.get("default_ctx_free") or 8192)
-            ctx_size = int(payload.get("ctx_size") or default_ctx)
-            enable_vision = bool(payload.get("enable_vision", False)) if not coding_mode else bool(payload.get("enable_vision", False))
+            ctx_size = _opt_int(payload.get("ctx_size"), default_ctx)
+            def_vis = False if coding_mode else bool(self.cfg.get("default_enable_vision_free", False))
+            enable_vision = bool(payload.get("enable_vision", def_vis))
             default_kv = "q4_0" if coding_mode else str(self.cfg.get("default_kv_cache_type") or "q8_0")
             default_cache_ram = 4096
         else:
@@ -370,15 +380,16 @@ class RuntimeManager:
             default_q = (preset["default_quant_pro"] if preset else str(self.cfg.get("default_quant_pro") or "UD-IQ3_XXS"))
             quant = str(payload.get("quant") or default_q).strip()
             default_ctx = 65536 if coding_mode else int(self.cfg.get("default_ctx_pro") or 16384)
-            ctx_size = int(payload.get("ctx_size") or default_ctx)
-            enable_vision = bool(payload.get("enable_vision", False if coding_mode else True))
+            ctx_size = _opt_int(payload.get("ctx_size"), default_ctx)
+            def_vis = False if coding_mode else bool(self.cfg.get("default_enable_vision_pro", True))
+            enable_vision = bool(payload.get("enable_vision", def_vis))
             default_kv = str(self.cfg.get("default_kv_cache_type") or "q8_0")
             default_cache_ram = 12288 if high_mem else 4096
 
         if not quant or len(quant) > 120 or any(ch in quant for ch in ("\n", "\r", "..", ";", "|", "&")):
             raise ValueError(f"不支持的量化档位: {quant}")
-        if model_repo.lower() == DEFAULT_MODEL_REPO.lower() and quant not in ALLOWED_QUANTS:
-            raise ValueError(f"不支持的量化档位: {quant}")
+        if quant.lower() == "mtp" or quant.lower().startswith("mtp/") or quant.lower().startswith("mtp-"):
+            raise ValueError("MTP 为独立投机预测草稿头，不能直接作为主模型权重部署，请选择正式量化档位（如 UD-IQ2_XXS / UD-IQ2_XS）")
         ctx_size = max(2048, min(ctx_size, 131072))
 
         kv_cache_type = str(payload.get("kv_cache_type") or default_kv).strip().lower()
@@ -393,13 +404,13 @@ class RuntimeManager:
         default_mtp = int(self.cfg.get("default_mtp_draft_max") if self.cfg.get("default_mtp_draft_max") is not None else 3)
         if not is_qwen4:
             default_mtp = 0
-        raw_mtp = payload.get("mtp_draft_max")
-        mtp_draft_max = default_mtp if raw_mtp is None else int(raw_mtp)
-        mtp_draft_max = max(0, min(mtp_draft_max, 4))
+        mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp), 4))
 
-        raw_cram = payload.get("cache_ram_mb")
-        cache_ram_mb = default_cache_ram if raw_cram is None else int(raw_cram)
-        cache_ram_mb = max(0, min(cache_ram_mb, 6144 if mode == "free" else 24576))
+        cache_ram_mb = max(0, min(_opt_int(payload.get("cache_ram_mb"), default_cache_ram), 6144 if mode == "free" else 24576))
+
+        llama_tag = str(payload.get("llama_tag") or self.cfg.get("llama_tag") or "b13090").strip()
+        if not _LLAMA_TAG_RE.fullmatch(llama_tag):
+            raise ValueError(f"非法的 llama.cpp 版本标签: {llama_tag}")
 
         raw_patterns = payload.get("download_patterns")
         explicit_patterns = [str(x).strip() for x in raw_patterns if str(x).strip()] if isinstance(raw_patterns, list) else None
@@ -435,9 +446,9 @@ class RuntimeManager:
             "kv_cache_type": kv_cache_type,
             "sampling_profile": sampling_profile,
             "cache_ram_mb": cache_ram_mb,
-            "llama_tag": str(payload.get("llama_tag") or self.cfg.get("llama_tag") or "b13090").strip(),
+            "llama_tag": llama_tag,
             "session_name": str(payload.get("session_name") or self.cfg.get("default_session_name") or "qwen4-studio").strip(),
-            "pro_idle_stop_minutes": max(5, min(int(payload.get("pro_idle_stop_minutes") or self.cfg.get("pro_idle_stop_minutes") or 30), 240)),
+            "pro_idle_stop_minutes": max(5, min(_opt_int(payload.get("pro_idle_stop_minutes"), int(self.cfg.get("pro_idle_stop_minutes") or 30)), 240)),
         }
 
     def start_colab_deploy(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -638,9 +649,42 @@ class RuntimeManager:
                     auto_failover=False,
                 )
             except Exception as exc:
-                last_err = str(exc)
-                self.append_log(f"账号 [{acc}] 申请失败，尝试池内下一个账号...", f"create_runtime failed on {acc}: {exc}", level="warn")
-                continue
+                err_txt = str(exc)
+                if "already exists" in err_txt.lower() and not self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                    self.append_log(
+                        f"检测到账号 [{acc}] 存在上次残留的同名会话 '{plan['session_name']}'，自动清理后重新申请...",
+                        f"Cleaning stale session on {acc}: {err_txt}",
+                        level="warn",
+                    )
+                    with contextlib.suppress(Exception):
+                        self.adapter.stop_runtime(
+                            account=acc,
+                            session_name=plan["session_name"],
+                            stop_all_for_account=False,
+                        )
+                    cancel_ev.wait(0.15)
+                    if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                        return
+                    try:
+                        self.adapter.create_runtime(
+                            account=acc,
+                            session_name=plan["session_name"],
+                            gpu=plan["gpu"],
+                            high_mem=plan["high_mem"],
+                            auto_failover=False,
+                        )
+                    except Exception as retry_exc:
+                        last_err = str(retry_exc)
+                        self.append_log(
+                            f"账号 [{acc}] 清理重试后仍申请失败，尝试池内下一个账号...",
+                            f"create_runtime retry failed on {acc}: {retry_exc}",
+                            level="warn",
+                        )
+                        continue
+                else:
+                    last_err = err_txt
+                    self.append_log(f"账号 [{acc}] 申请失败，尝试池内下一个账号...", f"create_runtime failed on {acc}: {exc}", level="warn")
+                    continue
 
             if self._is_deploy_cancelled(deploy_gen, cancel_ev):
                 self._safe_release_runtime(acc, plan["session_name"], f"部署已取消，自动释放刚分配的 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
@@ -749,6 +793,7 @@ class RuntimeManager:
                             if self._deploy_gen != deploy_gen:
                                 stale_ready = True
                             else:
+                                self._hb_consecutive_failures = 0
                                 self._state.update({
                                     "stage": "ready",
                                     "ready": True,
@@ -756,8 +801,11 @@ class RuntimeManager:
                                     "transport": transport,
                                     "base_url": tunnel_url,
                                     "llama_tag": str(st.get("llama_tag") or plan.get("llama_tag") or "b13090"),
+                                    "ctx_size": int(st.get("ctx_size") or plan.get("ctx_size") or 8192),
                                     "mtp_enabled": bool(st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0)),
                                     "mtp_draft_max": int(st.get("mtp_draft_max") if st.get("mtp_draft_max") is not None else plan.get("mtp_draft_max", 0)),
+                                    "mtp_fallback_warning": str(st.get("mtp_fallback_warning") or ""),
+                                    "oom_fallback_warning": str(st.get("oom_fallback_warning") or ""),
                                     "kv_cache_type": str(st.get("kv_cache_type") or plan.get("kv_cache_type") or "q8_0"),
                                     "sampling_profile": str(st.get("sampling_profile") or plan.get("sampling_profile") or "chat"),
                                     "cache_ram_mb": int(st.get("cache_ram_mb") if st.get("cache_ram_mb") is not None else plan.get("cache_ram_mb", 4096)),
@@ -773,6 +821,12 @@ class RuntimeManager:
                         if stale_ready:
                             self._safe_release_runtime(acc, plan["session_name"], f"部署代际已过期，释放 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
                             return
+                        if st.get("mtp_fallback_warning"):
+                            self.append_log(str(st["mtp_fallback_warning"]), level="warn")
+                        if st.get("oom_fallback_warning"):
+                            self.append_log(str(st["oom_fallback_warning"]), level="warn")
+                        if st.get("warmup_warning"):
+                            self.append_log(str(st["warmup_warning"]), level="warn")
                         self._ensure_heartbeat_thread()
                         return
                     if stage == "failed":
@@ -818,7 +872,36 @@ class RuntimeManager:
         session_name: str,
         *,
         expected_deploy_gen: Optional[int] = None,
+        check_liveness: bool = False,
     ) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            llama_port = int(self._state.get("llama_port") or 8081)
+            api_key = str(self._state.get("api_key") or "")
+        liveness_snippet = ""
+        if check_liveness:
+            liveness_snippet = (
+                "import urllib.request\n"
+                "def _pid_alive(pid):\n"
+                "    try:\n"
+                "        p = int(pid or 0)\n"
+                "        if p <= 0 or not os.path.exists(f'/proc/{p}'):\n"
+                "            return False\n"
+                "        st_txt = open(f'/proc/{p}/status', encoding='utf-8', errors='replace').read()\n"
+                "        return 'State:\\tZ' not in st_txt\n"
+                "    except Exception:\n"
+                "        return False\n"
+                "llama_alive = False\n"
+                "try:\n"
+                f"    _req = urllib.request.Request('http://127.0.0.1:{llama_port}/health')\n"
+                + (f"    _req.add_header('Authorization', 'Bearer ' + {api_key!r})\n" if api_key else "")
+                + "    with urllib.request.urlopen(_req, timeout=3) as _hr:\n"
+                "        llama_alive = (_hr.status == 200)\n"
+                "except Exception:\n"
+                "    llama_alive = False\n"
+                "data['llama_alive'] = llama_alive\n"
+                "if data.get('tunnel_pid'):\n"
+                "    data['tunnel_alive'] = _pid_alive(data.get('tunnel_pid'))\n"
+            )
         code = (
             "import json, os, subprocess\n"
             "p = '/content/qwen4_studio/status.json'\n"
@@ -842,7 +925,8 @@ class RuntimeManager:
             "            diag[k] = t\n"
             "    if diag:\n"
             "        data['remote_logs'] = diag\n"
-            "try:\n"
+            + liveness_snippet
+            + "try:\n"
             "    out = subprocess.check_output(\n"
             "        ['nvidia-smi', '--query-gpu=name,memory.used,memory.total', '--format=csv,noheader,nounits'],\n"
             "        text=True, timeout=4,\n"
@@ -862,27 +946,62 @@ class RuntimeManager:
                 if ln.startswith("__Q4_ST__"):
                     parsed = json.loads(ln[len("__Q4_ST__"):].strip())
                     if isinstance(parsed, dict) and parsed:
+                        liveness_log: Optional[tuple[str, str]] = None
                         with self._lock:
                             if expected_deploy_gen is not None and self._deploy_gen != expected_deploy_gen:
                                 return None
                             if self._state["stage"] in {"idle", "stopping"}:
                                 return None
-                            if parsed.get("stage"):
-                                self._state["stage"] = str(parsed["stage"])
-                            if parsed.get("message"):
-                                self._state["message"] = str(parsed["message"])
-                            if parsed.get("gpu_name"):
-                                self._state["gpu_name"] = str(parsed["gpu_name"])
-                            if parsed.get("vram_total_mb"):
-                                self._state["vram_used_mb"] = int(parsed.get("vram_used_mb") or 0)
-                                self._state["vram_total_mb"] = int(parsed.get("vram_total_mb") or 0)
-                            if parsed.get("ram_total_gb"):
-                                self._state["ram_used_gb"] = float(parsed.get("ram_used_gb") or 0.0)
-                                self._state["ram_total_gb"] = float(parsed.get("ram_total_gb") or 0.0)
-                            self._state["last_heartbeat_at"] = time.time()
+                            self._hb_consecutive_failures = 0
+                            if check_liveness and parsed.get("llama_alive") is False:
+                                self._state.update({
+                                    "stage": "failed",
+                                    "ready": False,
+                                    "error": "LLAMA_SERVER_EXITED",
+                                    "message": "远端 llama-server 推理进程已意外退出（可能显存溢出或实例被回收），请重新部署。",
+                                })
+                                liveness_log = ("error", "心跳探活发现远端 llama-server 已退出，已自动将状态切换为离线失败。")
+                            else:
+                                if not check_liveness:
+                                    if parsed.get("stage"):
+                                        self._state["stage"] = str(parsed["stage"])
+                                    if parsed.get("message"):
+                                        self._state["message"] = str(parsed["message"])
+                                if check_liveness and self._state.get("transport") == "tunnel" and parsed.get("tunnel_alive") is False:
+                                    self._state["transport"] = "kernel_relay"
+                                    self._state["base_url"] = ""
+                                    self._state["message"] = "Cloudflared 隧道已断开，已自动切换至内核中继模式兜底"
+                                    liveness_log = ("warn", "心跳探活发现 Cloudflared 隧道进程已退出，已自动切换至内核中继模式兜底。")
+                                if parsed.get("gpu_name"):
+                                    self._state["gpu_name"] = str(parsed["gpu_name"])
+                                if parsed.get("vram_total_mb"):
+                                    self._state["vram_used_mb"] = int(parsed.get("vram_used_mb") or 0)
+                                    self._state["vram_total_mb"] = int(parsed.get("vram_total_mb") or 0)
+                                if parsed.get("ram_total_gb"):
+                                    self._state["ram_used_gb"] = float(parsed.get("ram_used_gb") or 0.0)
+                                    self._state["ram_total_gb"] = float(parsed.get("ram_total_gb") or 0.0)
+                                self._state["last_heartbeat_at"] = time.time()
+                        if liveness_log is not None:
+                            self.append_log(liveness_log[1], level=liveness_log[0])
                         return parsed
         except Exception as exc:
             self.append_log(f"心跳轮询出现波动：{exc}", level="warn")
+            if check_liveness:
+                lost_now = False
+                with self._lock:
+                    if expected_deploy_gen is None or self._deploy_gen == expected_deploy_gen:
+                        if self._state.get("ready"):
+                            self._hb_consecutive_failures += 1
+                            if self._hb_consecutive_failures >= 3:
+                                self._state.update({
+                                    "stage": "failed",
+                                    "ready": False,
+                                    "error": "HEARTBEAT_LOST",
+                                    "message": "Colab 运行时心跳连续 3 次失联（可能已被回收或断网），请重新部署。",
+                                })
+                                lost_now = True
+                if lost_now:
+                    self.append_log("Colab 心跳连续 3 次失联，已将服务标记为离线失败以防假绿灯。", level="error")
         return None
 
     def _ensure_heartbeat_thread(self) -> None:
@@ -918,7 +1037,7 @@ class RuntimeManager:
             if (time.time() - last_hb) >= interval:
                 if self.is_relay_busy():
                     continue
-                self._poll_remote_status_once(account, session_name, expected_deploy_gen=hb_gen)
+                self._poll_remote_status_once(account, session_name, expected_deploy_gen=hb_gen, check_liveness=True)
 
     def stop_active_runtime(self, *, release_colab: bool = True) -> Dict[str, Any]:
         with self._lock:

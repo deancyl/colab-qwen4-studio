@@ -113,6 +113,15 @@ def create_studio_router(
         "gateway_api_key",
         "preferred_mode",
         "default_model_repo",
+        "default_quant_free",
+        "default_quant_pro",
+        "default_ctx_free",
+        "default_ctx_pro",
+        "default_enable_vision_free",
+        "default_enable_vision_pro",
+        "default_mtp_draft_max",
+        "default_kv_cache_type",
+        "default_sampling_profile",
         "direct_base_url",
         "direct_model",
         "pro_idle_stop_minutes",
@@ -215,6 +224,15 @@ def create_studio_router(
                 "gateway_api_key": str(cfg.get("gateway_api_key") or ""),
                 "preferred_mode": str(cfg.get("preferred_mode") or "free"),
                 "default_model_repo": str(cfg.get("default_model_repo") or DEFAULT_MODEL_REPO),
+                "default_quant_free": str(cfg.get("default_quant_free") or "UD-IQ2_XXS"),
+                "default_quant_pro": str(cfg.get("default_quant_pro") or "UD-IQ3_XXS"),
+                "default_ctx_free": int(cfg.get("default_ctx_free") or 8192),
+                "default_ctx_pro": int(cfg.get("default_ctx_pro") or 16384),
+                "default_enable_vision_free": bool(cfg.get("default_enable_vision_free", False)),
+                "default_enable_vision_pro": bool(cfg.get("default_enable_vision_pro", True)),
+                "default_mtp_draft_max": int(cfg.get("default_mtp_draft_max") if cfg.get("default_mtp_draft_max") is not None else 3),
+                "default_kv_cache_type": str(cfg.get("default_kv_cache_type") or "q8_0"),
+                "default_sampling_profile": str(cfg.get("default_sampling_profile") or "chat"),
                 "direct_base_url": str(cfg.get("direct_base_url") or "http://127.0.0.1:8081"),
                 "direct_model": str(cfg.get("direct_model") or "qwen4-35b-a3b"),
                 "pro_idle_stop_minutes": int(cfg.get("pro_idle_stop_minutes") or 30),
@@ -257,6 +275,10 @@ def create_studio_router(
             for ev in agent_cancel_events.values():
                 ev.set()
         runtime_mgr.shutdown()
+        cleanup_fn = runtime_state.get("cleanup_fn")
+        if callable(cleanup_fn):
+            with contextlib.suppress(Exception):
+                cleanup_fn()
         threading.Thread(target=lambda: (time.sleep(0.35), os._exit(0)), daemon=True).start()
         return {"ok": True}
 
@@ -364,11 +386,24 @@ def create_studio_router(
             res = runtime_mgr.start_colab_deploy(p)
             st = res.get("status") if isinstance(res, dict) else {}
             if isinstance(st, dict):
-                _persist_local_cfg({
-                    "preferred_mode": str(st.get("mode") or p.get("mode") or "free"),
+                dep_mode = str(st.get("mode") or p.get("mode") or "free")
+                updates: Dict[str, Any] = {
+                    "preferred_mode": dep_mode,
                     "default_model_repo": str(st.get("model_repo") or p.get("model_repo") or cfg.get("default_model_repo") or DEFAULT_MODEL_REPO),
                     "pro_idle_stop_minutes": int(st.get("pro_idle_stop_minutes") or cfg.get("pro_idle_stop_minutes") or 30),
-                })
+                    "default_mtp_draft_max": int(st.get("mtp_draft_max") if st.get("mtp_draft_max") is not None else cfg.get("default_mtp_draft_max", 3)),
+                    "default_kv_cache_type": str(st.get("kv_cache_type") or cfg.get("default_kv_cache_type") or "q8_0"),
+                    "default_sampling_profile": str(st.get("sampling_profile") or cfg.get("default_sampling_profile") or "chat"),
+                }
+                if dep_mode == "pro":
+                    updates["default_quant_pro"] = str(st.get("quant") or cfg.get("default_quant_pro") or "UD-IQ3_XXS")
+                    updates["default_ctx_pro"] = int(st.get("ctx_size") or cfg.get("default_ctx_pro") or 16384)
+                    updates["default_enable_vision_pro"] = bool(st.get("enable_vision", True))
+                else:
+                    updates["default_quant_free"] = str(st.get("quant") or cfg.get("default_quant_free") or "UD-IQ2_XXS")
+                    updates["default_ctx_free"] = int(st.get("ctx_size") or cfg.get("default_ctx_free") or 8192)
+                    updates["default_enable_vision_free"] = bool(st.get("enable_vision", False))
+                _persist_local_cfg(updates)
             return res
         except (ValueError, RuntimeError, BridgeAdapterError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -432,10 +467,12 @@ def create_studio_router(
     @router.patch("/api/chats/{chat_id}")
     def api_update_chat(chat_id: str, payload: Dict[str, Any]):
         try:
+            active_docs = payload.get("active_doc_ids") if isinstance(payload.get("active_doc_ids"), list) else None
             chat = chat_store.update_chat(
                 chat_id,
                 title=payload.get("title"),
                 system_prompt=payload.get("system_prompt"),
+                active_doc_ids=active_docs,
             )
             return {"ok": True, "chat": chat}
         except KeyError as exc:
@@ -478,7 +515,12 @@ def create_studio_router(
         if len(raw) > max_bytes:
             raise HTTPException(status_code=413, detail=f"视频文件超过大小限制 ({cfg.get('max_upload_mb', 128)} MB)")
         try:
-            frames = extract_video_keyframes(raw, filename=file.filename or "clip.mp4", max_frames=max_frames)
+            frames = await asyncio.to_thread(
+                extract_video_keyframes,
+                raw,
+                filename=file.filename or "clip.mp4",
+                max_frames=max_frames,
+            )
             return {"ok": True, "frames": frames}
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -494,24 +536,44 @@ def create_studio_router(
 
         text = str(payload.get("text") or "").strip()
         images = payload.get("images") if isinstance(payload.get("images"), list) else []
-        doc_ids = [str(d).strip() for d in (payload.get("doc_ids") or []) if str(d).strip()] if isinstance(payload.get("doc_ids"), list) else []
+        explicit_doc_ids_field = "doc_ids" in payload
+        if explicit_doc_ids_field:
+            doc_ids = [str(d).strip() for d in (payload.get("doc_ids") or []) if str(d).strip()] if isinstance(payload.get("doc_ids"), list) else []
+            chat_store.update_chat(chat_id, active_doc_ids=doc_ids)
+            chat = chat_store.get_chat(chat_id) or chat
+        else:
+            doc_ids = [str(d).strip() for d in (chat.get("active_doc_ids") or []) if str(d).strip()]
+
         if not text and not images and not doc_ids:
             raise HTTPException(status_code=400, detail="消息文本、图片与文档附件不能同时为空")
+
+        rt_pub = runtime_mgr.get_public_status()
+        vision_enabled = bool(rt_pub.get("enable_vision", False))
+        if images and rt_pub.get("ready") and not vision_enabled:
+            raise HTTPException(
+                status_code=400,
+                detail="当前运行时处于纯文本模式（未启用多模态视觉投影 mmproj），无法发送图片。请在「算力与部署」页勾选视觉投影并重新部署，或移除图片附件。",
+            )
 
         doc_ctx_text = ""
         doc_extra_images: List[str] = []
         if doc_ids and doc_mgr is not None:
-            doc_ctx_text, doc_extra_images = doc_mgr.build_chat_doc_context(doc_ids, user_query=text)
+            doc_ctx_text, doc_extra_images = await asyncio.to_thread(
+                doc_mgr.build_chat_doc_context,
+                doc_ids,
+                user_query=text,
+            )
 
         all_images = [str(u).strip() for u in images[:8] if str(u).strip()]
-        for du in doc_extra_images:
-            if du and len(all_images) < 8:
-                all_images.append(du)
+        if vision_enabled:
+            for du in doc_extra_images:
+                if du and len(all_images) < 8:
+                    all_images.append(du)
 
         doc_names = doc_mgr.get_doc_names(doc_ids) if (doc_ids and doc_mgr is not None) else []
-        if doc_names:
+        if explicit_doc_ids_field and doc_names:
             doc_tag = f"[已附加 {len(doc_names)} 份云端文档：{'、'.join(doc_names)}]\n"
-        elif doc_ids:
+        elif explicit_doc_ids_field and doc_ids:
             doc_tag = f"[已附加 {len(doc_ids)} 份云端文档]\n"
         else:
             doc_tag = ""
@@ -555,7 +617,20 @@ def create_studio_router(
         if sys_p:
             messages_to_send.append({"role": "system", "content": sys_p})
         for m in (chat.get("messages") or []):
-            messages_to_send.append({"role": m["role"], "content": m["content"]})
+            mc = m["content"]
+            if (not vision_enabled) and isinstance(mc, list):
+                txt_parts: List[str] = []
+                had_img = False
+                for part in mc:
+                    if isinstance(part, dict):
+                        if part.get("type") == "text" and part.get("text"):
+                            txt_parts.append(str(part["text"]))
+                        elif part.get("type") == "image_url":
+                            had_img = True
+                if had_img:
+                    txt_parts.append("[历史图片已省略：当前运行时为纯文本模式]")
+                mc = "\n".join(txt_parts).strip()
+            messages_to_send.append({"role": m["role"], "content": mc})
         messages_to_send.append({"role": "user", "content": outgoing_user_content})
 
         oai_req = {
@@ -733,7 +808,7 @@ def create_studio_router(
         if len(raw) > max_bytes:
             raise HTTPException(status_code=413, detail=f"文档超过大小上限 ({cfg.get('max_upload_mb', 128)} MB)")
         try:
-            return doc_mgr.upload_file_to_drive(raw, file.filename or "document.txt")
+            return await asyncio.to_thread(doc_mgr.upload_file_to_drive, raw, file.filename or "document.txt")
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -759,7 +834,12 @@ def create_studio_router(
         if len(raw) > max_bytes:
             raise HTTPException(status_code=413, detail=f"文档超过大小上限 ({cfg.get('max_upload_mb', 128)} MB)")
         try:
-            return doc_mgr.ingest_local_upload(raw, file.filename or "document.txt", save_to_drive=save_to_drive)
+            return await asyncio.to_thread(
+                doc_mgr.ingest_local_upload,
+                raw,
+                file.filename or "document.txt",
+                save_to_drive=save_to_drive,
+            )
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
