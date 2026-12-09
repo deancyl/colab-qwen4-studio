@@ -72,9 +72,14 @@ def write_status(stage, message, **extra):
         "message": message,
         "updated_at": time.time(),
         "pid": os.getpid(),
+        "llama_tag": str(CFG.get("llama_tag") or "b13090"),
         "quant": CFG.get("quant", "UD-IQ2_XXS"),
         "ctx_size": int(CFG.get("ctx_size", 8192)),
         "enable_vision": bool(CFG.get("enable_vision", False)),
+        "mtp_draft_max": int(CFG.get("mtp_draft_max", 3 if CFG.get("is_qwen4", True) else 0)),
+        "kv_cache_type": str(CFG.get("kv_cache_type") or "q8_0"),
+        "sampling_profile": str(CFG.get("sampling_profile") or "chat"),
+        "cache_ram_mb": int(CFG.get("cache_ram_mb") or 4096),
         "port": int(CFG.get("llama_port", 8081)),
         "model_alias": CFG.get("model_alias", "qwen4-35b-a3b"),
         **_gpu_ram_stats(),
@@ -100,7 +105,7 @@ def main():
             write_status("failed", "未检测到 NVIDIA GPU，请勿在纯 CPU/TPU 节点部署 Qwen4-35B-A3B。", error="NO_GPU")
             return 1
 
-        llama_tag = str(CFG.get("llama_tag") or "b13075")
+        llama_tag = str(CFG.get("llama_tag") or "b13090")
         model_repo = str(CFG.get("model_repo") or "unsloth/Qwen4-35B-A3B-GGUF")
         quant = str(CFG.get("quant") or "UD-IQ2_XXS")
         download_patterns = CFG.get("download_patterns")
@@ -115,6 +120,14 @@ def main():
         enable_vision = bool(CFG.get("enable_vision", False))
         enable_tunnel = bool(CFG.get("enable_tunnel", True))
         model_alias = str(CFG.get("model_alias") or "qwen4-35b-a3b")
+        mtp_draft_max = max(0, min(int(CFG.get("mtp_draft_max", 3 if is_qwen4 else 0)), 4))
+        kv_cache_type = str(CFG.get("kv_cache_type") or "q8_0").strip().lower()
+        if kv_cache_type not in {"q8_0", "q4_0", "f16"}:
+            kv_cache_type = "q8_0"
+        sampling_profile = str(CFG.get("sampling_profile") or "chat").strip().lower()
+        if sampling_profile not in {"chat", "coding"}:
+            sampling_profile = "chat"
+        cache_ram_mb = max(0, min(int(CFG.get("cache_ram_mb") or 4096), 24576))
 
         repo_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", model_repo).strip("_") or "qwen4"
         repo_model_dir = f"{MODEL_DIR}/{repo_slug}"
@@ -196,72 +209,134 @@ def main():
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = f"{server_dir}:{cudart_dir}:" + env.get("LD_LIBRARY_PATH", "")
 
-        cmd = [
-            f"{server_dir}/llama-server",
-            "-m", model_file,
-            "--alias", model_alias,
-            "--load-mode", "mmap",
-            "--lazy-mode", "auto",
-            "--fit", "off",
-        ]
-        if is_qwen4:
-            cmd.extend(["-ot", "per_layer_token_embd=CPU"])
-        cmd.extend([
-            "-ngl", "99",
-            "-c", str(ctx_size),
-            "-np", "1",
-            "-ctk", "q8_0",
-            "-ctv", "q8_0",
-            "-fa", "on",
-            "--temp", "0.7",
-            "--top-p", "0.95",
-            "--min-p", "0.01",
-            "--presence-penalty", "1.5",
-            "--jinja",
-            "--host", "127.0.0.1",
-            "--port", str(port),
-        ])
-        if enable_vision and mmproj_file and os.path.isfile(mmproj_file):
-            cmd.extend(["--mmproj", mmproj_file])
-        if api_key:
-            cmd.extend(["--api-key", api_key])
-
-        with open(LLAMA_LOG, "w", encoding="utf-8") as llama_log_fp:
-            llama_proc = subprocess.Popen(
-                cmd,
+        help_text = ""
+        try:
+            hp = subprocess.run(
+                [f"{server_dir}/llama-server", "--help"],
                 env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=llama_log_fp,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
+                text=True,
+                errors="replace",
+                timeout=15,
             )
+            help_text = hp.stdout or ""
+        except Exception:
+            help_text = ""
 
-        ready = False
-        for sec in range(240):
-            if llama_proc.poll() is not None:
-                tail = ""
+        def _build_llama_cmd(use_mtp: bool):
+            c = [
+                f"{server_dir}/llama-server",
+                "-m", model_file,
+                "--alias", model_alias,
+                "--load-mode", "mmap",
+                "--fit", "off",
+            ]
+            if (not help_text) or ("--lazy-mode" in help_text):
+                c.extend(["--lazy-mode", "on"])
+            if is_qwen4:
+                c.extend(["-ot", "per_layer_token_embd=CPU"])
+            c.extend([
+                "-ngl", "99",
+                "-c", str(ctx_size),
+                "-np", "1",
+                "-b", "2048",
+                "-ub", "1024",
+                "-ctk", kv_cache_type,
+                "-ctv", kv_cache_type,
+                "-fa", "on",
+            ])
+            if sampling_profile == "coding":
+                c.extend([
+                    "--temp", "0.4",
+                    "--top-p", "0.9",
+                    "--min-p", "0.01",
+                    "--presence-penalty", "0.0",
+                ])
+                if (not help_text) or ("--chat-template-kwargs" in help_text):
+                    c.extend(["--chat-template-kwargs", '{"preserve_thinking": false}'])
+            else:
+                c.extend([
+                    "--temp", "0.7",
+                    "--top-p", "0.95",
+                    "--min-p", "0.01",
+                    "--presence-penalty", "1.5",
+                ])
+            if cache_ram_mb > 0 and ((not help_text) or ("--cache-ram" in help_text)):
+                c.extend(["--cache-ram", str(cache_ram_mb)])
+            if (not help_text) or ("--checkpoint-min-step" in help_text):
+                c.extend(["--checkpoint-min-step", "4096"])
+            if (not help_text) or ("--swa-full" in help_text):
+                c.append("--swa-full")
+            if use_mtp and is_qwen4 and mtp_draft_max > 0 and ((not help_text) or ("--spec-type" in help_text)):
+                c.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", str(mtp_draft_max)])
+            c.extend([
+                "--jinja",
+                "--host", "127.0.0.1",
+                "--port", str(port),
+            ])
+            if enable_vision and mmproj_file and os.path.isfile(mmproj_file):
+                c.extend(["--mmproj", mmproj_file])
+            if api_key:
+                c.extend(["--api-key", api_key])
+            return c
+
+        def _launch_and_wait(use_mtp: bool):
+            cmd = _build_llama_cmd(use_mtp)
+            with open(LLAMA_LOG, "w", encoding="utf-8") as llama_log_fp:
+                proc = subprocess.Popen(
+                    cmd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=llama_log_fp,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            for sec in range(240):
+                if proc.poll() is not None:
+                    tail = ""
+                    try:
+                        with open(LLAMA_LOG, "r", encoding="utf-8", errors="replace") as lf:
+                            tail = lf.read()[-1400:]
+                    except Exception:
+                        pass
+                    return None, proc.returncode, tail
                 try:
-                    with open(LLAMA_LOG, "r", encoding="utf-8", errors="replace") as lf:
-                        tail = lf.read()[-1200:]
+                    req = urllib.request.Request(f"http://127.0.0.1:{port}/health")
+                    if api_key:
+                        req.add_header("Authorization", f"Bearer {api_key}")
+                    with urllib.request.urlopen(req, timeout=2) as resp:
+                        if resp.status == 200 and json.loads(resp.read().decode()).get("status") == "ok":
+                            return proc, 0, ""
                 except Exception:
                     pass
-                raise RuntimeError(f"llama-server 提前退出 (code={llama_proc.returncode}): {tail}")
-            try:
-                req = urllib.request.Request(f"http://127.0.0.1:{port}/health")
-                if api_key:
-                    req.add_header("Authorization", f"Bearer {api_key}")
-                with urllib.request.urlopen(req, timeout=2) as resp:
-                    if resp.status == 200 and json.loads(resp.read().decode()).get("status") == "ok":
-                        ready = True
-                        break
-            except Exception:
-                pass
-            if sec % 10 == 0:
-                write_status("loading_model", f"正在加载权重至显存与 mmap（已等待 {sec}s）...", llama_pid=llama_proc.pid)
-            time.sleep(1)
+                if sec % 10 == 0:
+                    mtp_tag = f"MTP n={mtp_draft_max}" if use_mtp else "标准解码"
+                    write_status(
+                        "loading_model",
+                        f"正在加载权重至显存与 mmap（{mtp_tag} · KV={kv_cache_type} · 已等待 {sec}s）...",
+                        llama_pid=proc.pid,
+                        mtp_enabled=use_mtp,
+                    )
+                time.sleep(1)
+            return None, -1, "等待 llama-server /health 超时（240s）"
 
-        if not ready:
-            raise RuntimeError("等待 llama-server /health 超时（240s）")
+        want_mtp = bool(is_qwen4 and mtp_draft_max > 0)
+        mtp_enabled = want_mtp
+        mtp_fallback_warn = ""
+        llama_proc, exit_code, err_tail = _launch_and_wait(want_mtp)
+        if llama_proc is None and want_mtp:
+            low_err = (err_tail or "").lower()
+            if any(k in low_err for k in ("mtp", "spec-type", "spec_type", "draft", "speculative", "blk.40", "unknown argument")):
+                mtp_fallback_warn = "当前 GGUF 未包含兼容 MTP 预测层，已自动降级为标准解码启动"
+                mtp_enabled = False
+                write_status("starting_server", f"{mtp_fallback_warn}...", mtp_enabled=False, mtp_fallback_warning=mtp_fallback_warn)
+                subprocess.run(["pkill", "-x", "llama-server"], stderr=subprocess.DEVNULL)
+                time.sleep(1)
+                llama_proc, exit_code, err_tail = _launch_and_wait(False)
+
+        if llama_proc is None:
+            raise RuntimeError(f"llama-server 启动失败 (code={exit_code}): {err_tail}")
 
         write_status("warming_up", "模型已载入，正在执行 1-token 内存热身（大幅加速首次对话）...", llama_pid=llama_proc.pid)
         try:
@@ -355,6 +430,8 @@ def main():
             tunnel_url=tunnel_url,
             transport=transport,
             tunnel_warning=tunnel_warn,
+            mtp_enabled=mtp_enabled,
+            mtp_fallback_warning=mtp_fallback_warn,
         )
         return 0
     except Exception as exc:

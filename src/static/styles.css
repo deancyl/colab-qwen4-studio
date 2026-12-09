@@ -359,6 +359,10 @@ body {
 .model-repo-row { display: flex; gap: 8px; align-items: center; }
 .model-repo-row .input-ctrl { flex: 1; }
 .suggest-repo-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.preset-strip {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  margin-bottom: 12px;
+}
 
 .drive-dialog { max-width: 720px; width: 92vw; }
 .drive-modal-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }

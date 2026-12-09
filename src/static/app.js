@@ -1064,12 +1064,17 @@
 
     const meta = $("#telemetry-meta");
     meta.replaceChildren();
+    const mtpLabel = rt.mtp_enabled
+      ? `MTP n=${rt.mtp_draft_max || 3} (提速中)`
+      : (Number(rt.mtp_draft_max || 0) > 0 ? `计划 MTP n=${rt.mtp_draft_max}` : "标准解码");
     const pairs = [
       ["运行模式", rt.mode || "-"],
       ["传输通道", rt.transport || "-"],
       ["账号 / 端点", rt.account || rt.base_url || "-"],
       ["模型别名", rt.model || "qwen4-35b-a3b"],
-      ["多模态视觉", rt.enable_vision ? "已启用" : "仅文本"],
+      ["引擎 / 加速", `${rt.llama_tag || "b13090"} · ${mtpLabel}`],
+      ["上下文 / KV", `${rt.ctx_size || 8192} · ${rt.kv_cache_type || "q8_0"}`],
+      ["采样 / 视觉", `${rt.sampling_profile === "coding" ? "编码 Agent" : "通用对话"} · ${rt.enable_vision ? "含视觉" : "纯文本"}`],
       ["Pro 自动止费", rt.pro_auto_stop_remaining_sec != null ? `${Math.ceil(rt.pro_auto_stop_remaining_sec / 60)} 分钟后` : "不适用"],
     ];
     for (const [k, v] of pairs) {
@@ -1740,26 +1745,36 @@
     const oai = state.config.openai_base_url;
     const oll = state.config.ollama_base_url;
     const key = state.config.gateway_api_key || "not-needed";
+    const curCtx = Number(state.runtime?.ctx_size || (state.runtimeMode === "pro" ? 65536 : 32768));
     $("#gw-openai-url").textContent = oai;
+    if ($("#gw-anthropic-url")) $("#gw-anthropic-url").textContent = oll;
     $("#gw-ollama-url").textContent = oll;
     $("#gw-api-key").value = state.config.gateway_api_key || "";
 
     const snippets = [
       {
-        title: "Python OpenAI SDK（对话 & Agent）",
-        code: `from openai import OpenAI\n\nclient = OpenAI(base_url="${oai}", api_key="${key}")\nresp = client.chat.completions.create(\n    model="qwen4-35b-a3b",  # 改为 qwen4-35b-a3b-agent 可直接触发工具 Agent\n    messages=[{"role": "user", "content": "用三句话介绍 Qwen4-35B-A3B"}],\n)\nprint(resp.choices[0].message.content)`,
+        title: "Codex CLI / Desktop (~/.codex/config.toml · 原生 Responses API)",
+        code: `# 重要：请务必填写纯推理模型 qwen4-35b-a3b（勿选 -agent，避免双 Agent 冲突）\nmodel = "qwen4-35b-a3b"\nmodel_provider = "colab_qwen4"\n\n[model_providers.colab_qwen4]\nname = "Colab Qwen4 Studio"\nbase_url = "${oai}"\nwire_api = "responses"\nenv_key = "COLAB_QWEN4_API_KEY"  # 如本机免密可随便设非空环境变量，如 not-needed`,
       },
       {
-        title: "cURL (OpenAI 兼容流式)",
-        code: `curl ${oai}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${key}" \\\n  -d '{"model":"qwen4-35b-a3b","stream":true,"messages":[{"role":"user","content":"你好"}]}'`,
+        title: "OpenCode (~/.config/opencode/opencode.json)",
+        code: `{\n  "$schema": "https://opencode.ai/config.json",\n  "provider": {\n    "colab_qwen4": {\n      "npm": "@ai-sdk/openai-compatible",\n      "name": "Colab Qwen4 Studio",\n      "options": {\n        "baseURL": "${oai}",\n        "apiKey": "${key}"\n      },\n      "models": {\n        "qwen4-35b-a3b": {\n          "name": "Qwen4-35B-A3B (Colab)",\n          "limit": { "context": ${curCtx}, "output": 8192 }\n        }\n      }\n    }\n  }\n}`,
       },
       {
-        title: "Ollama 原生 API（兼容 Open WebUI / Continue）",
-        code: `# 探测模型列表\ncurl ${oll}/api/tags\n\n# Ollama Chat 调用\ncurl ${oll}/api/chat -d '{"model":"qwen4-35b-a3b:latest","stream":false,"messages":[{"role":"user","content":"你好"}]}'`,
+        title: "Claude Code（PowerShell / Bash 原生 /v1/messages）",
+        code: `# Windows PowerShell:\n$env:ANTHROPIC_BASE_URL="${oll}"\n$env:ANTHROPIC_API_KEY="${key}"\n$env:ANTHROPIC_MODEL="qwen4-35b-a3b"\n$env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"\n$env:CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS="1"\nclaude\n\n# Linux / macOS / Git Bash:\nexport ANTHROPIC_BASE_URL="${oll}"\nexport ANTHROPIC_API_KEY="${key}"\nexport ANTHROPIC_MODEL="qwen4-35b-a3b"\nexport CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"\nexport CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS="1"\nclaude`,
       },
       {
-        title: "Cline / Roo Code / Cherry Studio 填入参数",
-        code: `Provider / API 类型 : OpenAI Compatible (或 Ollama)\nOpenAI Base URL    : ${oai}\nOllama Base URL    : ${oll}\nAPI Key            : ${key}\n普通模型 ID        : qwen4-35b-a3b\n内置 Agent 模型 ID : qwen4-35b-a3b-agent`,
+        title: "Python OpenAI SDK（对话 & 内置 Agent）",
+        code: `from openai import OpenAI\n\nclient = OpenAI(base_url="${oai}", api_key="${key}")\nresp = client.chat.completions.create(\n    model="qwen4-35b-a3b",  # 无 tools 时改 qwen4-35b-a3b-agent 可直接触发内置 ReAct\n    messages=[{"role": "user", "content": "用三句话介绍 Qwen4-35B-A3B"}],\n)\nprint(resp.choices[0].message.content)`,
+      },
+      {
+        title: "cURL (OpenAI / Responses / Anthropic 速测)",
+        code: `# OpenAI Chat Completions\ncurl ${oai}/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer ${key}" \\\n  -d '{"model":"qwen4-35b-a3b","stream":true,"messages":[{"role":"user","content":"你好"}]}'\n\n# OpenAI Responses (Codex)\ncurl ${oai}/responses -H "Content-Type: application/json" -H "Authorization: Bearer ${key}" \\\n  -d '{"model":"qwen4-35b-a3b","input":"你好"}'`,
+      },
+      {
+        title: "Ollama / Cline / Cherry Studio 填入参数",
+        code: `OpenAI Base URL    : ${oai}\nAnthropic Base URL : ${oll}\nOllama Base URL    : ${oll}\nAPI Key            : ${key}\n编码/通用模型 ID   : qwen4-35b-a3b\n内置文档 Agent ID  : qwen4-35b-a3b-agent`,
       },
     ];
 
@@ -2093,6 +2108,9 @@
           }
         }
         const repoVal = ($("#deploy-model-repo")?.value || "").trim();
+        const samplingVal = $("#deploy-sampling")?.value || "chat";
+        const mtpVal = Number($("#deploy-mtp")?.value ?? 3);
+        const kvVal = $("#deploy-kv-cache")?.value || "q8_0";
         const deployBody = {
           mode: state.runtimeMode,
           accounts: selected,
@@ -2104,6 +2122,10 @@
           high_mem: $("#deploy-high-mem").checked,
           enable_vision: $("#deploy-vision").checked,
           enable_tunnel: $("#deploy-tunnel").checked,
+          coding_mode: samplingVal === "coding",
+          mtp_draft_max: Number.isFinite(mtpVal) ? mtpVal : 3,
+          kv_cache_type: kvVal,
+          sampling_profile: samplingVal,
           pro_idle_stop_minutes: Number($("#deploy-pro-idle").value || 30),
           force_replace: needsReplace,
         };
@@ -2126,6 +2148,25 @@
         deployBtn.disabled = false;
       }
     });
+    $("#btn-preset-coding")?.addEventListener("click", () => {
+      const isPro = state.runtimeMode === "pro";
+      $("#deploy-vision").checked = false;
+      $("#deploy-ctx").value = isPro ? "65536" : "32768";
+      if ($("#deploy-mtp")) $("#deploy-mtp").value = "3";
+      if ($("#deploy-kv-cache")) $("#deploy-kv-cache").value = isPro ? "q8_0" : "q4_0";
+      if ($("#deploy-sampling")) $("#deploy-sampling").value = "coding";
+      toast(`已套用编码 Agent 极速预设：关视觉省 ~1GB 显存 · ${isPro ? "64K" : "32K"} 上下文 · MTP n=3 · penalty=0`);
+    });
+    $("#btn-preset-chat")?.addEventListener("click", () => {
+      const isPro = state.runtimeMode === "pro";
+      $("#deploy-vision").checked = isPro;
+      $("#deploy-ctx").value = isPro ? "16384" : "8192";
+      if ($("#deploy-mtp")) $("#deploy-mtp").value = "3";
+      if ($("#deploy-kv-cache")) $("#deploy-kv-cache").value = "q8_0";
+      if ($("#deploy-sampling")) $("#deploy-sampling").value = "chat";
+      toast("已恢复通用对话预设（保留 MTP n=3 提速）");
+    });
+
     $("#btn-stop-runtime").addEventListener("click", async () => {
       const ok = await confirmAction("停止并释放算力", "确定停止当前 Qwen4 服务并释放对应 Colab 节点？");
       if (!ok) return;

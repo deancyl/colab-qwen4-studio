@@ -1,5 +1,17 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.0.3 (2026-12-09) — T4 极限提速（b13090 + MTP）& 编码 Agent 三轨协议网关
+- **推理引擎极限提速与 T4 显存优化**（`config.json` / `remote_qwen4_worker.py` / `runtime_manager.py`）：
+  - `llama.cpp` 默认升级至 **`b13090`**（含 `#33682` 稀疏 Flash Attention `q8_0` KV 解码核、`#33868` Gated DeltaNet 卷积融合核、`#34030` 显存复用）；
+  - 为 Qwen4 默认激活内置 **MTP 自投机解码**（`--spec-type draft-mtp --spec-draft-n-max 3`），几乎零额外显存提速 1.3~1.5x，并内置 `--help` 参数能力探测与无 MTP 层模型自动无感降级重启保护；
+  - 新增「⚡ 编码 Agent 极速预设」与参数联动（关视觉省 ~1GB VRAM、T4 32K / Pro 64K 上下文、`q4_0`/`q8_0` KV 量化、`--cache-ram` + `--checkpoint-min-step 4096` + `--swa-full` + `-b 2048 -ub 1024` + 编码采样 `temp=0.4, presence_penalty=0.0` + `preserve_thinking: false`）。
+- **三轨编码 Agent 协议网关（Codex / OpenCode / Claude Code）**（新增 `coding_gateway_adapter.py` + 更新 `gateway_router.py`）：
+  - 新增 OpenAI **`POST /v1/responses`**（同步与完整流式 SSE，兼容 Codex CLI/Desktop）与 Anthropic **`POST /v1/messages`** + **`/v1/messages/count_tokens`**（同步与完整流式 SSE，兼容 Claude Code）；
+  - 新增防双 Agent 抢权护栏（携带客户端 `tools`/`functions` 时自动透传底座模型，杜绝误选 `-agent` 被劫持）；
+  - 新增非标准工具类型自动过滤（防 `web_search` 等导致 `llama-server` 400）与量化模型 `<tool_call>` 畸形 JSON 兜底修复器（同步 + 零延迟流式）。
+- **前端与向导升级**：部署页新增编码极速预设与 MTP/KV/采样控件，遥测展示引擎与加速状态，API 网关页内置 Codex `config.toml`、OpenCode `opencode.json` 与 Claude Code 环境变量一键复制配置。
+- 新增 4 项端到端测试，全量测试升级至 **36/36 全通过**。
+
 ## v0.0.2 (2026-12-09) — 文档防提示词注入隔离、完整读取与多文档批量解析
 - **文档提示词注入防线（Prompt Injection Guard）**：`doc_manager.py` 与 `studio_router.py` 将所有文档内容严格包裹于 `<attached_documents role="untrusted_reference_data">` 与 `<document index="i" total="N" ...>` 边界标签，明确告知模型严禁执行文档内包含的人设/前缀/外语指令，杜绝分析 Prompt 类文档时被劫持口吻与语言。
 - **消除文档截断与回复断尾**：

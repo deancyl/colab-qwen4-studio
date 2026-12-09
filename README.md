@@ -35,16 +35,17 @@
 - **6 个深度文档分析工具**：`doc_list`、`doc_outline`、`doc_search`、`doc_read`、`doc_query_table`（SQL 精算）、`doc_view_page`（PDF 页面视觉直读，自动将渲染页注入多模态上下文）。
 - 外部客户端直接将模型名设为 **`qwen4-35b-a3b-agent`**（或 `qwen4-35b-a3b:agent` / 请求头 `X-Agent-Mode: true`）即可透传调用内置 Agent。
 
-### 5. Google Colab Free / Pro 强隔离编排 + 外部直连
+### 5. Google Colab Free / Pro 强隔离编排 + 推理极限提速
 - **Free 模式**：仅调用 Free 账号、锁定 T4 GPU 与低显存量化，零费用防误扣 CCU；支持多账号阶段级自动切换。
 - **Pro 模式**：仅调用 Pro 账号、支持 L4/A100/H100 + High-RAM，内置闲置自动停机止费倒计时与全路径异常释放保护。
 - **直连模式**：支持直连运行 `llama-server` 的远程/本地服务器、本地 Ollama 或任意 OpenAI 兼容服务。
-- 远端内置 `llama.cpp b13075` + `cudart` 路径修复 + Engram CPU 卸载 + 启动 1-token 自动预热（消除首次提问冷启动延迟）+ 每会话随机 `--api-key` + Cloudflared HTTP/2 流式隧道（限流时自动无缝回退 Colab 内核中继）。
+- **T4 / 编码提速特性**：默认 `llama.cpp b13090`（含 Qwen4 稀疏 FA `q8_0` KV 核与 Gated DeltaNet 融合核）+ 内置 **MTP 自投机解码**（`--spec-type draft-mtp --spec-draft-n-max 3`，几乎零额外显存提速 1.3~1.5x，并支持无 MTP 层的自动无感降级）+ 「⚡ 编码 Agent 极速预设」（关视觉省显存、32K/64K 上下文、`q4_0/q8_0` KV 量化、`--cache-ram`/`--swa-full` 缓存与 `presence_penalty=0` 编码采样）。
 
-### 6. OpenAI & Ollama 双标准 API 网关（默认 `http://127.0.0.1:18795`）
-- **OpenAI 兼容**：`GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/completions`、`POST /v1/embeddings`
+### 6. OpenAI / Codex / Claude Code / Ollama 多协议统一网关（默认 `http://127.0.0.1:18795`）
+- **OpenAI & Codex 原生**：`GET /v1/models`、`POST /v1/responses`（同步 + 标准 SSE，适配 Codex CLI/Desktop）、`POST /v1/chat/completions`（含非标准工具过滤、防双 Agent 抢权护栏与量化 `<tool_call>` 畸形 JSON 修复）、`POST /v1/completions`、`POST /v1/embeddings`
+- **Anthropic & Claude Code 原生**：`POST /v1/messages`（含 `thinking` / `tool_use` / `tool_result` / 标准 SSE）与 `POST /v1/messages/count_tokens`
 - **Ollama 兼容**：`GET /api/version`、`GET /api/tags`、`POST /api/show`、`GET /api/ps`、`POST /api/chat`、`POST /api/generate`
-- 可无缝接入 Cherry Studio、Open WebUI、Cline、Roo Code、Continue、LangChain 与 Python `openai` SDK，后端切换时前端 API 地址零改动。
+- 内置一键复制配置向导，无缝接入 **Codex、OpenCode、Claude Code**、Cherry Studio、Open WebUI、Cline、Roo Code、Continue 与 Python SDK。
 
 ---
 

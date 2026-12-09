@@ -1896,5 +1896,385 @@ class TestModelsDriveAndDocEngine(unittest.TestCase):
             self.assertIn('id="chat-max-tokens" type="number" min="128" max="16384" step="128" value="4096"', html_txt)
 
 
+class TestCodingAgentsAndSpeedOptimizations(unittest.TestCase):
+    """TDD coverage for b13090 + MTP + coding deploy preset + Responses/Anthropic APIs + anti-hijack + tool-call repair."""
+
+    def test_remote_worker_b13090_mtp_coding_flags_and_deploy_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = json.loads((TOOL_ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg.get("llama_tag"), "b13090")
+
+            rm = RuntimeManager(adapter=FakeAdapter(), data_dir=tmp, cfg=cfg)
+            plan = rm.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free-1"],
+                    "coding_mode": True,
+                },
+                accounts=[{"account": "free-1", "tier": "free"}],
+            )
+            self.assertEqual(plan["sampling_profile"], "coding")
+            self.assertEqual(plan["mtp_draft_max"], 3)
+            self.assertFalse(plan["enable_vision"])
+            self.assertEqual(plan["ctx_size"], 32768)
+            self.assertEqual(plan["kv_cache_type"], "q4_0")
+            self.assertEqual(plan["cache_ram_mb"], 4096)
+
+            script = build_remote_worker_script({
+                "llama_tag": "b13090",
+                "quant": "GSQ-RCO-IQ2_S",
+                "ctx_size": 32768,
+                "enable_vision": False,
+                "is_qwen4": True,
+                "mtp_draft_max": 3,
+                "kv_cache_type": "q4_0",
+                "sampling_profile": "coding",
+                "cache_ram_mb": 4096,
+                "api_key": "sec",
+            })
+            ast.parse(script)
+            self.assertIn("--spec-type", script)
+            self.assertIn("draft-mtp", script)
+            self.assertIn("--spec-draft-n-max", script)
+            self.assertIn("--cache-ram", script)
+            self.assertIn("--swa-full", script)
+            self.assertIn("--checkpoint-min-step", script)
+            self.assertIn("preserve_thinking", script)
+            self.assertIn("--help", script)
+
+    def test_anti_dual_agent_hijack_and_tool_call_fallback_repair(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+
+            # 1. Request targeting qwen4-35b-a3b-agent WITH client tools must NOT be hijacked into server ReAct Agent
+            orig_chat = fake_up.chat_completion
+
+            def _fake_leaked_tool_chat(payload: Dict[str, Any]) -> Dict[str, Any]:
+                fake_up.captured_requests.append(payload)
+                return {
+                    "id": "chatcmpl-leak",
+                    "object": "chat.completion",
+                    "created": 123,
+                    "model": "qwen4-35b-a3b",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": '先读取文件。\n<tool_call>{"name": "read_file", "arguments": {"path": "main.py",}}</tool_call>',
+                        },
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 15, "total_tokens": 35},
+                }
+
+            fake_up.chat_completion = _fake_leaked_tool_chat  # type: ignore[method-assign]
+            try:
+                resp = client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "qwen4-35b-a3b-agent",
+                        "stream": False,
+                        "messages": [{"role": "user", "content": "读取 main.py"}],
+                        "tools": [
+                            {"type": "web_search"},
+                            {
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "description": "Read a workspace file",
+                                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                                },
+                            },
+                        ],
+                    },
+                )
+                self.assertEqual(resp.status_code, 200, resp.text)
+                body = resp.json()
+                # Must NOT have agent_steps (not hijacked by server ReAct)
+                self.assertNotIn("agent_steps", body)
+                # Non-function tool (web_search) must have been stripped before reaching llama-server
+                sent_tools = fake_up.captured_requests[-1].get("tools") or []
+                self.assertEqual(len(sent_tools), 1)
+                self.assertEqual(sent_tools[0]["type"], "function")
+                # Leaked <tool_call> with trailing comma must be repaired into standard tool_calls
+                choice = body["choices"][0]
+                self.assertEqual(choice["finish_reason"], "tool_calls")
+                tcs = choice["message"]["tool_calls"]
+                self.assertEqual(len(tcs), 1)
+                self.assertEqual(tcs[0]["function"]["name"], "read_file")
+                self.assertEqual(json.loads(tcs[0]["function"]["arguments"]), {"path": "main.py"})
+            finally:
+                fake_up.chat_completion = orig_chat  # type: ignore[method-assign]
+
+    def test_openai_responses_api_sync_and_stream_for_codex(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+
+            orig_chat = fake_up.chat_completion
+            orig_stream = fake_up.stream_chat_completion
+
+            def _fake_tool_sync(payload: Dict[str, Any]) -> Dict[str, Any]:
+                fake_up.captured_requests.append(payload)
+                return {
+                    "id": "chatcmpl-r1",
+                    "object": "chat.completion",
+                    "created": 100,
+                    "model": "qwen4-35b-a3b",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "正在执行命令",
+                            "tool_calls": [{
+                                "id": "call_shell_1",
+                                "type": "function",
+                                "function": {"name": "exec_command", "arguments": '{"cmd": "pytest"}'},
+                            }],
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+                }
+
+            def _fake_tool_stream(payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+                fake_up.captured_requests.append(payload)
+                yield {"choices": [{"delta": {"role": "assistant", "content": "准备"}, "finish_reason": None}]}
+                yield {"choices": [{"delta": {"content": "执行"}, "finish_reason": None}]}
+                yield {
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_codex_9",
+                                "type": "function",
+                                "function": {"name": "exec_command", "arguments": '{"cmd":'},
+                            }]
+                        },
+                        "finish_reason": None,
+                    }]
+                }
+                yield {
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": {"arguments": ' "ls"}'},
+                            }]
+                        },
+                        "finish_reason": None,
+                    }]
+                }
+                yield {
+                    "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 12, "total_tokens": 52},
+                }
+
+            fake_up.chat_completion = _fake_tool_sync  # type: ignore[method-assign]
+            fake_up.stream_chat_completion = _fake_tool_stream  # type: ignore[method-assign]
+            try:
+                # 1. Sync /v1/responses with Codex flat function tool + web_search + function_call_output history
+                req_body = {
+                    "model": "qwen4-35b-a3b",
+                    "instructions": "You are Codex.",
+                    "input": [
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "跑一下测试"}]},
+                        {"type": "function_call", "call_id": "call_old", "name": "exec_command", "arguments": '{"cmd":"pwd"}'},
+                        {"type": "function_call_output", "call_id": "call_old", "output": "/workspace"},
+                    ],
+                    "tools": [
+                        {"type": "web_search"},
+                        {
+                            "type": "function",
+                            "name": "exec_command",
+                            "description": "Run shell command",
+                            "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                        },
+                    ],
+                    "stream": False,
+                }
+                r_sync = client.post("/v1/responses", json=req_body)
+                self.assertEqual(r_sync.status_code, 200, r_sync.text)
+                data = r_sync.json()
+                self.assertEqual(data["object"], "response")
+                self.assertEqual(data["status"], "completed")
+                types = [item["type"] for item in data["output"]]
+                self.assertIn("message", types)
+                self.assertIn("function_call", types)
+                fc = [item for item in data["output"] if item["type"] == "function_call"][0]
+                self.assertEqual(fc["name"], "exec_command")
+                self.assertEqual(fc["call_id"], "call_shell_1")
+                self.assertEqual(len(fake_up.captured_requests[-1]["tools"]), 1)
+
+                # 2. Stream /v1/responses
+                req_body["stream"] = True
+                r_str = client.post("/v1/responses", json=req_body)
+                self.assertEqual(r_str.status_code, 200)
+                self.assertIn("event: response.created", r_str.text)
+                self.assertIn("event: response.output_text.delta", r_str.text)
+                self.assertIn("event: response.function_call_arguments.delta", r_str.text)
+                self.assertIn("event: response.completed", r_str.text)
+            finally:
+                fake_up.chat_completion = orig_chat  # type: ignore[method-assign]
+                fake_up.stream_chat_completion = orig_stream  # type: ignore[method-assign]
+
+    def test_anthropic_messages_api_sync_stream_and_count_tokens_for_claude_code(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+
+            orig_chat = fake_up.chat_completion
+            orig_stream = fake_up.stream_chat_completion
+
+            def _fake_claude_sync(payload: Dict[str, Any]) -> Dict[str, Any]:
+                fake_up.captured_requests.append(payload)
+                return {
+                    "id": "chatcmpl-cc1",
+                    "object": "chat.completion",
+                    "created": 200,
+                    "model": "qwen4-35b-a3b",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": "先检查文件内容",
+                            "content": "我来查看 README",
+                            "tool_calls": [{
+                                "id": "toolu_01",
+                                "type": "function",
+                                "function": {"name": "Read", "arguments": '{"file_path": "README.md"}'},
+                            }],
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130},
+                }
+
+            def _fake_claude_stream(payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+                fake_up.captured_requests.append(payload)
+                yield {"choices": [{"delta": {"reasoning_content": "思考中"}, "finish_reason": None}]}
+                yield {"choices": [{"delta": {"content": "你好 Claude Code"}, "finish_reason": None}]}
+                yield {
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "toolu_stream_1",
+                                "type": "function",
+                                "function": {"name": "Bash", "arguments": '{"command":"git status"}'},
+                            }]
+                        },
+                        "finish_reason": None,
+                    }]
+                }
+                yield {
+                    "choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                    "usage": {"prompt_tokens": 80, "completion_tokens": 25, "total_tokens": 105},
+                }
+
+            fake_up.chat_completion = _fake_claude_sync  # type: ignore[method-assign]
+            fake_up.stream_chat_completion = _fake_claude_stream  # type: ignore[method-assign]
+            try:
+                anthropic_req = {
+                    "model": "qwen4-35b-a3b",
+                    "max_tokens": 4096,
+                    "system": [{"type": "text", "text": "You are Claude Code.", "cache_control": {"type": "ephemeral"}}],
+                    "messages": [
+                        {"role": "user", "content": "查看 README.md"},
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "text", "text": "好的"},
+                                {"type": "tool_use", "id": "toolu_prev", "name": "Read", "input": {"file_path": "a.txt"}},
+                            ],
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "tool_result", "tool_use_id": "toolu_prev", "content": "hello world"},
+                            ],
+                        },
+                    ],
+                    "tools": [{
+                        "name": "Read",
+                        "description": "Read a file",
+                        "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}},
+                    }],
+                    "stream": False,
+                }
+                r_sync = client.post("/v1/messages", json=anthropic_req, headers={"anthropic-version": "2023-06-01"})
+                self.assertEqual(r_sync.status_code, 200, r_sync.text)
+                ad = r_sync.json()
+                self.assertEqual(ad["type"], "message")
+                self.assertEqual(ad["stop_reason"], "tool_use")
+                block_types = [b["type"] for b in ad["content"]]
+                self.assertIn("thinking", block_types)
+                self.assertIn("text", block_types)
+                self.assertIn("tool_use", block_types)
+                tu = [b for b in ad["content"] if b["type"] == "tool_use"][0]
+                self.assertEqual(tu["name"], "Read")
+                self.assertEqual(tu["input"], {"file_path": "README.md"})
+
+                # Stream /v1/messages
+                anthropic_req["stream"] = True
+                r_str = client.post("/v1/messages", json=anthropic_req)
+                self.assertEqual(r_str.status_code, 200)
+                self.assertIn("event: message_start", r_str.text)
+                self.assertIn("event: content_block_start", r_str.text)
+                self.assertIn("thinking_delta", r_str.text)
+                self.assertIn("text_delta", r_str.text)
+                self.assertIn("input_json_delta", r_str.text)
+                self.assertIn("event: message_stop", r_str.text)
+
+                # Count tokens endpoint
+                r_cnt = client.post("/v1/messages/count_tokens", json=anthropic_req)
+                self.assertEqual(r_cnt.status_code, 200)
+                self.assertGreater(r_cnt.json()["input_tokens"], 0)
+            finally:
+                fake_up.chat_completion = orig_chat  # type: ignore[method-assign]
+                fake_up.stream_chat_completion = orig_stream  # type: ignore[method-assign]
+
+            # Frontend assets include coding preset, MTP selector, and Codex/OpenCode/Claude Code snippets
+            html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+            js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+            self.assertIn('id="btn-preset-coding"', html_txt)
+            self.assertIn('id="deploy-mtp"', html_txt)
+            self.assertIn('id="deploy-kv-cache"', html_txt)
+            self.assertIn('id="deploy-sampling"', html_txt)
+            self.assertIn('id="gw-anthropic-url"', html_txt)
+            self.assertIn('wire_api = "responses"', js_txt)
+            self.assertIn("ANTHROPIC_BASE_URL", js_txt)
+            self.assertIn("opencode.json", js_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

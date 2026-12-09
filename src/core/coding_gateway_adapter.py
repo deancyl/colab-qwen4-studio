@@ -1,0 +1,1099 @@
+"""Protocol adapters, tool-call repair, and anti-hijack helpers for coding agents.
+
+Supports:
+- OpenAI Responses API (/v1/responses) for Codex CLI / Desktop
+- Anthropic Messages API (/v1/messages & /v1/messages/count_tokens) for Claude Code
+- OpenAI Chat Completions (/v1/chat/completions) tool sanitization & <tool_call> repair for OpenCode / Cline / SDKs
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_UNSUPPORTED_TOOL_TYPES = frozenset({
+    "web_search",
+    "web_search_preview",
+    "web_search_preview_2025_03_11",
+    "image_generation",
+    "file_search",
+    "code_interpreter",
+    "computer_use",
+    "computer_use_preview",
+    "mcp",
+})
+
+
+def has_client_tools(payload: Dict[str, Any]) -> bool:
+    """Return True if the external caller supplied its own tools/functions schema."""
+    if not isinstance(payload, dict):
+        return False
+    tools = payload.get("tools")
+    if isinstance(tools, list) and len(tools) > 0:
+        return True
+    funcs = payload.get("functions")
+    if isinstance(funcs, list) and len(funcs) > 0:
+        return True
+    return False
+
+
+def _normalize_single_tool(tool: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(tool, dict):
+        return None
+    ttype = str(tool.get("type") or "function").strip().lower()
+    if ttype in _UNSUPPORTED_TOOL_TYPES:
+        return None
+    if ttype != "function":
+        # Some coding clients pass custom/local_shell tools with name + parameters/input_schema
+        if tool.get("name") and (isinstance(tool.get("parameters"), dict) or isinstance(tool.get("input_schema"), dict)):
+            return {
+                "type": "function",
+                "function": {
+                    "name": str(tool["name"]).strip(),
+                    "description": str(tool.get("description") or ""),
+                    "parameters": tool.get("parameters") or tool.get("input_schema") or {"type": "object", "properties": {}},
+                },
+            }
+        return None
+
+    fn = tool.get("function")
+    if isinstance(fn, dict) and str(fn.get("name") or "").strip():
+        out_fn: Dict[str, Any] = {"name": str(fn["name"]).strip()}
+        if fn.get("description") is not None:
+            out_fn["description"] = str(fn["description"])
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}}
+        out_fn["parameters"] = params
+        if "strict" in fn and isinstance(fn["strict"], bool):
+            out_fn["strict"] = fn["strict"]
+        return {"type": "function", "function": out_fn}
+
+    # Codex Responses API flat function tool: {"type": "function", "name": "...", "parameters": {...}}
+    flat_name = str(tool.get("name") or "").strip()
+    if flat_name:
+        out_fn = {
+            "name": flat_name,
+            "description": str(tool.get("description") or ""),
+            "parameters": tool.get("parameters") if isinstance(tool.get("parameters"), dict) else {"type": "object", "properties": {}},
+        }
+        if isinstance(tool.get("strict"), bool):
+            out_fn["strict"] = tool["strict"]
+        return {"type": "function", "function": out_fn}
+    return None
+
+
+def sanitize_openai_tools_and_payload(
+    payload: Dict[str, Any],
+    *,
+    strip_history_thinking: bool = False,
+) -> Dict[str, Any]:
+    """Normalize tool schemas, drop non-function tools that make llama-server 400, and keep prefix hygiene."""
+    cleaned = dict(payload)
+
+    raw_tools = cleaned.get("tools")
+    if isinstance(raw_tools, list):
+        norm_tools: List[Dict[str, Any]] = []
+        for t in raw_tools:
+            nt = _normalize_single_tool(t)
+            if nt is not None:
+                norm_tools.append(nt)
+        if norm_tools:
+            cleaned["tools"] = norm_tools
+        else:
+            cleaned.pop("tools", None)
+            cleaned.pop("tool_choice", None)
+
+    if strip_history_thinking and isinstance(cleaned.get("messages"), list):
+        new_msgs: List[Dict[str, Any]] = []
+        for m in cleaned["messages"]:
+            if not isinstance(m, dict):
+                continue
+            mc = dict(m)
+            if mc.get("role") == "assistant" and isinstance(mc.get("content"), str) and "<think>" in mc["content"]:
+                mc["content"] = _THINK_BLOCK_RE.sub("", mc["content"]).strip()
+            new_msgs.append(mc)
+        cleaned["messages"] = new_msgs
+
+    return cleaned
+
+
+# ========================= Quantized Tool-Call JSON Repair =========================
+
+def repair_json_args(raw: Any) -> Tuple[Any, str]:
+    """Parse and lightly repair tool argument JSON (trailing commas, fenced code, missing closing brace)."""
+    if isinstance(raw, dict):
+        return raw, json.dumps(raw, ensure_ascii=False)
+    s = str(raw or "").strip()
+    if not s:
+        return {}, "{}"
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"\s*```$", "", s).strip()
+
+    candidates = [s]
+    no_trailing = _TRAILING_COMMA_RE.sub(r"\1", s)
+    if no_trailing != s:
+        candidates.append(no_trailing)
+    if no_trailing.count("{") > no_trailing.count("}"):
+        candidates.append(no_trailing + "}" * (no_trailing.count("{") - no_trailing.count("}")))
+
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj, json.dumps(obj, ensure_ascii=False)
+            if isinstance(obj, list):
+                return {"items": obj}, json.dumps({"items": obj}, ensure_ascii=False)
+        except json.JSONDecodeError:
+            continue
+    return {"raw": s}, json.dumps({"raw": s}, ensure_ascii=False)
+
+
+def extract_fallback_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Extract leaked `<tool_call>{...}</tool_call>` blocks into standard OpenAI `tool_calls`."""
+    if not text or "<tool_call>" not in text.lower():
+        return text, []
+
+    extracted: List[Dict[str, Any]] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        inner = (match.group(1) or "").strip()
+        if not inner:
+            return match.group(0)
+        parsed, _ = repair_json_args(inner)
+        if not isinstance(parsed, dict):
+            return match.group(0)
+        name = str(parsed.get("name") or (parsed.get("function") or {}).get("name") or "").strip()
+        if not name:
+            return match.group(0)
+        raw_args = parsed.get("arguments")
+        if raw_args is None and isinstance(parsed.get("function"), dict):
+            raw_args = parsed["function"].get("arguments")
+        if raw_args is None:
+            raw_args = parsed.get("input") or {}
+        _, args_json = repair_json_args(raw_args)
+        extracted.append({
+            "id": f"call_{uuid.uuid4().hex[:12]}",
+            "type": "function",
+            "function": {"name": name, "arguments": args_json},
+        })
+        return ""
+
+    remaining = _TOOL_CALL_TAG_RE.sub(_collect, text).strip()
+    return remaining, extracted
+
+
+def patch_openai_chat_response(resp: Dict[str, Any], *, had_tools: bool) -> Dict[str, Any]:
+    """Normalize/repair tool_calls in a non-streaming OpenAI chat completion response."""
+    if not had_tools or not isinstance(resp, dict):
+        return resp
+    choices = resp.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return resp
+    first = choices[0]
+    if not isinstance(first, dict):
+        return resp
+    msg = first.get("message")
+    if not isinstance(msg, dict):
+        return resp
+
+    existing = msg.get("tool_calls")
+    if isinstance(existing, list) and existing:
+        repaired_list: List[Dict[str, Any]] = []
+        for idx, tc in enumerate(existing):
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            _, args_json = repair_json_args(fn.get("arguments"))
+            repaired_list.append({
+                "id": str(tc.get("id") or f"call_{idx}_{uuid.uuid4().hex[:8]}"),
+                "type": "function",
+                "function": {"name": name, "arguments": args_json},
+            })
+        if repaired_list:
+            msg["tool_calls"] = repaired_list
+        return resp
+
+    content = msg.get("content")
+    if isinstance(content, str) and "<tool_call>" in content.lower():
+        clean_txt, extracted = extract_fallback_tool_calls(content)
+        if extracted:
+            msg["content"] = clean_txt or None
+            msg["tool_calls"] = extracted
+            first["finish_reason"] = "tool_calls"
+    return resp
+
+
+def wrap_openai_stream_with_tool_repair(
+    chunks: Iterator[Dict[str, Any]],
+    *,
+    had_tools: bool,
+) -> Iterator[Dict[str, Any]]:
+    """Zero-latency pass-through for normal tokens; buffers only if `<tool_call>` tag appears."""
+    if not had_tools:
+        yield from chunks
+        return
+
+    tag_buf = ""
+    in_tag = False
+    saw_native_tool = False
+    next_tc_idx = 0
+    meta_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+    meta_created = int(time.time())
+    meta_model = "qwen4-35b-a3b"
+
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        meta_id = str(chunk.get("id") or meta_id)
+        meta_created = int(chunk.get("created") or meta_created)
+        meta_model = str(chunk.get("model") or meta_model)
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices:
+            yield chunk
+            continue
+        c0 = choices[0]
+        delta = c0.get("delta") if isinstance(c0, dict) and isinstance(c0.get("delta"), dict) else {}
+        if delta.get("tool_calls"):
+            saw_native_tool = True
+            yield chunk
+            continue
+
+        piece = delta.get("content")
+        finish = c0.get("finish_reason")
+        if isinstance(piece, str) and piece and not saw_native_tool:
+            if in_tag:
+                tag_buf += piece
+                if "</tool_call>" in tag_buf.lower():
+                    clean_txt, extracted = extract_fallback_tool_calls(tag_buf)
+                    tag_buf = ""
+                    in_tag = False
+                    if clean_txt:
+                        yield {
+                            "id": meta_id,
+                            "object": "chat.completion.chunk",
+                            "created": meta_created,
+                            "model": meta_model,
+                            "choices": [{"index": 0, "delta": {"content": clean_txt}, "finish_reason": None}],
+                        }
+                    if extracted:
+                        indexed = [{"index": next_tc_idx + i, **tc} for i, tc in enumerate(extracted)]
+                        next_tc_idx += len(extracted)
+                        yield {
+                            "id": meta_id,
+                            "object": "chat.completion.chunk",
+                            "created": meta_created,
+                            "model": meta_model,
+                            "choices": [{"index": 0, "delta": {"tool_calls": indexed}, "finish_reason": None}],
+                        }
+                continue
+
+            low = piece.lower()
+            if "<tool_call" in low:
+                pos = low.index("<tool_call")
+                prefix = piece[:pos]
+                tag_buf = piece[pos:]
+                in_tag = True
+                if prefix:
+                    out_chunk = dict(chunk)
+                    out_c0 = dict(c0)
+                    out_d = dict(delta)
+                    out_d["content"] = prefix
+                    out_c0["delta"] = out_d
+                    out_chunk["choices"] = [out_c0]
+                    yield out_chunk
+                if "</tool_call>" in tag_buf.lower():
+                    clean_txt, extracted = extract_fallback_tool_calls(tag_buf)
+                    tag_buf = ""
+                    in_tag = False
+                    if clean_txt:
+                        yield {
+                            "id": meta_id,
+                            "object": "chat.completion.chunk",
+                            "created": meta_created,
+                            "model": meta_model,
+                            "choices": [{"index": 0, "delta": {"content": clean_txt}, "finish_reason": None}],
+                        }
+                    if extracted:
+                        indexed = [{"index": next_tc_idx + i, **tc} for i, tc in enumerate(extracted)]
+                        next_tc_idx += len(extracted)
+                        yield {
+                            "id": meta_id,
+                            "object": "chat.completion.chunk",
+                            "created": meta_created,
+                            "model": meta_model,
+                            "choices": [{"index": 0, "delta": {"tool_calls": indexed}, "finish_reason": None}],
+                        }
+                continue
+
+        if finish is not None:
+            if tag_buf:
+                clean_txt, extracted = extract_fallback_tool_calls(tag_buf)
+                tag_buf = ""
+                in_tag = False
+                if clean_txt:
+                    yield {
+                        "id": meta_id,
+                        "object": "chat.completion.chunk",
+                        "created": meta_created,
+                        "model": meta_model,
+                        "choices": [{"index": 0, "delta": {"content": clean_txt}, "finish_reason": None}],
+                    }
+                if extracted:
+                    indexed = [{"index": next_tc_idx + i, **tc} for i, tc in enumerate(extracted)]
+                    next_tc_idx += len(extracted)
+                    yield {
+                        "id": meta_id,
+                        "object": "chat.completion.chunk",
+                        "created": meta_created,
+                        "model": meta_model,
+                        "choices": [{"index": 0, "delta": {"tool_calls": indexed}, "finish_reason": None}],
+                    }
+            if next_tc_idx > 0 and finish == "stop":
+                out_chunk = dict(chunk)
+                out_c0 = dict(c0)
+                out_c0["finish_reason"] = "tool_calls"
+                out_chunk["choices"] = [out_c0]
+                yield out_chunk
+                continue
+
+        yield chunk
+
+
+# ========================= OpenAI Responses API (/v1/responses) =========================
+
+def _convert_responses_content(content: Any) -> Any:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return str(content or "")
+    parts: List[Dict[str, Any]] = []
+    text_only = True
+    for item in content:
+        if isinstance(item, str):
+            parts.append({"type": "text", "text": item})
+            continue
+        if not isinstance(item, dict):
+            continue
+        itype = str(item.get("type") or "").strip()
+        if itype in {"input_text", "output_text", "text"}:
+            parts.append({"type": "text", "text": str(item.get("text") or "")})
+        elif itype == "input_image":
+            img_url = str(item.get("image_url") or "")
+            if isinstance(item.get("image_url"), dict):
+                img_url = str(item["image_url"].get("url") or "")
+            if img_url:
+                text_only = False
+                parts.append({"type": "image_url", "image_url": {"url": img_url}})
+        elif itype == "image_url":
+            text_only = False
+            parts.append(item)
+    if text_only:
+        return "\n".join(p["text"] for p in parts if p.get("text"))
+    return parts
+
+
+def responses_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Translate OpenAI Responses API request (Codex CLI/Desktop) to OpenAI Chat Completions request."""
+    messages: List[Dict[str, Any]] = []
+    instructions = str(payload.get("instructions") or "").strip()
+    if instructions:
+        messages.append({"role": "system", "content": instructions})
+
+    raw_input = payload.get("input")
+    if isinstance(raw_input, str):
+        messages.append({"role": "user", "content": raw_input})
+    elif isinstance(raw_input, list):
+        pending_tool_calls: List[Dict[str, Any]] = []
+
+        def _flush_pending_calls() -> None:
+            if pending_tool_calls:
+                messages.append({"role": "assistant", "content": None, "tool_calls": list(pending_tool_calls)})
+                pending_tool_calls.clear()
+
+        for item in raw_input:
+            if isinstance(item, str):
+                _flush_pending_calls()
+                messages.append({"role": "user", "content": item})
+                continue
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "").strip()
+            if itype == "function_call":
+                cid = str(item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:10]}")
+                name = str(item.get("name") or "").strip()
+                args = item.get("arguments")
+                args_str = args if isinstance(args, str) else json.dumps(args or {}, ensure_ascii=False)
+                if name:
+                    pending_tool_calls.append({
+                        "id": cid,
+                        "type": "function",
+                        "function": {"name": name, "arguments": args_str},
+                    })
+                continue
+            if itype == "function_call_output":
+                _flush_pending_calls()
+                cid = str(item.get("call_id") or "")
+                out_val = item.get("output")
+                out_str = out_val if isinstance(out_val, str) else json.dumps(out_val, ensure_ascii=False)
+                messages.append({"role": "tool", "tool_call_id": cid, "content": out_str})
+                continue
+            if itype == "reasoning":
+                continue
+
+            # Standard message item (type="message" or role-only dict)
+            _flush_pending_calls()
+            role = str(item.get("role") or "user").strip().lower()
+            if role == "developer":
+                role = "system"
+            if role not in {"system", "user", "assistant", "tool"}:
+                role = "user"
+            content = _convert_responses_content(item.get("content"))
+            messages.append({"role": role, "content": content})
+
+        _flush_pending_calls()
+
+    if not messages:
+        messages.append({"role": "user", "content": ""})
+
+    chat_req: Dict[str, Any] = {
+        "model": str(payload.get("model") or "qwen4-35b-a3b"),
+        "messages": messages,
+        "stream": bool(payload.get("stream", False)),
+    }
+    if payload.get("temperature") is not None:
+        chat_req["temperature"] = payload["temperature"]
+    if payload.get("top_p") is not None:
+        chat_req["top_p"] = payload["top_p"]
+    max_out = payload.get("max_output_tokens") or payload.get("max_tokens")
+    if max_out is not None:
+        chat_req["max_tokens"] = int(max_out)
+    if payload.get("tools") is not None:
+        chat_req["tools"] = payload["tools"]
+    if payload.get("tool_choice") is not None:
+        tc = payload["tool_choice"]
+        if isinstance(tc, dict) and tc.get("type") == "function" and tc.get("name") and "function" not in tc:
+            chat_req["tool_choice"] = {"type": "function", "function": {"name": tc["name"]}}
+        else:
+            chat_req["tool_choice"] = tc
+    if payload.get("parallel_tool_calls") is not None:
+        chat_req["parallel_tool_calls"] = bool(payload["parallel_tool_calls"])
+
+    return sanitize_openai_tools_and_payload(chat_req, strip_history_thinking=True)
+
+
+def _format_responses_usage(raw_usage: Any) -> Dict[str, Any]:
+    u = raw_usage if isinstance(raw_usage, dict) else {}
+    inp = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
+    out = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
+    return {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "total_tokens": int(u.get("total_tokens") or (inp + out)),
+    }
+
+
+def chat_resp_to_responses_resp(
+    chat_resp: Dict[str, Any],
+    *,
+    req_model: str,
+    resp_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Translate non-streaming OpenAI Chat Completions response to OpenAI Responses API object."""
+    rid = resp_id or f"resp_{uuid.uuid4().hex[:16]}"
+    created = int(chat_resp.get("created") or time.time())
+    choice = (chat_resp.get("choices") or [{}])[0]
+    msg = choice.get("message") if isinstance(choice, dict) and isinstance(choice.get("message"), dict) else {}
+    text = str(msg.get("content") or "")
+    tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
+
+    output_items: List[Dict[str, Any]] = []
+    if text or not tool_calls:
+        output_items.append({
+            "id": f"msg_{uuid.uuid4().hex[:12]}",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        })
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        cid = str(tc.get("id") or f"call_{uuid.uuid4().hex[:10]}")
+        _, args_json = repair_json_args(fn.get("arguments"))
+        output_items.append({
+            "id": f"fc_{uuid.uuid4().hex[:12]}",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": cid,
+            "name": name,
+            "arguments": args_json,
+        })
+
+    return {
+        "id": rid,
+        "object": "response",
+        "created_at": created,
+        "status": "completed",
+        "model": req_model,
+        "output": output_items,
+        "output_text": text,
+        "usage": _format_responses_usage(chat_resp.get("usage")),
+        "error": None,
+        "incomplete_details": None,
+    }
+
+
+def stream_chat_to_responses_sse(
+    chunks: Iterator[Dict[str, Any]],
+    *,
+    req_model: str,
+    resp_id: Optional[str] = None,
+) -> Iterator[str]:
+    """Stream OpenAI Chat Completions chunks as strict OpenAI Responses API SSE events."""
+    rid = resp_id or f"resp_{uuid.uuid4().hex[:16]}"
+    created = int(time.time())
+    seq = 0
+
+    def _emit(event_type: str, data: Dict[str, Any]) -> str:
+        nonlocal seq
+        seq += 1
+        payload = {"type": event_type, "sequence_number": seq, **data}
+        return f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    base_resp = {
+        "id": rid,
+        "object": "response",
+        "created_at": created,
+        "status": "in_progress",
+        "model": req_model,
+        "output": [],
+    }
+    yield _emit("response.created", {"response": base_resp})
+    yield _emit("response.in_progress", {"response": base_resp})
+
+    msg_started = False
+    msg_item_id = f"msg_{uuid.uuid4().hex[:12]}"
+    msg_output_idx = 0
+    full_text_parts: List[str] = []
+
+    fc_map: Dict[int, Dict[str, Any]] = {}
+    output_items: List[Dict[str, Any]] = []
+    next_out_idx = 0
+    usage_obj: Dict[str, Any] = {}
+
+    def _close_msg_if_open() -> Iterator[str]:
+        nonlocal msg_started
+        if not msg_started:
+            return
+        full_text = "".join(full_text_parts)
+        yield _emit("response.output_text.done", {
+            "item_id": msg_item_id,
+            "output_index": msg_output_idx,
+            "content_index": 0,
+            "text": full_text,
+        })
+        yield _emit("response.content_part.done", {
+            "item_id": msg_item_id,
+            "output_index": msg_output_idx,
+            "content_index": 0,
+            "part": {"type": "output_text", "text": full_text, "annotations": []},
+        })
+        done_item = {
+            "id": msg_item_id,
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": full_text, "annotations": []}],
+        }
+        output_items.append(done_item)
+        yield _emit("response.output_item.done", {"output_index": msg_output_idx, "item": done_item})
+        msg_started = False
+
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        if isinstance(chunk.get("usage"), dict):
+            usage_obj = chunk["usage"]
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        delta = choices[0].get("delta") if isinstance(choices[0], dict) and isinstance(choices[0].get("delta"), dict) else {}
+
+        txt = delta.get("content")
+        if isinstance(txt, str) and txt:
+            if not msg_started:
+                msg_started = True
+                msg_output_idx = next_out_idx
+                next_out_idx += 1
+                yield _emit("response.output_item.added", {
+                    "output_index": msg_output_idx,
+                    "item": {
+                        "id": msg_item_id,
+                        "type": "message",
+                        "status": "in_progress",
+                        "role": "assistant",
+                        "content": [],
+                    },
+                })
+                yield _emit("response.content_part.added", {
+                    "item_id": msg_item_id,
+                    "output_index": msg_output_idx,
+                    "content_index": 0,
+                    "part": {"type": "output_text", "text": "", "annotations": []},
+                })
+            full_text_parts.append(txt)
+            yield _emit("response.output_text.delta", {
+                "item_id": msg_item_id,
+                "output_index": msg_output_idx,
+                "content_index": 0,
+                "delta": txt,
+            })
+
+        tcs = delta.get("tool_calls")
+        if isinstance(tcs, list):
+            if msg_started:
+                yield from _close_msg_if_open()
+            for pos, tc in enumerate(tcs):
+                if not isinstance(tc, dict):
+                    continue
+                idx = int(tc.get("index")) if tc.get("index") is not None else pos
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                rec = fc_map.get(idx)
+                if rec is None:
+                    out_idx = next_out_idx
+                    next_out_idx += 1
+                    item_id = f"fc_{uuid.uuid4().hex[:12]}"
+                    call_id = str(tc.get("id") or f"call_{idx}_{uuid.uuid4().hex[:8]}")
+                    name = str(fn.get("name") or "").strip()
+                    rec = {
+                        "item_id": item_id,
+                        "output_index": out_idx,
+                        "call_id": call_id,
+                        "name": name,
+                        "args_parts": [],
+                    }
+                    fc_map[idx] = rec
+                    yield _emit("response.output_item.added", {
+                        "output_index": out_idx,
+                        "item": {
+                            "id": item_id,
+                            "type": "function_call",
+                            "status": "in_progress",
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": "",
+                        },
+                    })
+                else:
+                    if tc.get("id"):
+                        rec["call_id"] = str(tc["id"])
+                    if fn.get("name") and not rec["name"]:
+                        rec["name"] = str(fn["name"]).strip()
+
+                arg_delta = fn.get("arguments")
+                if isinstance(arg_delta, dict):
+                    arg_delta = json.dumps(arg_delta, ensure_ascii=False)
+                if isinstance(arg_delta, str) and arg_delta:
+                    rec["args_parts"].append(arg_delta)
+                    yield _emit("response.function_call_arguments.delta", {
+                        "item_id": rec["item_id"],
+                        "output_index": rec["output_index"],
+                        "delta": arg_delta,
+                    })
+
+    if msg_started:
+        yield from _close_msg_if_open()
+
+    for idx in sorted(fc_map.keys()):
+        rec = fc_map[idx]
+        raw_args = "".join(rec["args_parts"])
+        _, final_args = repair_json_args(raw_args)
+        yield _emit("response.function_call_arguments.done", {
+            "item_id": rec["item_id"],
+            "output_index": rec["output_index"],
+            "arguments": final_args,
+        })
+        done_fc = {
+            "id": rec["item_id"],
+            "type": "function_call",
+            "status": "completed",
+            "call_id": rec["call_id"],
+            "name": rec["name"],
+            "arguments": final_args,
+        }
+        output_items.append(done_fc)
+        yield _emit("response.output_item.done", {"output_index": rec["output_index"], "item": done_fc})
+
+    final_resp = {
+        "id": rid,
+        "object": "response",
+        "created_at": created,
+        "status": "completed",
+        "model": req_model,
+        "output": output_items,
+        "output_text": "".join(full_text_parts),
+        "usage": _format_responses_usage(usage_obj),
+        "error": None,
+        "incomplete_details": None,
+    }
+    yield _emit("response.completed", {"response": final_resp})
+
+
+# ========================= Anthropic Messages API (/v1/messages) =========================
+
+def _extract_anthropic_text(blocks: Any) -> str:
+    if isinstance(blocks, str):
+        return blocks
+    if not isinstance(blocks, list):
+        return str(blocks or "")
+    out: List[str] = []
+    for b in blocks:
+        if isinstance(b, str):
+            out.append(b)
+        elif isinstance(b, dict) and b.get("type") == "text":
+            out.append(str(b.get("text") or ""))
+    return "\n".join(x for x in out if x)
+
+
+def anthropic_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Translate Anthropic Messages API request (Claude Code) to OpenAI Chat Completions request."""
+    messages: List[Dict[str, Any]] = []
+    sys_txt = _extract_anthropic_text(payload.get("system"))
+    if sys_txt.strip():
+        messages.append({"role": "system", "content": sys_txt})
+
+    for msg in (payload.get("messages") or []):
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        content = msg.get("content")
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            messages.append({"role": role, "content": str(content or "")})
+            continue
+
+        if role == "assistant":
+            txt_parts: List[str] = []
+            tcs: List[Dict[str, Any]] = []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    continue
+                btype = str(blk.get("type") or "")
+                if btype == "text":
+                    txt_parts.append(str(blk.get("text") or ""))
+                elif btype == "tool_use":
+                    tid = str(blk.get("id") or f"toolu_{uuid.uuid4().hex[:12]}")
+                    tname = str(blk.get("name") or "").strip()
+                    tinp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                    if tname:
+                        tcs.append({
+                            "id": tid,
+                            "type": "function",
+                            "function": {"name": tname, "arguments": json.dumps(tinp, ensure_ascii=False)},
+                        })
+            amsg: Dict[str, Any] = {"role": "assistant", "content": "\n".join(txt_parts) if txt_parts else None}
+            if tcs:
+                amsg["tool_calls"] = tcs
+            elif amsg["content"] is None:
+                amsg["content"] = ""
+            messages.append(amsg)
+        else:
+            # User turn may mix text, image, and tool_result blocks
+            user_parts: List[Dict[str, Any]] = []
+            has_image = False
+            tool_results: List[Dict[str, Any]] = []
+            for blk in content:
+                if isinstance(blk, str):
+                    user_parts.append({"type": "text", "text": blk})
+                    continue
+                if not isinstance(blk, dict):
+                    continue
+                btype = str(blk.get("type") or "")
+                if btype == "tool_result":
+                    tid = str(blk.get("tool_use_id") or "")
+                    rc = blk.get("content")
+                    rtxt = _extract_anthropic_text(rc) if isinstance(rc, list) else str(rc or "")
+                    tool_results.append({"role": "tool", "tool_call_id": tid, "content": rtxt})
+                elif btype == "text":
+                    user_parts.append({"type": "text", "text": str(blk.get("text") or "")})
+                elif btype == "image":
+                    src = blk.get("source") if isinstance(blk.get("source"), dict) else {}
+                    if src.get("type") == "base64" and src.get("data"):
+                        mime = str(src.get("media_type") or "image/png")
+                        has_image = True
+                        user_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{src['data']}"}})
+                    elif src.get("type") == "url" and src.get("url"):
+                        has_image = True
+                        user_parts.append({"type": "image_url", "image_url": {"url": str(src["url"])}})
+
+            for tr in tool_results:
+                messages.append(tr)
+            if user_parts:
+                if has_image:
+                    messages.append({"role": "user", "content": user_parts})
+                else:
+                    messages.append({"role": "user", "content": "\n".join(p["text"] for p in user_parts if p.get("text"))})
+
+    if not messages:
+        messages.append({"role": "user", "content": ""})
+
+    oai_tools: List[Dict[str, Any]] = []
+    for t in (payload.get("tools") or []):
+        if not isinstance(t, dict):
+            continue
+        tname = str(t.get("name") or "").strip()
+        if not tname:
+            continue
+        oai_tools.append({
+            "type": "function",
+            "function": {
+                "name": tname,
+                "description": str(t.get("description") or ""),
+                "parameters": t.get("input_schema") if isinstance(t.get("input_schema"), dict) else {"type": "object", "properties": {}},
+            },
+        })
+
+    chat_req: Dict[str, Any] = {
+        "model": str(payload.get("model") or "qwen4-35b-a3b"),
+        "messages": messages,
+        "max_tokens": int(payload.get("max_tokens") or 4096),
+        "stream": bool(payload.get("stream", False)),
+    }
+    if payload.get("temperature") is not None:
+        chat_req["temperature"] = payload["temperature"]
+    if payload.get("top_p") is not None:
+        chat_req["top_p"] = payload["top_p"]
+    if isinstance(payload.get("stop_sequences"), list) and payload["stop_sequences"]:
+        chat_req["stop"] = payload["stop_sequences"]
+    if oai_tools:
+        chat_req["tools"] = oai_tools
+        tc = payload.get("tool_choice")
+        if isinstance(tc, dict):
+            tct = str(tc.get("type") or "").lower()
+            if tct == "auto":
+                chat_req["tool_choice"] = "auto"
+            elif tct == "any":
+                chat_req["tool_choice"] = "required"
+            elif tct == "none":
+                chat_req["tool_choice"] = "none"
+            elif tct == "tool" and tc.get("name"):
+                chat_req["tool_choice"] = {"type": "function", "function": {"name": str(tc["name"])}}
+
+    return sanitize_openai_tools_and_payload(chat_req, strip_history_thinking=True)
+
+
+def _map_stop_reason(finish_reason: Optional[str], has_tool_use: bool) -> str:
+    if has_tool_use or finish_reason == "tool_calls":
+        return "tool_use"
+    if finish_reason == "length":
+        return "max_tokens"
+    return "end_turn"
+
+
+def chat_resp_to_anthropic_resp(
+    chat_resp: Dict[str, Any],
+    *,
+    req_model: str,
+    msg_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    mid = msg_id or f"msg_{uuid.uuid4().hex[:16]}"
+    choice = (chat_resp.get("choices") or [{}])[0]
+    msg = choice.get("message") if isinstance(choice, dict) and isinstance(choice.get("message"), dict) else {}
+    reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+    text = str(msg.get("content") or "")
+    tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
+
+    blocks: List[Dict[str, Any]] = []
+    if reasoning:
+        blocks.append({"type": "thinking", "thinking": reasoning})
+    if text:
+        blocks.append({"type": "text", "text": text})
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        inp_obj, _ = repair_json_args(fn.get("arguments"))
+        blocks.append({
+            "type": "tool_use",
+            "id": str(tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"),
+            "name": name,
+            "input": inp_obj if isinstance(inp_obj, dict) else {},
+        })
+    if not blocks:
+        blocks.append({"type": "text", "text": ""})
+
+    usage = chat_resp.get("usage") if isinstance(chat_resp.get("usage"), dict) else {}
+    return {
+        "id": mid,
+        "type": "message",
+        "role": "assistant",
+        "model": req_model,
+        "content": blocks,
+        "stop_reason": _map_stop_reason(choice.get("finish_reason"), bool(tool_calls)),
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": int(usage.get("prompt_tokens") or 0),
+            "output_tokens": int(usage.get("completion_tokens") or 0),
+        },
+    }
+
+
+def stream_chat_to_anthropic_sse(
+    chunks: Iterator[Dict[str, Any]],
+    *,
+    req_model: str,
+    msg_id: Optional[str] = None,
+) -> Iterator[str]:
+    mid = msg_id or f"msg_{uuid.uuid4().hex[:16]}"
+
+    def _ev(name: str, data: Dict[str, Any]) -> str:
+        return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    yield _ev("message_start", {
+        "type": "message_start",
+        "message": {
+            "id": mid,
+            "type": "message",
+            "role": "assistant",
+            "model": req_model,
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        },
+    })
+
+    block_idx = -1
+    cur_block_type = ""  # thinking | text | tool_use
+    tool_block_map: Dict[int, int] = {}
+    has_tool_use = False
+    finish_reason: Optional[str] = None
+    in_tokens = 0
+    out_tokens = 0
+
+    def _close_cur_block() -> Iterator[str]:
+        nonlocal cur_block_type
+        if cur_block_type:
+            yield _ev("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+            cur_block_type = ""
+
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        if isinstance(chunk.get("usage"), dict):
+            in_tokens = int(chunk["usage"].get("prompt_tokens") or in_tokens)
+            out_tokens = int(chunk["usage"].get("completion_tokens") or out_tokens)
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices:
+            continue
+        c0 = choices[0]
+        if isinstance(c0, dict) and c0.get("finish_reason"):
+            finish_reason = str(c0["finish_reason"])
+        delta = c0.get("delta") if isinstance(c0, dict) and isinstance(c0.get("delta"), dict) else {}
+
+        reason = delta.get("reasoning_content") or delta.get("reasoning")
+        if isinstance(reason, str) and reason:
+            if cur_block_type != "thinking":
+                yield from _close_cur_block()
+                block_idx += 1
+                cur_block_type = "thinking"
+                yield _ev("content_block_start", {
+                    "type": "content_block_start",
+                    "index": block_idx,
+                    "content_block": {"type": "thinking", "thinking": ""},
+                })
+            yield _ev("content_block_delta", {
+                "type": "content_block_delta",
+                "index": block_idx,
+                "delta": {"type": "thinking_delta", "thinking": reason},
+            })
+
+        txt = delta.get("content")
+        if isinstance(txt, str) and txt:
+            if cur_block_type != "text":
+                yield from _close_cur_block()
+                block_idx += 1
+                cur_block_type = "text"
+                yield _ev("content_block_start", {
+                    "type": "content_block_start",
+                    "index": block_idx,
+                    "content_block": {"type": "text", "text": ""},
+                })
+            yield _ev("content_block_delta", {
+                "type": "content_block_delta",
+                "index": block_idx,
+                "delta": {"type": "text_delta", "text": txt},
+            })
+
+        tcs = delta.get("tool_calls")
+        if isinstance(tcs, list):
+            for pos, tc in enumerate(tcs):
+                if not isinstance(tc, dict):
+                    continue
+                has_tool_use = True
+                idx = int(tc.get("index")) if tc.get("index") is not None else pos
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                if idx not in tool_block_map:
+                    yield from _close_cur_block()
+                    block_idx += 1
+                    cur_block_type = "tool_use"
+                    tool_block_map[idx] = block_idx
+                    yield _ev("content_block_start", {
+                        "type": "content_block_start",
+                        "index": block_idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": str(tc.get("id") or f"toolu_{idx}_{uuid.uuid4().hex[:10]}"),
+                            "name": str(fn.get("name") or "").strip(),
+                            "input": {},
+                        },
+                    })
+                arg_piece = fn.get("arguments")
+                if isinstance(arg_piece, dict):
+                    arg_piece = json.dumps(arg_piece, ensure_ascii=False)
+                if isinstance(arg_piece, str) and arg_piece:
+                    yield _ev("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": tool_block_map[idx],
+                        "delta": {"type": "input_json_delta", "partial_json": arg_piece},
+                    })
+
+    yield from _close_cur_block()
+    yield _ev("message_delta", {
+        "type": "message_delta",
+        "delta": {"stop_reason": _map_stop_reason(finish_reason, has_tool_use), "stop_sequence": None},
+        "usage": {"output_tokens": out_tokens},
+    })
+    yield _ev("message_stop", {"type": "message_stop"})
+
+
+def estimate_anthropic_tokens(payload: Dict[str, Any]) -> int:
+    """Fast heuristic token estimator for Anthropic /v1/messages/count_tokens."""
+    raw = json.dumps(
+        {
+            "system": payload.get("system"),
+            "messages": payload.get("messages"),
+            "tools": payload.get("tools"),
+        },
+        ensure_ascii=False,
+    )
+    # Mixed CJK/English conservative estimate (~2.8 chars per token)
+    return max(1, int(len(raw) / 2.8))

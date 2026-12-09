@@ -105,6 +105,13 @@ class RuntimeManager:
             "ctx_size": int(cfg.get("default_ctx_free") or 8192),
             "enable_vision": False,
             "enable_tunnel": True,
+            "llama_tag": str(cfg.get("llama_tag") or "b13090"),
+            "mtp_enabled": False,
+            "mtp_draft_max": int(cfg.get("default_mtp_draft_max") if cfg.get("default_mtp_draft_max") is not None else 3),
+            "kv_cache_type": str(cfg.get("default_kv_cache_type") or "q8_0"),
+            "sampling_profile": str(cfg.get("default_sampling_profile") or "chat"),
+            "cache_ram_mb": 4096,
+            "coding_mode": False,
             "transport": "",  # direct | tunnel | kernel_relay
             "base_url": "",
             "api_key": "",
@@ -342,13 +349,19 @@ class RuntimeManager:
         preset = get_preset_by_repo(model_repo)
         model_alias = str(payload.get("model_alias") or "").strip() or derive_model_alias(model_repo)
 
+        coding_mode = bool(payload.get("coding_mode", False))
+        is_qwen4 = bool(payload.get("is_qwen4", "qwen4" in model_repo.lower()))
+
         if mode == "free":
             gpu = "T4"
             high_mem = False
             default_q = (preset["default_quant_free"] if preset else str(self.cfg.get("default_quant_free") or "UD-IQ2_XXS"))
             quant = str(payload.get("quant") or default_q).strip()
-            ctx_size = int(payload.get("ctx_size") or self.cfg.get("default_ctx_free") or 8192)
-            enable_vision = bool(payload.get("enable_vision", False))
+            default_ctx = 32768 if coding_mode else int(self.cfg.get("default_ctx_free") or 8192)
+            ctx_size = int(payload.get("ctx_size") or default_ctx)
+            enable_vision = bool(payload.get("enable_vision", False)) if not coding_mode else bool(payload.get("enable_vision", False))
+            default_kv = "q4_0" if coding_mode else str(self.cfg.get("default_kv_cache_type") or "q8_0")
+            default_cache_ram = 4096
         else:
             gpu = str(payload.get("gpu") or "L4").strip().upper()
             if gpu not in PRO_ALLOWED_GPUS:
@@ -356,20 +369,42 @@ class RuntimeManager:
             high_mem = bool(payload.get("high_mem", True))
             default_q = (preset["default_quant_pro"] if preset else str(self.cfg.get("default_quant_pro") or "UD-IQ3_XXS"))
             quant = str(payload.get("quant") or default_q).strip()
-            ctx_size = int(payload.get("ctx_size") or self.cfg.get("default_ctx_pro") or 16384)
-            enable_vision = bool(payload.get("enable_vision", True))
+            default_ctx = 65536 if coding_mode else int(self.cfg.get("default_ctx_pro") or 16384)
+            ctx_size = int(payload.get("ctx_size") or default_ctx)
+            enable_vision = bool(payload.get("enable_vision", False if coding_mode else True))
+            default_kv = str(self.cfg.get("default_kv_cache_type") or "q8_0")
+            default_cache_ram = 12288 if high_mem else 4096
 
         if not quant or len(quant) > 120 or any(ch in quant for ch in ("\n", "\r", "..", ";", "|", "&")):
             raise ValueError(f"不支持的量化档位: {quant}")
         if model_repo.lower() == DEFAULT_MODEL_REPO.lower() and quant not in ALLOWED_QUANTS:
             raise ValueError(f"不支持的量化档位: {quant}")
-        ctx_size = max(2048, min(ctx_size, 65536))
+        ctx_size = max(2048, min(ctx_size, 131072))
+
+        kv_cache_type = str(payload.get("kv_cache_type") or default_kv).strip().lower()
+        if kv_cache_type not in {"q8_0", "q4_0", "f16"}:
+            raise ValueError(f"不支持的 KV Cache 量化类型: {kv_cache_type}")
+
+        default_sampling = "coding" if coding_mode else str(self.cfg.get("default_sampling_profile") or "chat")
+        sampling_profile = str(payload.get("sampling_profile") or default_sampling).strip().lower()
+        if sampling_profile not in {"chat", "coding"}:
+            raise ValueError(f"不支持的采样模式: {sampling_profile}")
+
+        default_mtp = int(self.cfg.get("default_mtp_draft_max") if self.cfg.get("default_mtp_draft_max") is not None else 3)
+        if not is_qwen4:
+            default_mtp = 0
+        raw_mtp = payload.get("mtp_draft_max")
+        mtp_draft_max = default_mtp if raw_mtp is None else int(raw_mtp)
+        mtp_draft_max = max(0, min(mtp_draft_max, 4))
+
+        raw_cram = payload.get("cache_ram_mb")
+        cache_ram_mb = default_cache_ram if raw_cram is None else int(raw_cram)
+        cache_ram_mb = max(0, min(cache_ram_mb, 6144 if mode == "free" else 24576))
 
         raw_patterns = payload.get("download_patterns")
         explicit_patterns = [str(x).strip() for x in raw_patterns if str(x).strip()] if isinstance(raw_patterns, list) else None
         download_patterns = resolve_quant_patterns(model_repo, quant, explicit_patterns)
 
-        is_qwen4 = bool(payload.get("is_qwen4", "qwen4" in model_repo.lower()))
         default_mm_repo = (
             str(preset["mmproj_repo"])
             if preset
@@ -395,6 +430,12 @@ class RuntimeManager:
             "ctx_size": ctx_size,
             "enable_vision": enable_vision,
             "enable_tunnel": bool(payload.get("enable_tunnel", True)),
+            "coding_mode": coding_mode,
+            "mtp_draft_max": mtp_draft_max,
+            "kv_cache_type": kv_cache_type,
+            "sampling_profile": sampling_profile,
+            "cache_ram_mb": cache_ram_mb,
+            "llama_tag": str(payload.get("llama_tag") or self.cfg.get("llama_tag") or "b13090").strip(),
             "session_name": str(payload.get("session_name") or self.cfg.get("default_session_name") or "qwen4-studio").strip(),
             "pro_idle_stop_minutes": max(5, min(int(payload.get("pro_idle_stop_minutes") or self.cfg.get("pro_idle_stop_minutes") or 30), 240)),
         }
@@ -484,6 +525,13 @@ class RuntimeManager:
                 "ctx_size": plan["ctx_size"],
                 "enable_vision": plan["enable_vision"],
                 "enable_tunnel": plan["enable_tunnel"],
+                "llama_tag": plan["llama_tag"],
+                "mtp_enabled": bool(plan["mtp_draft_max"] > 0 and plan["is_qwen4"]),
+                "mtp_draft_max": plan["mtp_draft_max"],
+                "kv_cache_type": plan["kv_cache_type"],
+                "sampling_profile": plan["sampling_profile"],
+                "cache_ram_mb": plan["cache_ram_mb"],
+                "coding_mode": plan["coding_mode"],
                 "transport": "",
                 "base_url": "",
                 "api_key": session_secret,
@@ -551,7 +599,7 @@ class RuntimeManager:
         cancel_ev: threading.Event,
     ) -> None:
         worker_cfg = {
-            "llama_tag": str(self.cfg.get("llama_tag") or "b13075"),
+            "llama_tag": str(plan.get("llama_tag") or self.cfg.get("llama_tag") or "b13090"),
             "llama_port": int(self.cfg.get("llama_port") or 8081),
             "model_repo": plan["model_repo"],
             "quant": plan["quant"],
@@ -562,6 +610,10 @@ class RuntimeManager:
             "ctx_size": plan["ctx_size"],
             "enable_vision": plan["enable_vision"],
             "enable_tunnel": plan["enable_tunnel"],
+            "mtp_draft_max": plan["mtp_draft_max"],
+            "kv_cache_type": plan["kv_cache_type"],
+            "sampling_profile": plan["sampling_profile"],
+            "cache_ram_mb": plan["cache_ram_mb"],
             "api_key": session_secret,
             "model_alias": plan["model_alias"],
         }
@@ -703,6 +755,13 @@ class RuntimeManager:
                                     "message": msg or "Qwen4-35B-A3B 推理服务已就绪",
                                     "transport": transport,
                                     "base_url": tunnel_url,
+                                    "llama_tag": str(st.get("llama_tag") or plan.get("llama_tag") or "b13090"),
+                                    "mtp_enabled": bool(st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0)),
+                                    "mtp_draft_max": int(st.get("mtp_draft_max") if st.get("mtp_draft_max") is not None else plan.get("mtp_draft_max", 0)),
+                                    "kv_cache_type": str(st.get("kv_cache_type") or plan.get("kv_cache_type") or "q8_0"),
+                                    "sampling_profile": str(st.get("sampling_profile") or plan.get("sampling_profile") or "chat"),
+                                    "cache_ram_mb": int(st.get("cache_ram_mb") if st.get("cache_ram_mb") is not None else plan.get("cache_ram_mb", 4096)),
+                                    "coding_mode": bool(plan.get("coding_mode", False)),
                                     "gpu_name": str(st.get("gpu_name") or plan["gpu"]),
                                     "vram_used_mb": int(st.get("vram_used_mb") or 0),
                                     "vram_total_mb": int(st.get("vram_total_mb") or 0),

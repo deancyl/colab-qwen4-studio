@@ -12,8 +12,34 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 try:
+    from ..core.coding_gateway_adapter import (
+        anthropic_req_to_chat_req,
+        chat_resp_to_anthropic_resp,
+        chat_resp_to_responses_resp,
+        estimate_anthropic_tokens,
+        has_client_tools,
+        patch_openai_chat_response,
+        responses_req_to_chat_req,
+        sanitize_openai_tools_and_payload,
+        stream_chat_to_anthropic_sse,
+        stream_chat_to_responses_sse,
+        wrap_openai_stream_with_tool_repair,
+    )
     from ..core.upstream_client import UpstreamError
 except (ImportError, ValueError):
+    from core.coding_gateway_adapter import (  # type: ignore
+        anthropic_req_to_chat_req,
+        chat_resp_to_anthropic_resp,
+        chat_resp_to_responses_resp,
+        estimate_anthropic_tokens,
+        has_client_tools,
+        patch_openai_chat_response,
+        responses_req_to_chat_req,
+        sanitize_openai_tools_and_payload,
+        stream_chat_to_anthropic_sse,
+        stream_chat_to_responses_sse,
+        wrap_openai_stream_with_tool_repair,
+    )
     from core.upstream_client import UpstreamError  # type: ignore
 
 AGENT_MODEL_ALIASES = frozenset({
@@ -51,11 +77,17 @@ def _check_gateway_auth(request: Request, cfg: Dict[str, Any]) -> None:
         )
 
 
-def _is_agent_request(model: str, request: Request) -> bool:
+def _is_agent_request(model: str, request: Request, payload: Optional[Dict[str, Any]] = None) -> bool:
+    hdr = (request.headers.get("x-agent-mode") or "").strip().lower()
+    if hdr == "force":
+        return True
+    # Anti-dual-agent hijack guard: external coding agents (Codex/OpenCode/Claude Code) pass their own `tools`.
+    # Always forward those directly to the base LLM so native `tool_calls` flow back to the client!
+    if payload is not None and has_client_tools(payload):
+        return False
     m = (model or "").strip().lower()
     if m in AGENT_MODEL_ALIASES or m.endswith("-agent") or m.endswith(":agent"):
         return True
-    hdr = (request.headers.get("x-agent-mode") or "").strip().lower()
     return hdr in {"1", "true", "yes", "on"}
 
 
@@ -202,6 +234,9 @@ def create_gateway_router(
                         "ready": bool(st.get("ready")),
                         "mode": st.get("mode"),
                         "quant": st.get("quant"),
+                        "ctx_size": int(st.get("ctx_size") or 8192),
+                        "mtp_enabled": bool(st.get("mtp_enabled")),
+                        "sampling_profile": st.get("sampling_profile") or "chat",
                         "vision": bool(st.get("enable_vision")),
                         "agent": nm.endswith("-agent"),
                     },
@@ -227,8 +262,8 @@ def create_gateway_router(
         req_model = str(payload.get("model") or "qwen4-35b-a3b")
         stream = bool(payload.get("stream", False))
 
-        # Route to ReAct Agent when caller targets qwen4-35b-a3b-agent or sets X-Agent-Mode: true
-        if _is_agent_request(req_model, request):
+        # Route to ReAct Agent when caller targets qwen4-35b-a3b-agent (and did NOT pass its own client tools)
+        if _is_agent_request(req_model, request, payload):
             base_model = str(runtime_mgr.get_public_status().get("model") or "qwen4-35b-a3b")
             temp_val = _safe_float(payload.get("temperature"), 0.4, lo=0.0, hi=2.0, field="temperature")
             max_tok = _safe_positive_int(payload.get("max_tokens"), 1536, field="max_tokens")
@@ -309,14 +344,18 @@ def create_gateway_router(
             except UpstreamError as exc:
                 return JSONResponse(status_code=exc.status_code, content={"error": {"message": str(exc), "type": "upstream_error"}})
 
-        # Standard OpenAI forwarding
+        # Standard OpenAI forwarding (with tool schema sanitization & quantized <tool_call> repair)
+        caller_had_tools = has_client_tools(payload)
+        fwd_payload = sanitize_openai_tools_and_payload(payload, strip_history_thinking=caller_had_tools)
         try:
             if not stream:
-                return upstream.chat_completion(payload)
+                raw_resp = upstream.chat_completion(fwd_payload)
+                return patch_openai_chat_response(raw_resp, had_tools=caller_had_tools)
 
             def _openai_sse() -> Iterator[str]:
                 try:
-                    for chunk in upstream.stream_chat_completion(payload):
+                    raw_iter = upstream.stream_chat_completion(fwd_payload)
+                    for chunk in wrap_openai_stream_with_tool_repair(raw_iter, had_tools=caller_had_tools):
                         yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
                 except UpstreamError as exc:
                     err_obj = {"error": {"message": str(exc), "type": "upstream_error"}}
@@ -326,6 +365,78 @@ def create_gateway_router(
             return StreamingResponse(_openai_sse(), media_type="text/event-stream")
         except UpstreamError as exc:
             return JSONResponse(status_code=exc.status_code, content={"error": {"message": str(exc), "type": "upstream_error"}})
+
+    # ========================= OpenAI Responses API (Codex CLI / Desktop) =========================
+
+    @router.post("/v1/responses")
+    def openai_responses_api(payload: Dict[str, Any], request: Request):
+        _check_gateway_auth(request, cfg)
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+        req_model = str(payload.get("model") or "qwen4-35b-a3b")
+        stream = bool(payload.get("stream", False))
+        chat_req = responses_req_to_chat_req(payload)
+        caller_had_tools = has_client_tools(chat_req)
+        resp_id = f"resp_{uuid.uuid4().hex[:16]}"
+        try:
+            if not stream:
+                raw_resp = upstream.chat_completion(chat_req)
+                patched = patch_openai_chat_response(raw_resp, had_tools=caller_had_tools)
+                return chat_resp_to_responses_resp(patched, req_model=req_model, resp_id=resp_id)
+
+            def _responses_sse() -> Iterator[str]:
+                try:
+                    raw_iter = upstream.stream_chat_completion(chat_req)
+                    repaired_iter = wrap_openai_stream_with_tool_repair(raw_iter, had_tools=caller_had_tools)
+                    yield from stream_chat_to_responses_sse(repaired_iter, req_model=req_model, resp_id=resp_id)
+                except UpstreamError as exc:
+                    err_ev = {"type": "error", "error": {"message": str(exc), "type": "upstream_error"}}
+                    yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
+
+            return StreamingResponse(_responses_sse(), media_type="text/event-stream")
+        except UpstreamError as exc:
+            return JSONResponse(status_code=exc.status_code, content={"error": {"message": str(exc), "type": "upstream_error"}})
+
+    # ========================= Anthropic Messages API (Claude Code) =========================
+
+    @router.post("/v1/messages")
+    def anthropic_messages_api(payload: Dict[str, Any], request: Request):
+        _check_gateway_auth(request, cfg)
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+        req_model = str(payload.get("model") or "qwen4-35b-a3b")
+        stream = bool(payload.get("stream", False))
+        chat_req = anthropic_req_to_chat_req(payload)
+        caller_had_tools = has_client_tools(chat_req)
+        msg_id = f"msg_{uuid.uuid4().hex[:16]}"
+        try:
+            if not stream:
+                raw_resp = upstream.chat_completion(chat_req)
+                patched = patch_openai_chat_response(raw_resp, had_tools=caller_had_tools)
+                return chat_resp_to_anthropic_resp(patched, req_model=req_model, msg_id=msg_id)
+
+            def _anthropic_sse() -> Iterator[str]:
+                try:
+                    raw_iter = upstream.stream_chat_completion(chat_req)
+                    repaired_iter = wrap_openai_stream_with_tool_repair(raw_iter, had_tools=caller_had_tools)
+                    yield from stream_chat_to_anthropic_sse(repaired_iter, req_model=req_model, msg_id=msg_id)
+                except UpstreamError as exc:
+                    err_ev = {"type": "error", "error": {"type": "api_error", "message": str(exc)}}
+                    yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
+
+            return StreamingResponse(_anthropic_sse(), media_type="text/event-stream")
+        except UpstreamError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"type": "error", "error": {"type": "api_error", "message": str(exc)}},
+            )
+
+    @router.post("/v1/messages/count_tokens")
+    def anthropic_count_tokens_api(payload: Dict[str, Any], request: Request):
+        _check_gateway_auth(request, cfg)
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+        return {"input_tokens": estimate_anthropic_tokens(payload)}
 
     @router.post("/v1/completions")
     def openai_legacy_completions(payload: Dict[str, Any], request: Request):
