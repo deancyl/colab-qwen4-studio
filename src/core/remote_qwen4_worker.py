@@ -18,6 +18,7 @@ _WORKER_TEMPLATE = r'''#!/usr/bin/env python3
 import fnmatch
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -34,6 +35,16 @@ MODEL_DIR = "/content/models/qwen4"
 STATUS_FILE = f"{WORK_DIR}/status.json"
 LLAMA_LOG = f"{WORK_DIR}/llama_server.log"
 TUNNEL_LOG = f"{WORK_DIR}/cloudflared.log"
+
+
+def _asymptotic_pct(elapsed_sec, tau=75.0, cap=96.0):
+    try:
+        el = max(0.0, float(elapsed_sec))
+        t = max(5.0, float(tau))
+        c = max(10.0, min(99.0, float(cap)))
+        return round(min(c, c * (1.0 - math.exp(-el / t))), 1)
+    except Exception:
+        return 50.0
 
 
 def _estimate_gpu_model_mib(model_file, pool, is_qwen4=True):
@@ -112,7 +123,10 @@ def _assemble_llama_cmd(
     lora_path="",
     lora_scale=1.0,
     spec_draft_p_min=0.2,
+    model_family="",
 ):
+    fam = str(model_family or ("qwen4" if is_qwen4 else "generic")).strip().lower()
+    is_q4 = bool(is_qwen4 or fam == "qwen4")
     c = [
         f"{server_dir}/llama-server",
         "-m", model_file,
@@ -124,7 +138,7 @@ def _assemble_llama_cmd(
         c.extend(["--lazy-mode", "on"])
     if (not help_text) or ("--no-warmup" in help_text):
         c.append("--no-warmup")
-    if is_qwen4:
+    if is_q4:
         c.extend(["-ot", "per_layer_token_embd=CPU"])
     eff_np = max(1, min(int(n_parallel or 1), 4))
     c.extend([
@@ -143,7 +157,22 @@ def _assemble_llama_cmd(
         cpu_share = max(0.0, min(float(moe_cache_cpu_share or 0.0), 1.0))
         if cpu_share > 0.0 and ((not help_text) or ("--moe-cache-cpu-share" in help_text)):
             c.extend(["--moe-cache-cpu-share", f"{cpu_share:.2f}"])
-    if sampling_profile == "coding":
+    if fam == "gemma4":
+        if sampling_profile == "coding":
+            c.extend([
+                "--temp", "0.4",
+                "--top-p", "0.9",
+                "--min-p", "0.01",
+                "--presence-penalty", "0.0",
+            ])
+        else:
+            c.extend([
+                "--temp", "0.7",
+                "--top-p", "0.95",
+                "--min-p", "0.01",
+                "--presence-penalty", "0.0",
+            ])
+    elif sampling_profile == "coding":
         c.extend([
             "--temp", "0.4",
             "--top-p", "0.9",
@@ -168,7 +197,8 @@ def _assemble_llama_cmd(
     has_vision_active = bool(enable_vision and mmproj_file)
     if int(cache_reuse or 0) > 0 and (not has_vision_active) and ((not help_text) or ("--cache-reuse" in help_text)):
         c.extend(["--cache-reuse", str(int(cache_reuse))])
-    if use_mtp and is_qwen4 and int(mtp_draft_max or 0) > 0 and ((not help_text) or ("--spec-type" in help_text)):
+    mtp_capable = bool(is_q4 or external_mtp_path)
+    if use_mtp and mtp_capable and int(mtp_draft_max or 0) > 0 and ((not help_text) or ("--spec-type" in help_text)):
         c.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", str(int(mtp_draft_max))])
         eff_p_min = max(0.0, min(float(spec_draft_p_min if spec_draft_p_min is not None else 0.2), 0.95))
         if eff_p_min > 0.0 and ((not help_text) or ("--spec-draft-p-min" in help_text)):
@@ -439,7 +469,7 @@ def main():
     try:
         stats = _gpu_ram_stats()
         if not stats["gpu_name"]:
-            write_status("failed", "未检测到 NVIDIA GPU，请勿在纯 CPU/TPU 节点部署 Qwen4-35B-A3B。", error="NO_GPU")
+            write_status("failed", "未检测到 NVIDIA GPU，请勿在纯 CPU/TPU 节点部署大模型推理服务。", error="NO_GPU")
             return 1
 
         llama_tag = str(CFG.get("llama_tag") or "b13098")
@@ -450,15 +480,19 @@ def main():
             download_patterns = [f"{quant}/*", f"*{quant}*.gguf"]
         mmproj_repo = str(CFG.get("mmproj_repo") or model_repo)
         mmproj_file_name = str(CFG.get("mmproj_file") or "mmproj-F16.gguf")
-        is_qwen4 = bool(CFG.get("is_qwen4", "qwen4" in model_repo.lower()))
+        model_family = str(CFG.get("model_family") or "").strip().lower()
+        if not model_family:
+            low_mr = model_repo.lower()
+            model_family = "qwen4" if ("qwen4" in low_mr or "qwen-4" in low_mr) else ("gemma4" if ("gemma-4" in low_mr or "gemma4" in low_mr) else ("qwen3.5" if ("qwen3.5" in low_mr or "qwen-3.5" in low_mr) else "generic"))
+        is_qwen4 = bool(CFG.get("is_qwen4", model_family == "qwen4"))
         ctx_size = int(CFG.get("ctx_size") or 8192)
         port = int(CFG.get("llama_port") or 8081)
         api_key = str(CFG.get("api_key") or "")
         enable_vision = bool(CFG.get("enable_vision", False))
-        enable_tunnel = bool(CFG.get("enable_tunnel", True))
+        enable_tunnel = bool(CFG.get("enable_tunnel", False))
         model_alias = str(CFG.get("model_alias") or "qwen4-35b-a3b")
         mtp_draft_max = max(0, min(int(CFG.get("mtp_draft_max", 3 if is_qwen4 else 0)), 4))
-        mtp_model_repo = str(CFG.get("mtp_model_repo") or "unsloth/Qwen4-35B-A3B-GGUF").strip()
+        mtp_model_repo = str(CFG.get("mtp_model_repo") or model_repo or "unsloth/Qwen4-35B-A3B-GGUF").strip()
         mtp_model_file = str(CFG.get("mtp_model_file") or "").strip().replace("\\", "/")
         lora_repo = str(CFG.get("lora_repo") or "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF").strip()
         lora_file = str(CFG.get("lora_file") or "").strip().replace("\\", "/")
@@ -661,8 +695,9 @@ def main():
                     mmproj_file = cand
 
         external_mtp_path = ""
-        if is_qwen4 and mtp_draft_max > 0 and mtp_model_file and ".." not in mtp_model_file and not mtp_model_file.startswith("/"):
-            mtp_dir = f"{MODEL_DIR}/_mtp"
+        if mtp_draft_max > 0 and mtp_model_file and ".." not in mtp_model_file and not mtp_model_file.startswith("/"):
+            mtp_repo_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", mtp_model_repo).strip("_") or "default"
+            mtp_dir = f"{MODEL_DIR}/_mtp/{mtp_repo_slug}"
             os.makedirs(mtp_dir, exist_ok=True)
             _snapshot_download_with_progress(
                 repo_id=mtp_model_repo,
@@ -765,6 +800,7 @@ def main():
                 model_file=model_file,
                 model_alias=model_alias,
                 is_qwen4=is_qwen4,
+                model_family=model_family,
                 use_ctx=use_ctx,
                 ubatch=ubatch,
                 kv_cache_type=kv_cache_type,
@@ -833,7 +869,7 @@ def main():
                     )
                     mtp_tag = f"MTP n={mtp_draft_max}" + ("(外挂)" if (use_mtp and use_ext_mtp and external_mtp_path) else "") if use_mtp else "标准解码"
                     moe_tag = f" · MoE缓存={eff_moe_mib}MiB" if eff_moe_mib > 0 else ""
-                    load_pct = min(95.0, (sec / 90.0) * 100.0)
+                    load_pct = _asymptotic_pct(sec, tau=75.0, cap=96.0)
                     write_status(
                         "loading_model",
                         f"正在加载权重至显存与 mmap（{mtp_tag} · KV={kv_cache_type}{moe_tag}{vram_part} · 已等待 {_format_eta(sec)}）...",
@@ -856,7 +892,7 @@ def main():
 
         # Proactive VRAM protection on 16GB T4 when vision + large ctx are enabled together
         init_ubatch = 512 if (stats["vram_total_mb"] and stats["vram_total_mb"] <= 16500 and enable_vision and ctx_size >= 16384) else 1024
-        want_mtp = bool(is_qwen4 and mtp_draft_max > 0)
+        want_mtp = bool(mtp_draft_max > 0 and (is_qwen4 or bool(external_mtp_path)))
         mtp_enabled = want_mtp
         use_ext_mtp = bool(want_mtp and external_mtp_path)
         mtp_fallback_warn = ""
@@ -893,7 +929,7 @@ def main():
             ))
             is_mtp_err = want_mtp and any(k in low_err for k in (
                 "mtp", "spec-type", "spec_type", "draft", "speculative",
-                "blk.40", "unknown argument", "failed to create mtp",
+                "blk.40", "gemma4-assistant", "unknown argument", "failed to create mtp",
             ))
             if is_oom:
                 eff_ctx = min(ctx_size, 16384)
@@ -963,9 +999,14 @@ def main():
         ctx_size = eff_ctx
         mtp_mode = ("external" if (mtp_enabled and use_ext_mtp) else ("builtin" if mtp_enabled else "off"))
         cache_reuse_active = 0 if (enable_vision and mmproj_file) else (cache_reuse if ((not help_text) or ("--cache-reuse" in help_text)) else 0)
+        warm_intro = (
+            "模型已载入，正在执行 1-token 内存热身（首次 Engram 分页可能需要 1~3 分钟）..."
+            if is_qwen4
+            else "模型已载入，正在执行 1-token 快速热身（约 5~15 秒）..."
+        )
         write_status(
             "warming_up",
-            "模型已载入，正在执行 1-token 内存热身（首次 Engram 分页可能需要 2~4 分钟）...",
+            warm_intro,
             llama_pid=llama_proc.pid,
             ctx_size=ctx_size,
             mtp_enabled=mtp_enabled,
@@ -991,10 +1032,11 @@ def main():
                 vram_s = f"VRAM {hw['vram_used_mb']}/{hw['vram_total_mb']} MiB" if hw.get("vram_total_mb") else ""
                 hw_s = " · ".join([x for x in (ram_s, vram_s) if x])
                 hw_part = f" · {hw_s}" if hw_s else ""
-                w_pct = min(95.0, (el / 180.0) * 100.0)
+                w_pct = _asymptotic_pct(el, tau=(90.0 if is_qwen4 else 15.0), cap=96.0)
+                warm_sub = "Engram 分页中" if is_qwen4 else "CUDA Kernel 预热中"
                 write_status(
                     "warming_up",
-                    f"正在执行 1-token 内存热身（Engram 分页中{hw_part} · 已等待 {_format_eta(el)}）...",
+                    f"正在执行 1-token 内存热身（{warm_sub}{hw_part} · 已等待 {_format_eta(el)}）...",
                     llama_pid=llama_proc.pid,
                     ctx_size=ctx_size,
                     mtp_enabled=mtp_enabled,
@@ -1064,6 +1106,7 @@ def main():
                     os.replace(cf_part, cf_bin)
                     os.chmod(cf_bin, 0o755)
                 pat = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+                rate_limited_429 = False
                 for attempt in range(3):
                     cf_cmd = [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"]
                     if attempt != 1:
@@ -1087,6 +1130,10 @@ def main():
                             if m:
                                 tunnel_url = m.group(0)
                                 break
+                            low_txt = txt.lower()
+                            if ("status 429" in low_txt) or ("too many requests" in low_txt) or ("tunnelstore request failed" in low_txt):
+                                rate_limited_429 = True
+                                break
                         except Exception:
                             pass
                         time.sleep(1)
@@ -1097,6 +1144,9 @@ def main():
                             lines = [ln.strip() for ln in tf.read().splitlines() if ln.strip()]
                         if lines:
                             tunnel_warn = lines[-1][:300]
+                            low_w = tunnel_warn.lower()
+                            if ("429" in low_w) or ("too many requests" in low_w) or ("tunnelstore request failed" in low_w):
+                                rate_limited_429 = True
                     except Exception:
                         pass
                     if tproc.poll() is None:
@@ -1106,6 +1156,8 @@ def main():
                         except Exception:
                             tproc.kill()
                     tunnel_pid = None
+                    if rate_limited_429:
+                        break
                     if attempt < 2:
                         time.sleep(3 + attempt * 2)
             except Exception as cf_exc:
@@ -1121,7 +1173,7 @@ def main():
             suffix = "（内核 WebSocket 实时流式中继）"
         write_status(
             "ready",
-            f"Qwen4-35B-A3B 推理服务已就绪{suffix}",
+            f"{model_alias} 推理服务已就绪{suffix}",
             llama_pid=llama_proc.pid,
             tunnel_pid=tunnel_pid,
             tunnel_url=tunnel_url,

@@ -1,5 +1,25 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.0.6 (2026-12-09) — Free T4 多模型黄金引擎（Gemma 4 / Qwen3.5）、2 步傻瓜化部署台、动态模型标识与 5 项实锤 Debug 修复
+- **Free T4 多模型黄金引擎与通用家族化 MTP 加速**（`model_catalog.py` / `remote_qwen4_worker.py` / `runtime_manager.py`）：
+  - 新增 `detect_model_family()`（精确区分 `qwen4` / `gemma4` / `qwen3.5` / `generic`）与 4 个经 HuggingFace 字节级实证核验的 Free T4 精选预设：**Gemma 4 26B-A4B**（`UD-Q3_K_XL` `12.02G` + `mmproj` `1.11G` + `235MB` 官方 MTP）、**Gemma 4 26B-A4B QAT 4-bit**（Google 官方量化感知 `13.27G` 近无损版）、**Gemma 4 12B QAT**（`6.26G` + `163MB` 统一视觉 + `433MB` MTP 3.1× 提速 + `32K` 长上下文）、**Qwen3.5-35B-A3B**（`UD-IQ3_XXS` `12.18G` 全显存 + 视觉，无 20B N-gram 爆内存表）；
+  - 解除 `remote_qwen4_worker.py` 与 `runtime_manager.py` 对 MTP 的 `is_qwen4` 硬编码锁，支持 Gemma 4 同仓自动拉取与按仓库隔离缓存 `_mtp/<repo_slug>/`，启动自动挂载 `-md <mtp> -ngld 99 --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-p-min 0.20`（并加入 `gemma4-assistant` 降级兜底关键词）；
+  - 按模型家族精准注入采样与卸载参数：`gemma4` 自动跳过 Qwen4 专属 `-ot per_layer_token_embd=CPU`、`presence-penalty=1.5` 与 `preserve_thinking`，并改用平滑渐近进度曲线 `_asymptotic_pct()` 消除长耗时卡死 95% 假象。
+- **2 步傻瓜化部署台重构（遵循 `modern-web-guidance`）**（`model_catalog.py` / `studio_router.py` / `index.html` / `styles.css` / `app.js`）：
+  - 后端建立 `SCENARIO_PRESETS` 单一真相来源（SSOT）与 `resolve_scenario_deploy_config()`，前端「算力与部署」页重构为：**顶部单行紧凑模式栏 + 4 张人话场景卡片（选卡即自动配齐最优底座/量化/MTP/KV/采样）+ 2 个大白话开关（看图/无审查）+ 单行透明生效摘要条 + 一键启动**；
+  - 选中「🥇 写代码 + 看图全能 (Gemma 4 26B-A4B)」关闭看图时自动无缝升级为 **官方 QAT 4-bit 无损版**；选中「🔓 Qwen4 极速 / 无审查」勾选无审查自动挂载 **199 MiB Heretic-v2 LoRA**（彻底告别 32.73 GB 大表换页坑，并为已有旧 Heretic-v2 配置提供一键迁移横幅）；
+  - 账号池、Google Drive 与全部专家自定义参数收拢进 3 个原生 `<details>`/`<summary>` 无障碍折叠抽屉（默认闭合、异常/未绑定态自动展开，100% 保留极客能力与所有 DOM ID）。
+- **基于实机 Debug 日志的 5 项稳定性与性能修复**（`runtime_manager.py` / `remote_qwen4_worker.py` / `main.py` / `chat_store.py` / `studio_router.py`）：
+  1. **心跳瞬态 SSL EOF 退避与远端核验自愈**：引入 `[20s, 35s, 50s, 60s]` 退避窗口与 `list_runtimes(sync_remote=True)` 核验，远端 GPU 仍在线时容忍至多 5 次网络抖动（~165s 宽限）并在恢复后自动清零，杜绝 42 秒内误判 `HEARTBEAT_LOST`；
+  2. **彻底阻断 T4 极速误跑 32.73 GB 大表仓**：场景卡与旧配置一键迁移横幅强绑定官方小表 + 199MB LoRA 或 Gemma 4；
+  3. **Cloudflared 429 零等待秒停 + 默认直走 WebSocket 热通道**：`default_enable_tunnel` 改为 `False`（免每次部署末端空等与 429 告警），高级开启时遇 `429` 即刻终止跳出不再空等 3 轮；
+  4. **静音 Windows `ProactorEventLoop` `[WinError 10054]` 刷屏**：`main.py` 通过 FastAPI `lifespan` 注册定向事件循环异常过滤器，仅静音客户端断连触发的良性 `WinError 10054`；
+  5. **聊天图片 Base64 原子外置存储**：`ChatStore` 将 >2KB 图片原子落盘至 `data/chat_media/<chat_id>/`，会话 JSON 仅存轻量引用 `/api/chat-media/...`，新增防路径穿越只读媒体路由、多模态历史自动按需水合与删除会话级联清理。
+- **交互精修与全链路动态模型标识**（`styles.css` / `app.js` / `index.html` / `chat_store.py` / `agent_engine.py` / `gateway_router.py` / `runtime_manager.py` / `remote_qwen4_worker.py`）：
+  - 修复 `.runtime-col` 下 `<details class="fold-card">` 因 `overflow: hidden` 缺 `flex-shrink: 0` 导致的 Flex 压扁裁切无法下翻问题，并为账号抽屉补齐 `accountsLoaded` 门禁防止加载前误自动展开；
+  - 彻底清除对话欢迎语、助手气泡名、默认 System Prompt、Agent 提示词、部署日志与 Codex/OpenCode/Claude Code 网关代码片段中的 `Qwen4-35B-A3B` 硬编码，全部实时跟随当前选中/在线模型动态展示，并在 `/v1/models` 同步暴露 `<active_model>-agent`。
+- 新增 12 项红灯先验 TDD 回归用例，全量测试升级至 **84/84 全通过**（`compileall` & `node --check` 零告警），通过三层零隐私门禁并发布 GitHub Release **`v0.0.6`**。
+
 ## v0.0.4 (2026-12-09) — 极致显存压榨、动态 MoE 专家缓存解锁 4-bit 与一键实机微基准
 - **KV & MTP 零浪费闭环**（`remote_qwen4_worker.py` / `runtime_manager.py` / `config.json` / `main.py`）：
   - 默认引擎升级至 **`llama.cpp b13098`**（含 CUDA 融合重叠修复与加载中止修复）；

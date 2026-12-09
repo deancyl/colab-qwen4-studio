@@ -284,7 +284,7 @@ class AgentEngine:
             {
                 "name": "inspect_runtime_status",
                 "label": "算力与显存状态",
-                "description": "查询当前 Qwen4-35B-A3B 运行时模式、显卡型号、显存/内存占用与量化档位。",
+                "description": "查询当前云端大模型运行时模式、显卡型号、显存/内存占用与量化档位。",
                 "default_enabled": True,
                 "parameters": {"type": "object", "properties": {}, "required": []},
             },
@@ -593,7 +593,7 @@ class AgentEngine:
         for t in tool_schemas:
             fn = t["function"]
             tool_lines.append(f"- {fn['name']}: {fn['description']} 参数: {json.dumps(fn['parameters'], ensure_ascii=False)}")
-        base = custom_system.strip() or "你是 Qwen4-35B-A3B 智能体（Agent），擅长先规划再调用工具完成任务，最终给出准确、有依据的中文结论。"
+        base = custom_system.strip() or "你是具备工具调用能力的智能体（Agent），擅长先规划再调用工具完成任务，最终给出准确、有依据的中文结论。"
         if not tool_lines:
             return base
         return (

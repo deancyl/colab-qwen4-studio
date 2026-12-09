@@ -4362,5 +4362,367 @@ class TestAdaptiveThinkingAndMtpPminV004(unittest.TestCase):
         self.assertIn("thinking_mode", js_txt)
 
 
+class TestMultiModelAndGemma4MtpV005(unittest.TestCase):
+    """Red-first TDD tests for v0.0.5: Gemma 4 26B-A4B / 12B QAT / Qwen3.5-35B-A3B presets, scenarios, and multi-family MTP."""
+
+    def test_01_model_catalog_family_detection_new_presets_and_scenarios(self):
+        from core.model_catalog import (
+            EXTERNAL_MTP_PRESETS,
+            MODEL_PRESETS,
+            SCENARIO_PRESETS,
+            detect_model_family,
+            resolve_scenario_deploy_config,
+        )
+
+        self.assertEqual(detect_model_family("unsloth/Qwen4-35B-A3B-GGUF"), "qwen4")
+        self.assertEqual(detect_model_family("unsloth/gemma-4-26B-A4B-it-GGUF"), "gemma4")
+        self.assertEqual(detect_model_family("unsloth/gemma-4-12B-it-qat-GGUF"), "gemma4")
+        self.assertEqual(detect_model_family("unsloth/Qwen3.5-35B-A3B-GGUF"), "qwen3.5")
+        self.assertEqual(detect_model_family("someone/custom-model-gguf"), "generic")
+
+        # Keep MODEL_PRESETS[0] backward compatible, while adding Gemma 4 & Qwen3.5 presets
+        self.assertEqual(MODEL_PRESETS[0]["id"], "unsloth-qwen4-35b-a3b")
+        preset_ids = {p["id"] for p in MODEL_PRESETS}
+        for need in ("gemma4-26b-a4b", "gemma4-26b-a4b-qat", "gemma4-12b-qat", "qwen35-35b-a3b"):
+            self.assertIn(need, preset_ids)
+
+        mtp_files = [str(m.get("file") or "") for m in EXTERNAL_MTP_PRESETS]
+        self.assertTrue(any("mtp-gemma-4-26B-A4B" in f for f in mtp_files))
+        self.assertTrue(any("mtp-gemma-4-12B" in f for f in mtp_files))
+
+        self.assertEqual(len(SCENARIO_PRESETS), 4)
+        # Scenario 1: code_vision_pro toggles between UD-Q3_K_XL (with vision) and QAT 4-bit (without vision) on Free T4
+        s1_vis = resolve_scenario_deploy_config("code_vision_pro", mode="free", enable_vision=True)
+        self.assertEqual(s1_vis["model_repo"], "unsloth/gemma-4-26B-A4B-it-GGUF")
+        self.assertEqual(s1_vis["quant"], "UD-Q3_K_XL")
+        self.assertTrue(s1_vis["enable_vision"])
+        self.assertEqual(s1_vis["mtp_draft_max"], 4)
+        self.assertIn("mtp-gemma-4-26B-A4B", s1_vis["mtp_model_file"])
+        self.assertFalse(s1_vis["enable_tunnel"])
+
+        s1_novis = resolve_scenario_deploy_config("code_vision_pro", mode="free", enable_vision=False)
+        self.assertEqual(s1_novis["model_repo"], "unsloth/gemma-4-26B-A4B-it-qat-GGUF")
+        self.assertEqual(s1_novis["quant"], "UD-Q4_K_XL")
+        self.assertFalse(s1_novis["enable_vision"])
+        self.assertIn("mtp-gemma-4-26B-A4B", s1_novis["mtp_model_file"])
+
+        # Scenario 2: long_code_doc -> Gemma 4 12B QAT with 32K ctx and Q8_0 MTP
+        s2 = resolve_scenario_deploy_config("long_code_doc", mode="free", enable_vision=True)
+        self.assertEqual(s2["model_repo"], "unsloth/gemma-4-12B-it-qat-GGUF")
+        self.assertEqual(s2["ctx_size"], 32768)
+        self.assertEqual(s2["kv_cache_type"], "q8_0")
+        self.assertIn("mtp-gemma-4-12B", s2["mtp_model_file"])
+
+        # Scenario 3: qwen_agent_cn -> Qwen3.5-35B-A3B UD-IQ3_XXS
+        s3 = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", enable_vision=True)
+        self.assertEqual(s3["model_repo"], "unsloth/Qwen3.5-35B-A3B-GGUF")
+        self.assertEqual(s3["quant"], "UD-IQ3_XXS")
+        self.assertEqual(s3["mtp_draft_max"], 0)
+
+        # Scenario 4: qwen4_fast_uncensored -> official UD-IQ2_XXS + optional 199MB Heretic LoRA (never 32GB Heretic repo)
+        s4_clean = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", enable_vision=False, uncensored=False)
+        self.assertEqual(s4_clean["model_repo"], "unsloth/Qwen4-35B-A3B-GGUF")
+        self.assertEqual(s4_clean["quant"], "UD-IQ2_XXS")
+        self.assertEqual(s4_clean["lora_file"], "")
+
+        s4_un = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", enable_vision=False, uncensored=True)
+        self.assertEqual(s4_un["model_repo"], "unsloth/Qwen4-35B-A3B-GGUF")
+        self.assertIn("Heretic-v2-LoRA.gguf", s4_un["lora_file"])
+
+    def test_02_runtime_manager_auto_wires_gemma4_mtp_and_scenario_persistence(self):
+        with tempfile.TemporaryDirectory() as td:
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            try:
+                plan = rt.validate_deploy_request(
+                    {
+                        "mode": "free",
+                        "accounts": ["free-1"],
+                        "model_repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+                        "quant": "UD-Q3_K_XL",
+                        "enable_vision": True,
+                        "scenario_id": "code_vision_pro",
+                    },
+                    accounts=[{"account": "free-1", "tier": "free"}],
+                )
+                self.assertEqual(plan["model_family"], "gemma4")
+                self.assertFalse(plan["is_qwen4"])
+                self.assertEqual(plan["mtp_draft_max"], 4)
+                self.assertEqual(plan["mtp_model_repo"], "unsloth/gemma-4-26B-A4B-it-GGUF")
+                self.assertIn("mtp-gemma-4-26B-A4B", plan["mtp_model_file"])
+                self.assertEqual(plan["scenario_id"], "code_vision_pro")
+                self.assertFalse(plan["enable_tunnel"])
+            finally:
+                rt.shutdown()
+
+    def test_03_worker_supports_gemma4_external_mtp_sampling_and_no_engram_offload(self):
+        script = build_remote_worker_script({
+            "llama_tag": "b13098",
+            "model_repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+            "model_family": "gemma4",
+            "is_qwen4": False,
+            "quant": "UD-Q3_K_XL",
+            "mtp_draft_max": 4,
+            "mtp_model_repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+            "mtp_model_file": "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf",
+        })
+        ast.parse(script)
+        self.assertIn("gemma4-assistant", script)
+        # External MTP cache must isolate per-repo so Qwen4 and Gemma4 MTP files never collide
+        self.assertIn("_mtp/", script)
+
+        ns: Dict[str, Any] = {}
+        exec(compile(script, "<remote_worker_gemma4>", "exec"), ns)
+        help_full = (
+            "--lazy-mode --no-warmup --spec-type --spec-draft-p-min --cache-type-k-draft --cache-type-v-draft "
+            "--cache-reuse -md --gpu-layers-draft --chat-template-kwargs"
+        )
+        cmd = ns["_assemble_llama_cmd"](
+            server_dir="/content/llama/llama-b13098",
+            model_file="/content/models/qwen4/gemma4.gguf",
+            model_alias="gemma4-26b-a4b",
+            is_qwen4=False,
+            model_family="gemma4",
+            use_ctx=16384,
+            ubatch=1024,
+            kv_cache_type="q4_0",
+            sampling_profile="chat",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=4,
+            external_mtp_path="/content/models/qwen4/_mtp/gemma4/MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text=help_full,
+        )
+        # Gemma 4 MUST NOT pass Qwen4-only Engram CPU offload or Qwen4 presence-penalty=1.5
+        self.assertNotIn("per_layer_token_embd=CPU", cmd)
+        self.assertEqual(cmd[cmd.index("--presence-penalty") + 1], "0.0")
+        # Gemma 4 MUST enable draft-mtp with external drafter and -ngld 99
+        self.assertIn("--spec-type", cmd)
+        self.assertEqual(cmd[cmd.index("--spec-type") + 1], "draft-mtp")
+        self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "4")
+        self.assertIn("-md", cmd)
+        self.assertIn("-ngld", cmd)
+        self.assertEqual(cmd[cmd.index("--spec-draft-p-min") + 1], "0.20")
+
+    def test_04_worker_429_early_stop_and_asymptotic_progress_curve(self):
+        script = build_remote_worker_script({
+            "llama_tag": "b13098",
+            "model_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
+            "model_family": "gemma4",
+            "is_qwen4": False,
+            "quant": "UD-Q4_K_XL",
+        })
+        ast.parse(script)
+        # Must early-break out of tunnel retry loop on HTTP 429 instead of sleeping 3 rounds
+        self.assertIn("rate_limited_429", script)
+        # Must use asymptotic progress helper instead of flat-lining at 95%
+        ns: Dict[str, Any] = {}
+        exec(compile(script, "<remote_worker_prog>", "exec"), ns)
+        self.assertIn("_asymptotic_pct", ns)
+        p100 = ns["_asymptotic_pct"](100, 75.0)
+        p200 = ns["_asymptotic_pct"](200, 75.0)
+        self.assertGreater(p200, p100)
+        self.assertLessEqual(p200, 96.0)
+
+
+class TestDebugFixesV005(unittest.TestCase):
+    """Red-first TDD tests for v0.0.5 debug fixes: SSL heartbeat resilience, WinError 10054 mute, chat media externalization."""
+
+    def test_01_heartbeat_ssl_transient_backoff_and_remote_alive_tolerance(self):
+        import time
+
+        class FlakySslAdapter(FakeAdapter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fail = True
+                self.remote_alive = True
+                self.sync_calls = 0
+
+            def list_runtimes(self, *, sync_remote: bool = False) -> Dict[str, Any]:
+                if sync_remote:
+                    self.sync_calls += 1
+                if self.remote_alive:
+                    return {"runtimes": [{"account": "free-1", "session_name": "qwen4-studio", "gpu": "T4"}]}
+                return {"runtimes": []}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                if self.fail:
+                    raise RuntimeError("SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING]')")
+                return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "llama_alive": True, "gpu_name": "Tesla T4"}) + "\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = FlakySslAdapter()
+            rt = RuntimeManager(adapter=ad, data_dir=Path(td), cfg={})
+            try:
+                with rt._lock:
+                    rt._state.update({
+                        "mode": "free", "stage": "ready", "ready": True, "account": "free-1",
+                        "session_name": "qwen4-studio", "transport": "kernel_relay",
+                    })
+                    gen = rt._deploy_gen
+
+                # 3 consecutive transient SSL errors while remote session IS still alive -> MUST NOT drop ready!
+                for _ in range(3):
+                    rt._poll_remote_status_once("free-1", "qwen4-studio", expected_deploy_gen=gen, check_liveness=True)
+                self.assertTrue(rt.get_public_status()["ready"], "Remote alive + transient SSL glitch must tolerate >=3 retries")
+                self.assertGreaterEqual(ad.sync_calls, 1)
+                self.assertGreater(rt._hb_next_retry_at, time.time())
+
+                # 4th poll succeeds -> resets failure counter cleanly
+                ad.fail = False
+                rt._poll_remote_status_once("free-1", "qwen4-studio", expected_deploy_gen=gen, check_liveness=True)
+                self.assertTrue(rt.get_public_status()["ready"])
+                self.assertEqual(rt._hb_consecutive_failures, 0)
+            finally:
+                rt.shutdown()
+
+    def test_02_windows_proactor_10054_exception_filter_mutes_only_10054(self):
+        import main as studio_main
+
+        self.assertTrue(callable(getattr(studio_main, "_make_proactor_noise_handler", None)))
+        forwarded: List[Dict[str, Any]] = []
+        handler = studio_main._make_proactor_noise_handler(lambda _loop, ctx: forwarded.append(ctx))
+
+        class _FakeHandle:
+            def __repr__(self) -> str:
+                return "<Handle _ProactorBasePipeTransport._call_connection_lost(None)>"
+
+        err_10054 = ConnectionResetError(10054, "远程主机强迫关闭了一个现有的连接")
+        err_10054.winerror = 10054  # type: ignore[attr-defined]
+        handler(None, {"exception": err_10054, "handle": _FakeHandle(), "message": "Exception in callback _ProactorBasePipeTransport._call_connection_lost(None)"})
+        self.assertEqual(forwarded, [], "Benign WinError 10054 on _ProactorBasePipeTransport must be muted")
+
+        other_err = RuntimeError("real bug")
+        handler(None, {"exception": other_err, "message": "real failure"})
+        self.assertEqual(len(forwarded), 1)
+
+    def test_03_chat_media_externalization_api_hydration_traversal_guard_and_delete_cleanup(self):
+        # Build a realistic >2.5KB base64 JPEG payload
+        raw_img = b"\xff\xd8\xff\xe0" + (b"ABCD1234" * 400) + b"\xff\xd9"
+        b64_url = "data:image/jpeg;base64," + base64.b64encode(raw_img).decode("ascii")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081", "enable_vision": True})
+            cid = client.post("/api/chats", json={"title": "media-test"}).json()["chat"]["id"]
+
+            r1 = client.post(f"/api/chats/{cid}/stream", json={"text": "分析图片", "images": [b64_url]})
+            self.assertEqual(r1.status_code, 200, r1.text)
+
+            # Chat JSON on disk MUST NOT inline the huge base64 blob; must point to /api/chat-media/...
+            chat_json_path = tmp / "chats" / f"{cid}.json"
+            raw_json_txt = chat_json_path.read_text(encoding="utf-8")
+            self.assertNotIn("data:image/jpeg;base64,", raw_json_txt)
+            self.assertIn(f"/api/chat-media/{cid}/", raw_json_txt)
+
+            # Extract media URL and verify GET serves exact bytes
+            saved_chat = json.loads(raw_json_txt)
+            parts = saved_chat["messages"][0]["content"]
+            media_url = [p["image_url"]["url"] for p in parts if p.get("type") == "image_url"][0]
+            rm = client.get(media_url)
+            self.assertEqual(rm.status_code, 200)
+            self.assertEqual(rm.content, raw_img)
+
+            # Path traversal must be rejected
+            r_bad = client.get(f"/api/chat-media/{cid}/..%5C..%5Csecret.txt")
+            self.assertIn(r_bad.status_code, (400, 404))
+
+            # Turn 2 follow-up: upstream MUST receive hydrated data:image/jpeg;base64,... for the historical image!
+            r2 = client.post(f"/api/chats/{cid}/stream", json={"text": "再看一眼细节"})
+            self.assertEqual(r2.status_code, 200)
+            hist_user = fake_up.captured_requests[-1]["messages"][1]["content"]
+            hist_img_urls = [p["image_url"]["url"] for p in hist_user if isinstance(p, dict) and p.get("type") == "image_url"]
+            self.assertEqual(hist_img_urls, [b64_url])
+
+            # Deleting chat cascades cleanup to chat_media/<cid>
+            media_dir = tmp / "chat_media" / cid
+            self.assertTrue(media_dir.is_dir())
+            rd = client.delete(f"/api/chats/{cid}")
+            self.assertEqual(rd.status_code, 200)
+            self.assertFalse(media_dir.exists())
+
+    def test_04_studio_config_exposes_scenarios_and_defaults_tunnel_off(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=FakeUpstream(),
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            cfg = client.get("/api/studio/config").json()["config"]
+            self.assertIn("scenario_presets", cfg)
+            self.assertEqual(len(cfg["scenario_presets"]), 4)
+            self.assertEqual(cfg.get("active_scenario"), "code_vision_pro")
+            self.assertFalse(cfg.get("default_enable_tunnel", True))
+
+
+class TestSimpleDeployUiContractV005(unittest.TestCase):
+    """Red-first TDD tests for v0.0.5 2-step scenario card deploy UI & accessible native <details> drawers."""
+
+    def test_01_index_html_has_2step_scenario_cards_switches_and_accessible_details_drawers(self):
+        import re as _re
+
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="scenario-card-grid"', html_txt)
+        self.assertIn('id="simple-vision-toggle"', html_txt)
+        self.assertIn('id="simple-uncensored-toggle"', html_txt)
+        self.assertIn('id="scenario-live-summary"', html_txt)
+        for drawer_id in ("drawer-accounts", "drawer-drive", "drawer-advanced"):
+            self.assertIn(f'id="{drawer_id}"', html_txt)
+        # Accessibility rule (modern-web-guidance accordion): never place h1-h6 headings inside <summary>
+        for m in _re.finditer(r"<summary\b[^>]*>(.*?)</summary>", html_txt, flags=_re.S | _re.I):
+            self.assertNotRegex(m.group(1), r"<h[1-6]\b", "Never nest heading elements inside <summary>")
+
+    def test_02_app_js_wires_scenario_cards_vision_switch_uncensored_switch_and_heretic_warning(self):
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("scenario_presets", js_txt)
+        self.assertIn("applyScenarioCard", js_txt)
+        self.assertIn("simple-vision-toggle", js_txt)
+        self.assertIn("simple-uncensored-toggle", js_txt)
+        self.assertIn("scenario-live-summary", js_txt)
+        self.assertIn("Heretic-v2", js_txt)
+
+    def test_03_runtime_col_prevents_flex_shrink_clipping_and_defers_account_drawer_auto_open(self):
+        css_txt = (TOOL_ROOT / "src" / "static" / "styles.css").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        # Flex children of scrollable .runtime-col (especially <details class="fold-card">) MUST NOT shrink-clip!
+        self.assertIn(".runtime-col > *", css_txt)
+        self.assertIn("flex-shrink: 0", css_txt)
+        # Do not auto-open #drawer-accounts before /api/accounts has finished loading
+        self.assertIn("accountsLoaded", js_txt)
+
+    def test_04_ui_and_prompts_are_model_aware_not_hardcoded_qwen4(self):
+        from core.chat_store import DEFAULT_SYSTEM_PROMPTS
+
+        self.assertNotIn("Qwen4-35B-A3B", DEFAULT_SYSTEM_PROMPTS[0]["prompt"])
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        worker_txt = (TOOL_ROOT / "src" / "core" / "remote_qwen4_worker.py").read_text(encoding="utf-8")
+        self.assertIn("getActiveModelDisplayName", js_txt)
+        self.assertNotIn("开始与 Qwen4-35B-A3B 对话", js_txt)
+        self.assertNotIn('"🤖 Qwen4-35B-A3B"', js_txt)
+        self.assertNotIn("Qwen4-35B-A3B 多模态对话", html_txt)
+        self.assertNotIn("Qwen4-35B-A3B 推理服务已就绪", worker_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

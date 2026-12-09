@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
 try:
     from ..core.benchmark_runner import clear_benchmark_history, load_benchmark_history, run_runtime_benchmark
@@ -27,9 +27,11 @@ try:
     from ..core.desktop_shell import compute_disk_build_id
     from ..core.model_catalog import (
         DEFAULT_MODEL_REPO,
+        DEFAULT_SCENARIO_ID,
         EXTERNAL_MTP_PRESETS,
         LORA_PRESETS,
         MODEL_PRESETS,
+        SCENARIO_PRESETS,
         inspect_hf_model_repo,
     )
     from ..core.storage_utils import (
@@ -50,9 +52,11 @@ except (ImportError, ValueError):
     from core.desktop_shell import compute_disk_build_id  # type: ignore
     from core.model_catalog import (  # type: ignore
         DEFAULT_MODEL_REPO,
+        DEFAULT_SCENARIO_ID,
         EXTERNAL_MTP_PRESETS,
         LORA_PRESETS,
         MODEL_PRESETS,
+        SCENARIO_PRESETS,
         inspect_hf_model_repo,
     )
     from core.storage_utils import (  # type: ignore
@@ -129,6 +133,7 @@ def create_studio_router(
     local_override_keys = (
         "gateway_api_key",
         "preferred_mode",
+        "active_scenario",
         "default_model_repo",
         "default_quant_free",
         "default_quant_pro",
@@ -136,6 +141,7 @@ def create_studio_router(
         "default_ctx_pro",
         "default_enable_vision_free",
         "default_enable_vision_pro",
+        "default_enable_tunnel",
         "default_mtp_draft_max",
         "default_mtp_model_repo",
         "default_mtp_model_file",
@@ -249,6 +255,7 @@ def create_studio_router(
                 "ollama_base_url": f"http://127.0.0.1:{port}",
                 "gateway_api_key": str(cfg.get("gateway_api_key") or ""),
                 "preferred_mode": str(cfg.get("preferred_mode") or "free"),
+                "active_scenario": str(cfg.get("active_scenario") or DEFAULT_SCENARIO_ID),
                 "default_model_repo": str(cfg.get("default_model_repo") or DEFAULT_MODEL_REPO),
                 "default_quant_free": str(cfg.get("default_quant_free") or "UD-IQ2_XXS"),
                 "default_quant_pro": str(cfg.get("default_quant_pro") or "UD-IQ3_XXS"),
@@ -256,6 +263,7 @@ def create_studio_router(
                 "default_ctx_pro": int(cfg.get("default_ctx_pro") or 16384),
                 "default_enable_vision_free": bool(cfg.get("default_enable_vision_free", False)),
                 "default_enable_vision_pro": bool(cfg.get("default_enable_vision_pro", True)),
+                "default_enable_tunnel": bool(cfg.get("default_enable_tunnel", False)),
                 "default_mtp_draft_max": int(cfg.get("default_mtp_draft_max") if cfg.get("default_mtp_draft_max") is not None else 3),
                 "default_mtp_model_repo": str(cfg.get("default_mtp_model_repo") or ""),
                 "default_mtp_model_file": str(cfg.get("default_mtp_model_file") or ""),
@@ -275,6 +283,7 @@ def create_studio_router(
                 "drive_account": str(cfg.get("drive_account") or "auto"),
                 "drive_root_folder": str(cfg.get("drive_root_folder") or "ColabQwen4Studio"),
                 "model_presets": MODEL_PRESETS,
+                "scenario_presets": SCENARIO_PRESETS,
                 "external_mtp_presets": EXTERNAL_MTP_PRESETS,
                 "lora_presets": LORA_PRESETS,
                 "system_presets": DEFAULT_SYSTEM_PROMPTS,
@@ -427,6 +436,7 @@ def create_studio_router(
                 updates: Dict[str, Any] = {
                     "preferred_mode": dep_mode,
                     "default_model_repo": str(st.get("model_repo") or p.get("model_repo") or cfg.get("default_model_repo") or DEFAULT_MODEL_REPO),
+                    "default_enable_tunnel": bool(st.get("enable_tunnel", False)),
                     "pro_idle_stop_minutes": int(st.get("pro_idle_stop_minutes") or cfg.get("pro_idle_stop_minutes") or 30),
                     "default_mtp_draft_max": int(st.get("mtp_draft_max") if st.get("mtp_draft_max") is not None else cfg.get("default_mtp_draft_max", 3)),
                     "default_mtp_model_repo": str(st.get("mtp_model_repo") or ""),
@@ -449,6 +459,8 @@ def create_studio_router(
                     updates["default_quant_free"] = str(st.get("quant") or cfg.get("default_quant_free") or "UD-IQ2_XXS")
                     updates["default_ctx_free"] = int(st.get("ctx_size") or cfg.get("default_ctx_free") or 8192)
                     updates["default_enable_vision_free"] = bool(st.get("enable_vision", False))
+                if st.get("scenario_id") or p.get("scenario_id"):
+                    updates["active_scenario"] = str(st.get("scenario_id") or p.get("scenario_id") or "")
                 _persist_local_cfg(updates)
             return res
         except (ValueError, RuntimeError, BridgeAdapterError) as exc:
@@ -598,6 +610,20 @@ def create_studio_router(
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.get("/api/chat-media/{chat_id}/{filename}")
+    def api_get_chat_media(chat_id: str, filename: str):
+        try:
+            fp, mime = chat_store.resolve_media_path(chat_id, filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return Response(
+            content=fp.read_bytes(),
+            media_type=mime,
+            headers={"Cache-Control": "private, max-age=86400"},
+        )
+
     @router.post("/api/chats/{chat_id}/stream")
     async def api_chat_stream(chat_id: str, payload: Dict[str, Any], request: Request):
         try:
@@ -703,6 +729,8 @@ def create_studio_router(
                 if had_img:
                     txt_parts.append("[历史图片已省略：当前运行时为纯文本模式]")
                 mc = "\n".join(txt_parts).strip()
+            elif vision_enabled and isinstance(mc, list):
+                mc = chat_store.hydrate_content_for_upstream(mc)
             messages_to_send.append({"role": m["role"], "content": mc})
         messages_to_send.append({"role": "user", "content": outgoing_user_content})
 

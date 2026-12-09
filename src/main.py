@@ -6,6 +6,7 @@ Colab Qwen4 Studio — Standalone Desktop WebUI, Multimodal Chat, ReAct Agent & 
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import sys
@@ -77,7 +78,7 @@ from core.desktop_shell import (  # noqa: E402
     run_desktop_main,
 )
 from core.doc_manager import DocManager  # noqa: E402
-from core.model_catalog import DEFAULT_MODEL_REPO  # noqa: E402
+from core.model_catalog import DEFAULT_MODEL_REPO, DEFAULT_SCENARIO_ID  # noqa: E402
 from core.runtime_manager import RuntimeManager  # noqa: E402
 from core.upstream_client import UpstreamInferenceClient  # noqa: E402
 from routers.gateway_router import create_gateway_router  # noqa: E402
@@ -99,6 +100,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "http_proxy": "",
     "gateway_api_key": "",
     "preferred_mode": "free",
+    "active_scenario": DEFAULT_SCENARIO_ID,
     "default_model_repo": DEFAULT_MODEL_REPO,
     "default_quant_free": "UD-IQ2_XXS",
     "default_quant_pro": "UD-IQ3_XXS",
@@ -106,6 +108,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "default_ctx_pro": 16384,
     "default_enable_vision_free": False,
     "default_enable_vision_pro": True,
+    "default_enable_tunnel": False,
     "llama_tag": "b13098",
     "default_mtp_draft_max": 3,
     "default_mtp_model_repo": "",
@@ -147,6 +150,25 @@ _PUBLIC_GATEWAY_PATHS = frozenset({
 
 def _is_public_gateway_path(path: str) -> bool:
     return path.startswith("/v1/") or path in _PUBLIC_GATEWAY_PATHS
+
+
+def _make_proactor_noise_handler(orig_handler: Optional[Callable[[Any, Dict[str, Any]], None]] = None):
+    """Filter benign Windows ProactorEventLoop WinError 10054 reset noise on closed client sockets."""
+
+    def _handler(loop: Any, context: Dict[str, Any]) -> None:
+        exc = context.get("exception")
+        winerr = getattr(exc, "winerror", None)
+        if isinstance(exc, ConnectionResetError) and winerr == 10054:
+            msg = str(context.get("message") or "")
+            h_repr = repr(context.get("handle") or "")
+            if "_ProactorBasePipeTransport._call_connection_lost" in msg or "_ProactorBasePipeTransport._call_connection_lost" in h_repr:
+                return
+        if callable(orig_handler):
+            orig_handler(loop, context)
+        elif loop is not None and hasattr(loop, "default_exception_handler"):
+            loop.default_exception_handler(context)
+
+    return _handler
 
 
 def _is_loopback_origin(origin: str) -> bool:
@@ -217,7 +239,16 @@ def create_app(
     }
     logger = log_fn or (lambda msg: print(msg, flush=True))
 
-    app = FastAPI(title=SHELL_CFG.app_title, version="1.0.0")
+    @contextlib.asynccontextmanager
+    async def _app_lifespan(_app: FastAPI):
+        if sys.platform == "win32":
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_running_loop()
+                orig = loop.get_exception_handler()
+                loop.set_exception_handler(_make_proactor_noise_handler(orig))
+        yield
+
+    app = FastAPI(title=SHELL_CFG.app_title, version="1.0.0", lifespan=_app_lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],

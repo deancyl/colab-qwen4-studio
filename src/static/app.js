@@ -12,6 +12,7 @@
       system_presets: [],
     },
     accounts: [],
+    accountsLoaded: false,
     runtime: null,
     chats: [],
     activeChatId: null,
@@ -21,6 +22,8 @@
     driveSelected: new Map(),
     driveFiles: [],
     modelPresets: [],
+    scenarioPresets: [],
+    activeScenario: "",
     externalMtpPresets: [],
     loraPresets: [],
     benchmarks: [],
@@ -41,6 +44,52 @@
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  const _MODEL_DISPLAY_MAP = {
+    "gemma4-26b-a4b": "Gemma 4 26B-A4B",
+    "gemma4-26b-a4b-qat": "Gemma 4 26B-A4B QAT",
+    "gemma4-12b-qat": "Gemma 4 12B QAT",
+    "qwen3.5-35b-a3b": "Qwen3.5-35B-A3B",
+    "qwen4-35b-a3b": "Qwen4-35B-A3B",
+    "qwen4-35b-a3b-uncensored": "Qwen4-35B-A3B-Uncensored",
+    "qwen4-35b-a3b-heretic": "Qwen4-35B-A3B-Heretic",
+  };
+
+  function formatModelDisplayName(rawModelId) {
+    const id = String(rawModelId || "").trim();
+    if (!id) return "云端大模型";
+    const key = id.toLowerCase();
+    return _MODEL_DISPLAY_MAP[key] || id;
+  }
+
+  function getActiveModelId() {
+    if (state.runtime && (state.runtime.ready || (state.runtime.stage && state.runtime.stage !== "idle")) && state.runtime.model) {
+      return String(state.runtime.model).trim();
+    }
+    const repoVal = ($("#deploy-model-repo")?.value || "").trim();
+    if (repoVal) {
+      const preset = (state.modelPresets || []).find((p) => p.repo_id.toLowerCase() === repoVal.toLowerCase());
+      if (preset && preset.model_alias) return preset.model_alias;
+      const tail = repoVal.split("/").pop() || "";
+      const clean = tail.replace(/-gguf$/i, "").trim();
+      if (clean) return clean;
+    }
+    return String(state.runtime?.model || state.config?.direct_model || "gemma4-26b-a4b").trim();
+  }
+
+  function getActiveModelDisplayName() {
+    return formatModelDisplayName(getActiveModelId());
+  }
+
+  function syncDynamicModelLabels() {
+    const emptyH2 = $("#chat-empty-title");
+    if (emptyH2) {
+      emptyH2.textContent = `开始与 ${getActiveModelDisplayName()} 对话`;
+    }
+    if (state.activeTab === "gateway") {
+      renderSnippets();
+    }
+  }
 
   function toast(msg) {
     const host = $("#toast-container");
@@ -401,12 +450,14 @@
     if (!isDirect) {
       const isPro = mode === "pro";
       $("#colab-panel-title").textContent = isPro
-        ? "2. 选择 Pro 账号与高配显卡（完事/闲置自动止费）"
-        : "2. 选择 Free 账号与 T4 量化参数（零费用）";
+        ? "1. 选择 Pro 高配场景（完事 / 闲置自动止费）"
+        : "1. 选择 Free T4 场景（全自动匹配最优模型与加速参数）";
       const costBadge = $("#colab-cost-badge");
       costBadge.textContent = isPro ? "Pro 付费模式 · 消耗 CCU" : "零费用模式 · 绝不触碰 Pro";
       costBadge.className = `badge ${isPro ? "badge-pro" : "badge-free"}`;
 
+      const gpuWrap = $("#wrap-deploy-gpu");
+      if (gpuWrap) gpuWrap.hidden = !isPro;
       const gpuSel = $("#deploy-gpu");
       gpuSel.replaceChildren();
       const gpuOpts = isPro
@@ -425,19 +476,23 @@
       }
       const savedCtx = isPro
         ? Number(state.config.default_ctx_pro || 16384)
-        : Number(state.config.default_ctx_free || 8192);
+        : Number(state.config.default_ctx_free || 16384);
       const savedVision = isPro
         ? (state.config.default_enable_vision_pro !== undefined ? Boolean(state.config.default_enable_vision_pro) : true)
         : Boolean(state.config.default_enable_vision_free);
       $("#deploy-ctx").value = String(savedCtx);
       $("#deploy-vision").checked = savedVision;
+      if ($("#simple-vision-toggle")) $("#simple-vision-toggle").checked = savedVision;
       $("#wrap-high-mem").hidden = !isPro;
       $("#wrap-pro-idle").hidden = !isPro;
       if ($("#wrap-n-parallel")) $("#wrap-n-parallel").hidden = !isPro;
       if (!isPro && $("#deploy-n-parallel")) $("#deploy-n-parallel").value = "1";
-      $("#free-ram-warning").hidden = isPro;
-      syncQuantDefaultForMode();
-      syncV004ControlsUI();
+      if (state.activeScenario) {
+        applyScenarioCard(state.activeScenario, { silent: true, preserveSwitches: true });
+      } else {
+        syncQuantDefaultForMode();
+        syncV004ControlsUI();
+      }
       renderAccountList();
     }
   }
@@ -562,6 +617,202 @@
       } else {
         loraHint.textContent = "可选：官方 UD-IQ2_XXS 叠加 199MB Heretic-v2 LoRA = 无审查 + T4 最快速度。";
       }
+    }
+    const repoLow = ($("#deploy-model-repo")?.value || "").trim().toLowerCase();
+    const isHereticBig = repoLow.includes("heretic-v2-gguf") || repoLow.includes("os-software/qwen4");
+    const hereticBanner = $("#heretic-bigtable-banner");
+    if (hereticBanner) {
+      hereticBanner.hidden = isPro || !isHereticBig;
+    }
+    const freeWarn = $("#free-ram-warning");
+    if (freeWarn) {
+      const isQwen4Repo = repoLow.includes("qwen4") || repoLow.includes("qwen-4");
+      freeWarn.hidden = isPro || !(isQwen4Repo && visOn);
+    }
+    if ($("#simple-vision-toggle")) {
+      $("#simple-vision-toggle").checked = visOn;
+    }
+    if ($("#simple-uncensored-toggle")) {
+      const loraVal = ($("#deploy-lora")?.value || "").toLowerCase();
+      $("#simple-uncensored-toggle").checked = loraVal.includes("heretic");
+    }
+    const visNote = $("#simple-vision-note");
+    if (visNote) {
+      if (state.activeScenario === "code_vision_pro" && !isPro) {
+        visNote.textContent = visOn ? "（UD-Q3_K_XL 12.0G + 视觉全显存）" : "（已自动升官方 QAT 4-bit 无损版 13.3G）";
+      } else if (state.activeScenario === "long_code_doc") {
+        visNote.textContent = "（163MB 超轻视觉 · 32K 长上下文）";
+      } else {
+        visNote.textContent = "";
+      }
+    }
+    updateScenarioSummaryUI();
+  }
+
+  function updateScenarioSummaryUI() {
+    const bar = $("#scenario-live-summary");
+    if (!bar) return;
+    const isPro = state.runtimeMode === "pro";
+    const repoVal = ($("#deploy-model-repo")?.value || "").trim();
+    const preset = state.modelPresets.find((p) => p.repo_id.toLowerCase() === repoVal.toLowerCase());
+    const modelName = preset ? preset.model_alias : (repoVal || "未选择模型");
+    const quant = $("#deploy-quant")?.value || "-";
+    const ctx = Number($("#deploy-ctx")?.value || 16384);
+    const visOn = Boolean($("#deploy-vision")?.checked);
+    const mtpN = Number($("#deploy-mtp")?.value || 0);
+    const extMtp = ($("#deploy-mtp-external")?.value || "").trim();
+    const loraVal = ($("#deploy-lora")?.value || "").trim();
+    const tunnelOn = Boolean($("#deploy-tunnel")?.checked);
+    const kv = $("#deploy-kv-cache")?.value || "q4_0";
+    const gpu = isPro ? ($("#deploy-gpu")?.value || "L4") : "Free T4 16GB";
+    const parts = [
+      `当前生效：${gpu}`,
+      `模型 ${modelName}`,
+      `量化 ${quant}`,
+      visOn ? "视觉开" : "纯文本",
+      mtpN > 0 ? (extMtp ? `MTP n=${mtpN} (外挂加速)` : `MTP n=${mtpN}`) : "标准解码",
+      `上下文 ${Math.round(ctx / 1024)}K · KV=${kv}`,
+      loraVal ? "已挂 Heretic LoRA (199MB)" : "",
+      tunnelOn ? "Cloudflared 隧道" : "WebSocket 实时流式热通道",
+    ].filter(Boolean);
+    bar.textContent = parts.join(" · ");
+    syncDynamicModelLabels();
+  }
+
+  function renderScenarioCards() {
+    const grid = $("#scenario-card-grid");
+    if (!grid) return;
+    grid.replaceChildren();
+    const list = Array.isArray(state.scenarioPresets) ? state.scenarioPresets : [];
+    for (const sc of list) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `scenario-card${state.activeScenario === sc.id ? " active" : ""}`;
+      btn.dataset.scenarioId = sc.id;
+      btn.setAttribute("aria-pressed", state.activeScenario === sc.id ? "true" : "false");
+
+      const head = document.createElement("div");
+      head.className = "scenario-card-head";
+      const title = document.createElement("span");
+      title.className = "scenario-card-title";
+      title.textContent = `${sc.icon || ""} ${sc.title}`;
+      const badge = document.createElement("span");
+      badge.className = `badge ${sc.id === "code_vision_pro" ? "badge-free" : "badge-muted"}`;
+      badge.textContent = sc.badge || "";
+      head.append(title, badge);
+
+      const sub = document.createElement("div");
+      sub.className = "scenario-card-sub";
+      sub.textContent = sc.subtitle || "";
+
+      const speed = document.createElement("div");
+      speed.className = "scenario-card-speed";
+      speed.textContent = sc.speed_hint || "";
+
+      const desc = document.createElement("div");
+      desc.className = "scenario-card-desc";
+      desc.textContent = sc.desc || "";
+
+      btn.append(head, sub, speed, desc);
+      btn.addEventListener("click", () => applyScenarioCard(sc.id, { userClicked: true }));
+      grid.appendChild(btn);
+    }
+  }
+
+  function applyScenarioCard(scenarioId, opts = {}) {
+    const { userClicked = false, silent = false, preserveSwitches = false } = opts;
+    const sc = (state.scenarioPresets || []).find((x) => x.id === scenarioId);
+    if (!sc) return;
+    state.activeScenario = sc.id;
+    const isPro = state.runtimeMode === "pro";
+
+    const visToggle = $("#simple-vision-toggle");
+    const uncToggle = $("#simple-uncensored-toggle");
+    const wrapUnc = $("#wrap-simple-uncensored");
+    if (wrapUnc) wrapUnc.hidden = !sc.supports_uncensored;
+
+    let visOn = preserveSwitches && visToggle ? Boolean(visToggle.checked) : Boolean(sc.default_vision);
+    if (isPro && !preserveSwitches && sc.supports_vision) visOn = true;
+    if (visToggle) visToggle.checked = visOn;
+    const uncOn = Boolean(sc.supports_uncensored && uncToggle && uncToggle.checked);
+
+    let targetRepo = "unsloth/gemma-4-26B-A4B-it-GGUF";
+    let targetQuant = "UD-Q3_K_XL";
+    let targetCtx = 16384;
+    let targetMtp = 4;
+    let targetMtpFile = "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf";
+    let targetKv = "q4_0";
+    let targetSampling = "coding";
+    let targetLora = "";
+
+    if (sc.id === "code_vision_pro") {
+      const useQat = isPro || !visOn;
+      targetRepo = useQat ? "unsloth/gemma-4-26B-A4B-it-qat-GGUF" : "unsloth/gemma-4-26B-A4B-it-GGUF";
+      targetQuant = useQat ? "UD-Q4_K_XL" : "UD-Q3_K_XL";
+      targetCtx = isPro ? 32768 : 16384;
+      targetMtp = 4;
+      targetMtpFile = isPro ? "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf" : "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf";
+      targetKv = isPro ? "q8_0" : "q4_0";
+      targetSampling = "coding";
+    } else if (sc.id === "long_code_doc") {
+      targetRepo = "unsloth/gemma-4-12B-it-qat-GGUF";
+      targetQuant = "UD-Q4_K_XL";
+      targetCtx = isPro ? 65536 : 32768;
+      targetMtp = 4;
+      targetMtpFile = "MTP/mtp-gemma-4-12B-it-Q8_0.gguf";
+      targetKv = "q8_0";
+      targetSampling = "coding";
+    } else if (sc.id === "qwen_agent_cn") {
+      targetRepo = "unsloth/Qwen3.5-35B-A3B-GGUF";
+      targetQuant = isPro ? "UD-IQ4_XS" : "UD-IQ3_XXS";
+      targetCtx = isPro ? 32768 : 16384;
+      targetMtp = 0;
+      targetMtpFile = "";
+      targetKv = isPro ? "q8_0" : "q4_0";
+      targetSampling = "coding";
+    } else if (sc.id === "qwen4_fast_uncensored") {
+      targetRepo = "unsloth/Qwen4-35B-A3B-GGUF";
+      targetQuant = isPro ? "UD-IQ3_XXS" : "UD-IQ2_XXS";
+      targetCtx = isPro ? 32768 : 16384;
+      targetMtp = 3;
+      targetMtpFile = "";
+      targetKv = isPro ? "q8_0" : "q4_0";
+      targetSampling = "chat";
+      targetLora = uncOn ? "lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf" : "";
+    }
+
+    const preset = state.modelPresets.find((p) => p.repo_id.toLowerCase() === targetRepo.toLowerCase());
+    if ($("#deploy-model-preset")) {
+      $("#deploy-model-preset").value = preset ? preset.id : "__custom__";
+    }
+    if ($("#deploy-model-repo")) $("#deploy-model-repo").value = targetRepo;
+    if (preset) {
+      populateQuantOptions(preset.quants || [], targetQuant);
+    } else if ($("#deploy-quant")) {
+      $("#deploy-quant").value = targetQuant;
+    }
+    if ($("#deploy-ctx")) $("#deploy-ctx").value = String(targetCtx);
+    if ($("#deploy-vision")) $("#deploy-vision").checked = visOn;
+    if ($("#deploy-mtp")) $("#deploy-mtp").value = String(targetMtp);
+    populateExternalMtpOptions(targetMtpFile ? [targetMtpFile] : [], targetRepo, targetMtpFile);
+    if ($("#deploy-kv-cache")) $("#deploy-kv-cache").value = targetKv;
+    if ($("#deploy-sampling")) $("#deploy-sampling").value = targetSampling;
+    if ($("#deploy-cache-reuse")) $("#deploy-cache-reuse").value = "256";
+    if ($("#deploy-moe-cache")) $("#deploy-moe-cache").checked = false;
+    if ($("#deploy-moe-mib")) $("#deploy-moe-mib").value = "0";
+    if ($("#deploy-moe-cpu-share")) $("#deploy-moe-cpu-share").value = "0";
+    if ($("#deploy-n-parallel")) $("#deploy-n-parallel").value = "1";
+    if ($("#deploy-tunnel")) $("#deploy-tunnel").checked = false;
+    populateLoraOptions([], "", targetLora);
+
+    for (const card of $$("#scenario-card-grid .scenario-card")) {
+      const isAct = card.dataset.scenarioId === sc.id;
+      card.classList.toggle("active", isAct);
+      card.setAttribute("aria-pressed", isAct ? "true" : "false");
+    }
+    syncV004ControlsUI();
+    if (userClicked && !silent) {
+      toast(`已选「${sc.title}」，点击「🚀 一键启动算力」即可部署`);
     }
   }
 
@@ -737,6 +988,8 @@
       badge.className = "badge badge-idle";
       return;
     }
+    const sumText = $("#drive-summary-text");
+    const driveDrawer = $("#drawer-drive");
     if (st.enabled) {
       badge.textContent = `已连接 (${st.account})`;
       badge.className = "badge badge-ready";
@@ -744,11 +997,14 @@
         ? `剩余 ${st.storage_free_gb} / ${st.storage_total_gb} GB`
         : "空间充足";
       detail.textContent = `✅ 账号 ${st.account} (${st.email || "-"}) · 目录 ${st.root_folder}/Docs & ParsedCache · ${quotaTxt}`;
+      if (sumText) sumText.textContent = `☁️ 云端文档库已就绪（${st.account} · ${quotaTxt}）`;
     } else {
       badge.textContent = st.drive_enabled_setting === false ? "已暂停" : "需授权/启用";
       badge.className = "badge badge-idle";
       detail.textContent = st.reason || "Google Drive 暂不可用";
+      if (sumText) sumText.textContent = `☁️ 云端文档库：${st.drive_enabled_setting === false ? "已暂停" : "需授权或启用（点此展开）"}`;
       if (st.action_required && st.action_required.url) {
+        if (driveDrawer) driveDrawer.open = true;
         actBox.hidden = false;
         const p = document.createElement("div");
         p.textContent = st.action_required.message || "需要在浏览器中完成一次前置授权。";
@@ -1110,13 +1366,34 @@
     host.replaceChildren();
     const targetTier = state.runtimeMode === "pro" ? "pro" : "free";
     const filtered = state.accounts.filter((a) => (a.tier || "free").toLowerCase() === targetTier);
+    const accSumText = $("#accounts-summary-text");
+    const accSumBadge = $("#accounts-summary-badge");
+    const accDrawer = $("#drawer-accounts");
 
     if (filtered.length === 0) {
+      if (accSumText) {
+        accSumText.textContent = state.accountsLoaded
+          ? `👤 ${targetTier.toUpperCase()} 账号池：暂无可用账号（请绑定 Google 账号）`
+          : `👤 ${targetTier.toUpperCase()} 账号池：正在检测...`;
+      }
+      if (accSumBadge) {
+        accSumBadge.textContent = state.accountsLoaded ? "需绑定" : "检测中";
+        accSumBadge.className = `badge ${state.accountsLoaded ? "badge-warn" : "badge-idle"}`;
+      }
+      if (accDrawer && state.accountsLoaded) accDrawer.open = true;
       const box = document.createElement("div");
       box.className = "notice-box";
       box.textContent = `当前未找到 ${targetTier.toUpperCase()} 级别账号。请点击右上角「+ 绑定 Google 账号」或刷新账号列表。`;
       host.appendChild(box);
       return;
+    }
+    const activeNodes = filtered.reduce((sum, a) => sum + (Array.isArray(a.active_runtimes) ? a.active_runtimes.length : 0), 0);
+    if (accSumText) {
+      accSumText.textContent = `👤 ${targetTier.toUpperCase()} 账号池：已托管 ${filtered.length} 个账号 · 自动轮换${activeNodes > 0 ? `（${activeNodes} 个在线）` : ""}`;
+    }
+    if (accSumBadge) {
+      accSumBadge.textContent = activeNodes > 0 ? `${activeNodes} 运行中` : `${filtered.length} 可用`;
+      accSumBadge.className = `badge ${activeNodes > 0 ? "badge-busy" : "badge-free"}`;
     }
 
     for (const acc of filtered) {
@@ -1246,6 +1523,7 @@
     if (!rt) return;
     state.runtime = rt;
     _lastDeployPollTs = Date.now();
+    syncDynamicModelLabels();
     const badge = $("#status-badge");
     const hwBadge = $("#hw-badge");
     const stageBadge = $("#telemetry-stage");
@@ -1495,6 +1773,7 @@
     try {
       const res = await apiJson(`/api/accounts?refresh=${refreshRemote ? "true" : "false"}`);
       state.accounts = res.accounts || [];
+      state.accountsLoaded = true;
       renderAccountList();
       syncDriveAccountOptions();
     } catch (err) {
@@ -1553,7 +1832,8 @@
     row.className = `msg-row ${role}`;
     const lbl = document.createElement("div");
     lbl.className = "msg-role";
-    lbl.textContent = role === "user" ? "👤 你" : "🤖 Qwen4-35B-A3B";
+    const botLabel = meta && meta.model ? formatModelDisplayName(meta.model) : getActiveModelDisplayName();
+    lbl.textContent = role === "user" ? "👤 你" : `🤖 ${botLabel}`;
 
     const bubble = document.createElement("div");
     bubble.className = "msg-bubble";
@@ -1618,7 +1898,8 @@
       const empty = document.createElement("div");
       empty.className = "empty-state";
       const h2 = document.createElement("h2");
-      h2.textContent = "开始与 Qwen4-35B-A3B 对话";
+      h2.id = "chat-empty-title";
+      h2.textContent = `开始与 ${getActiveModelDisplayName()} 对话`;
       const p = document.createElement("p");
       p.textContent = "支持文本流式推理、图片视觉理解、以及短视频自动关键帧分析。";
       empty.append(h2, p);
@@ -2102,7 +2383,9 @@
     const oai = state.config.openai_base_url;
     const oll = state.config.ollama_base_url;
     const key = state.config.gateway_api_key || "not-needed";
-    const curCtx = Number(state.runtime?.ctx_size || (state.runtimeMode === "pro" ? 65536 : 32768));
+    const curCtx = Number(state.runtime?.ctx_size || (state.runtimeMode === "pro" ? 65536 : 16384));
+    const curModelId = getActiveModelId();
+    const curModelLabel = getActiveModelDisplayName();
     $("#gw-openai-url").textContent = oai;
     if ($("#gw-anthropic-url")) $("#gw-anthropic-url").textContent = oll;
     $("#gw-ollama-url").textContent = oll;
@@ -2111,27 +2394,27 @@
     const snippets = [
       {
         title: "Codex CLI / Desktop (~/.codex/config.toml · 原生 Responses API)",
-        code: `# 重要：请务必填写纯推理模型 qwen4-35b-a3b（勿选 -agent，避免双 Agent 冲突）\nmodel = "qwen4-35b-a3b"\nmodel_provider = "colab_qwen4"\n\n[model_providers.colab_qwen4]\nname = "Colab Qwen4 Studio"\nbase_url = "${oai}"\nwire_api = "responses"\nenv_key = "COLAB_QWEN4_API_KEY"  # 如本机免密可随便设非空环境变量，如 not-needed`,
+        code: `# 重要：请务必填写纯推理模型 ${curModelId}（勿选 -agent，避免双 Agent 冲突）\nmodel = "${curModelId}"\nmodel_provider = "colab_studio"\n\n[model_providers.colab_studio]\nname = "Colab Qwen4 Studio"\nbase_url = "${oai}"\nwire_api = "responses"\nenv_key = "COLAB_STUDIO_API_KEY"  # 如本机免密可随便设非空环境变量，如 not-needed`,
       },
       {
         title: "OpenCode (~/.config/opencode/opencode.json)",
-        code: `{\n  "$schema": "https://opencode.ai/config.json",\n  "provider": {\n    "colab_qwen4": {\n      "npm": "@ai-sdk/openai-compatible",\n      "name": "Colab Qwen4 Studio",\n      "options": {\n        "baseURL": "${oai}",\n        "apiKey": "${key}"\n      },\n      "models": {\n        "qwen4-35b-a3b": {\n          "name": "Qwen4-35B-A3B (Colab)",\n          "limit": { "context": ${curCtx}, "output": 8192 }\n        }\n      }\n    }\n  }\n}`,
+        code: `{\n  "$schema": "https://opencode.ai/config.json",\n  "provider": {\n    "colab_studio": {\n      "npm": "@ai-sdk/openai-compatible",\n      "name": "Colab Qwen4 Studio",\n      "options": {\n        "baseURL": "${oai}",\n        "apiKey": "${key}"\n      },\n      "models": {\n        "${curModelId}": {\n          "name": "${curModelLabel} (Colab)",\n          "limit": { "context": ${curCtx}, "output": 8192 }\n        }\n      }\n    }\n  }\n}`,
       },
       {
         title: "Claude Code（PowerShell / Bash 原生 /v1/messages）",
-        code: `# Windows PowerShell:\n$env:ANTHROPIC_BASE_URL="${oll}"\n$env:ANTHROPIC_API_KEY="${key}"\n$env:ANTHROPIC_MODEL="qwen4-35b-a3b"\n$env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"\n$env:CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS="1"\nclaude\n\n# Linux / macOS / Git Bash:\nexport ANTHROPIC_BASE_URL="${oll}"\nexport ANTHROPIC_API_KEY="${key}"\nexport ANTHROPIC_MODEL="qwen4-35b-a3b"\nexport CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"\nexport CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS="1"\nclaude`,
+        code: `# Windows PowerShell:\n$env:ANTHROPIC_BASE_URL="${oll}"\n$env:ANTHROPIC_API_KEY="${key}"\n$env:ANTHROPIC_MODEL="${curModelId}"\n$env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"\n$env:CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS="1"\nclaude\n\n# Linux / macOS / Git Bash:\nexport ANTHROPIC_BASE_URL="${oll}"\nexport ANTHROPIC_API_KEY="${key}"\nexport ANTHROPIC_MODEL="${curModelId}"\nexport CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"\nexport CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS="1"\nclaude`,
       },
       {
         title: "Python OpenAI SDK（对话 & 内置 Agent）",
-        code: `from openai import OpenAI\n\nclient = OpenAI(base_url="${oai}", api_key="${key}")\nresp = client.chat.completions.create(\n    model="qwen4-35b-a3b",  # 无 tools 时改 qwen4-35b-a3b-agent 可直接触发内置 ReAct\n    messages=[{"role": "user", "content": "用三句话介绍 Qwen4-35B-A3B"}],\n)\nprint(resp.choices[0].message.content)`,
+        code: `from openai import OpenAI\n\nclient = OpenAI(base_url="${oai}", api_key="${key}")\nresp = client.chat.completions.create(\n    model="${curModelId}",  # 无 tools 时改 ${curModelId}-agent 可直接触发内置 ReAct\n    messages=[{"role": "user", "content": "用三句话介绍你自己"}],\n)\nprint(resp.choices[0].message.content)`,
       },
       {
         title: "cURL (OpenAI / Responses / Anthropic 速测)",
-        code: `# OpenAI Chat Completions\ncurl ${oai}/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer ${key}" \\\n  -d '{"model":"qwen4-35b-a3b","stream":true,"messages":[{"role":"user","content":"你好"}]}'\n\n# OpenAI Responses (Codex)\ncurl ${oai}/responses -H "Content-Type: application/json" -H "Authorization: Bearer ${key}" \\\n  -d '{"model":"qwen4-35b-a3b","input":"你好"}'`,
+        code: `# OpenAI Chat Completions\ncurl ${oai}/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer ${key}" \\\n  -d '{"model":"${curModelId}","stream":true,"messages":[{"role":"user","content":"你好"}]}'\n\n# OpenAI Responses (Codex)\ncurl ${oai}/responses -H "Content-Type: application/json" -H "Authorization: Bearer ${key}" \\\n  -d '{"model":"${curModelId}","input":"你好"}'`,
       },
       {
         title: "Ollama / Cline / Cherry Studio 填入参数",
-        code: `OpenAI Base URL    : ${oai}\nAnthropic Base URL : ${oll}\nOllama Base URL    : ${oll}\nAPI Key            : ${key}\n编码/通用模型 ID   : qwen4-35b-a3b\n内置文档 Agent ID  : qwen4-35b-a3b-agent`,
+        code: `OpenAI Base URL    : ${oai}\nAnthropic Base URL : ${oll}\nOllama Base URL    : ${oll}\nAPI Key            : ${key}\n编码/通用模型 ID   : ${curModelId}\n内置文档 Agent ID  : ${curModelId}-agent`,
       },
     ];
 
@@ -2241,7 +2524,11 @@
     });
     $("#btn-open-drive-chat")?.addEventListener("click", openDriveDialog);
     $("#btn-open-drive-agent")?.addEventListener("click", openDriveDialog);
-    $("#btn-open-drive-runtime")?.addEventListener("click", openDriveDialog);
+    $("#btn-open-drive-runtime")?.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openDriveDialog();
+    });
     $("#btn-refresh-docs")?.addEventListener("click", refreshParsedDocs);
     $("#btn-attach-all-docs")?.addEventListener("click", () => {
       if (!state.parsedDocs.length) {
@@ -2496,6 +2783,7 @@
         const nParallelVal = state.runtimeMode === "pro" ? Number($("#deploy-n-parallel")?.value || 1) : 1;
         const deployBody = {
           mode: state.runtimeMode,
+          scenario_id: state.activeScenario || "",
           accounts: selected,
           gpu: $("#deploy-gpu").value,
           model_repo: repoVal || undefined,
@@ -2564,6 +2852,44 @@
         deployBtn.disabled = false;
       }
     });
+    $("#simple-vision-toggle")?.addEventListener("change", () => {
+      const visOn = Boolean($("#simple-vision-toggle").checked);
+      if ($("#deploy-vision")) $("#deploy-vision").checked = visOn;
+      if (state.activeScenario) {
+        applyScenarioCard(state.activeScenario, { silent: true, preserveSwitches: true });
+      } else {
+        syncV004ControlsUI();
+      }
+    });
+    $("#simple-uncensored-toggle")?.addEventListener("change", () => {
+      const uncOn = Boolean($("#simple-uncensored-toggle").checked);
+      if (state.activeScenario === "qwen4_fast_uncensored") {
+        applyScenarioCard("qwen4_fast_uncensored", { silent: true, preserveSwitches: true });
+      } else {
+        populateLoraOptions([], "", uncOn ? "lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf" : "");
+        syncV004ControlsUI();
+      }
+    });
+    $("#btn-switch-heretic-lora")?.addEventListener("click", () => {
+      if ($("#simple-uncensored-toggle")) $("#simple-uncensored-toggle").checked = true;
+      applyScenarioCard("qwen4_fast_uncensored", { userClicked: true, preserveSwitches: false });
+      if ($("#simple-uncensored-toggle")) $("#simple-uncensored-toggle").checked = true;
+      applyScenarioCard("qwen4_fast_uncensored", { silent: true, preserveSwitches: true });
+      toast("已切换为官方 UD-IQ2_XXS + 199MB Heretic-v2 LoRA，告别 20GB 大表换页！");
+    });
+    $("#btn-switch-gemma4-rec")?.addEventListener("click", () => {
+      applyScenarioCard("code_vision_pro", { userClicked: true });
+    });
+    for (const advId of ["#deploy-model-preset", "#deploy-model-repo", "#deploy-quant", "#deploy-ctx", "#deploy-mtp", "#deploy-mtp-external", "#deploy-kv-cache", "#deploy-sampling", "#deploy-tunnel"]) {
+      $(advId)?.addEventListener("change", () => {
+        state.activeScenario = "";
+        for (const card of $$("#scenario-card-grid .scenario-card")) {
+          card.classList.remove("active");
+          card.setAttribute("aria-pressed", "false");
+        }
+        syncV004ControlsUI();
+      });
+    }
     $("#btn-preset-t4fast")?.addEventListener("click", () => {
       const quantSel = $("#deploy-quant");
       if (quantSel) {
@@ -2832,6 +3158,7 @@
     const cfgRes = await apiJson("/api/studio/config");
     state.config = cfgRes.config || state.config;
     state.modelPresets = state.config.model_presets || [];
+    state.scenarioPresets = state.config.scenario_presets || [];
     state.externalMtpPresets = state.config.external_mtp_presets || [];
     state.loraPresets = state.config.lora_presets || [];
     $("#direct-url").value = state.config.direct_base_url || "http://127.0.0.1:8081";
@@ -2879,11 +3206,39 @@
     if ($("#deploy-n-parallel") && state.config.default_n_parallel !== undefined) {
       $("#deploy-n-parallel").value = String(state.config.default_n_parallel);
     }
+    if ($("#deploy-tunnel")) {
+      $("#deploy-tunnel").checked = Boolean(state.config.default_enable_tunnel);
+    }
     populateExternalMtpOptions([], "", state.config.default_mtp_model_file || "");
     populateLoraOptions([], "", state.config.default_lora_file || "");
 
     initModelCatalogUI();
-    setRuntimeModeUI(state.config.preferred_mode || "free");
+    renderScenarioCards();
+    const savedRepoLow = String(state.config.default_model_repo || "").toLowerCase();
+    const isLegacyHeretic = savedRepoLow.includes("heretic-v2-gguf");
+    const savedSc = String(state.config.active_scenario || "");
+    const knownScenarioRepos = new Set([
+      "unsloth/gemma-4-26b-a4b-it-gguf",
+      "unsloth/gemma-4-26b-a4b-it-qat-gguf",
+      "unsloth/gemma-4-12b-it-qat-gguf",
+      "unsloth/qwen3.5-35b-a3b-gguf",
+      "unsloth/qwen4-35b-a3b-gguf",
+    ]);
+    if (!isLegacyHeretic && savedSc && (state.scenarioPresets || []).some((x) => x.id === savedSc) && (!savedRepoLow || knownScenarioRepos.has(savedRepoLow))) {
+      state.activeScenario = savedSc;
+      setRuntimeModeUI(state.config.preferred_mode || "free");
+      const scMatch = (state.scenarioPresets || []).find((x) => x.id === savedSc);
+      const isProInit = state.runtimeMode === "pro";
+      const initVis = isProInit
+        ? (state.config.default_enable_vision_pro !== undefined ? Boolean(state.config.default_enable_vision_pro) : Boolean(scMatch?.default_vision))
+        : (state.config.default_enable_vision_free !== undefined ? Boolean(state.config.default_enable_vision_free) : Boolean(scMatch?.default_vision));
+      if ($("#simple-vision-toggle")) $("#simple-vision-toggle").checked = initVis;
+      if ($("#simple-uncensored-toggle")) $("#simple-uncensored-toggle").checked = String(state.config.default_lora_file || "").toLowerCase().includes("heretic");
+      applyScenarioCard(savedSc, { silent: true, preserveSwitches: true });
+    } else {
+      state.activeScenario = "";
+      setRuntimeModeUI(state.config.preferred_mode || "free");
+    }
     renderSnippets();
 
     await refreshParsedDocs();

@@ -1,6 +1,6 @@
 # Colab Qwen4 Studio
 
-[![Release](https://img.shields.io/badge/release-v0.0.4-blue)](#)
+[![Release](https://img.shields.io/badge/release-v0.0.6-blue)](#)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB)](#)
 [![Platform](https://img.shields.io/badge/Windows-Desktop%20WebUI-0078D6)](#)
 
@@ -18,11 +18,13 @@
 - 支持拖拽/粘贴图片、上传短视频 via 本地 `FFmpeg` 自动抽帧进行多模态视觉分析。
 - 多会话本地原子持久化（`data/chats/`），支持一键导出 Markdown / JSON。
 
-### 2. 多模型选择、任意 HuggingFace GGUF 探测与轻量 LoRA 叠加
-- 内置一键精选模型预设与 **199 MiB Heretic-v2 无审查 LoRA 补丁**（官方 `UD-IQ2_XXS` 叠加 `--lora` 即可兼得无审查效果与 10.7 GiB 轻量词典高速）：
-  - **官方原版**：`unsloth/Qwen4-35B-A3B-GGUF`（含 `UD-IQ2_XXS`、`UD-Q4_K_XL` 与外挂 MTP 草案头）
-  - **Uncensored 社区版**：`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`、`OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF`
-- 支持直接粘贴任意 HuggingFace 模型链接或 `owner/repo` 自动在线解析量化分片、独立 `MTP`、轻量 `LoRA` 与多模态投影文件；若粘贴的是 Safetensors 原仓（如 `OpenUncensored/Qwen4-35B-A3B-Uncensored`），自动发现并推荐社区 GGUF 仓一键切换，且支持跨仓复用官方 `mmproj-F16.gguf` 保留视觉能力。
+### 2. Free T4 多模型黄金引擎、2 步傻瓜化场景卡片与任意 HuggingFace 探测
+- **2 步极简傻瓜部署台**：部署页默认仅展示紧凑模式栏 + **4 张人话场景卡片** + 2 个大白话开关（看图 / 无审查）+ 一键启动，账号池、Drive 与专家参数默认收进原生折叠抽屉：
+  - **🥇 写代码 + 看图全能（默认推荐 · Gemma 4 26B-A4B）**：`25.2B MoE / 3.8B 激活`，无 20B N-gram 爆内存表；开看图用 `UD-Q3_K_XL`（`12.02G` + `1.11G` 视觉），关看图自动升 **Google 官方 QAT 4-bit 无损版**（`13.27G`）+ 自动拉取 `235MB` 官方 MTP（`+62%` 提速）。
+  - **⚡ 超长工程 / 读图文档最稳（Gemma 4 12B QAT）**：权重仅 `6.26G` + `163MB` 统一视觉 + `433MB` 官方 MTP（`3.1×` 提速），Free T4 轻松开 **`32K` 上下文**。
+  - **🛠️ 中文 / Codex & Claude Code 专精（Qwen3.5-35B-A3B）**：`UD-IQ3_XXS`（`12.18G` 全显存）+ 原生视觉，无 Qwen4 大表内存瓶颈，SWE-bench `69.2%`。
+  - **🔓 Qwen4 极速 / 无审查模式**：锁定官方 `UD-IQ2_XXS`（`11.06G` + `10.73G` 轻表）+ 内置 MTP，勾选无审查自动挂载 **199 MiB Heretic-v2 LoRA**。
+- 展开「⚙️ 高级专家参数」依然支持粘贴任意 HuggingFace 链接或 `owner/repo` 自动在线解析量化分片、独立 `MTP`、轻量 `LoRA` 与多模态投影文件（Safetensors 原仓自动推荐社区 GGUF 仓一键切换）。
 
 ### 3. Colab 端零显存文档解析 + Google Drive 文档库
 - 不抢占 T4 宝贵的剩余显存，全部解析在 Colab CPU 端完成，支持 **PDF / Word (`.docx`/`.doc`) / Excel (`.xlsx`/`.xls`/`.csv`) / PPT (`.pptx`/`.ppt`) / Markdown / TXT / JSON / HTML**：
@@ -86,7 +88,7 @@ wscript.exe .\run-gui.vbs
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前版本包含 **72 项端到端与单元测试**（覆盖 OpenAI `/v1/responses` + `/v1/chat/completions` + Anthropic `/v1/messages` + Ollama 多协议网关、Codex `reasoning.effort` 与 Claude `thinking` 透传、单句级代码/数学自适应思考、Qwen4 原生 XML `<tool_call>` 与流式抗切分修复、`b13098` + MTP 草稿 KV 量化/`p_min` 自适应早停、动态 MoE 缓存与 2-bit 满显存防误触、Heretic-v2 轻量 LoRA 叠加、去双重热身、在线算力卡沿用与零静默部署进度、内核长驻 WebSocket 真流式中继、一键 Benchmark 测速、多文档防边界逃逸/多轮挂载与 FFmpeg 真实 MP4 抽帧）。
+当前版本包含 **84 项端到端与单元测试**（覆盖 Gemma 4 26B-A4B / 12B QAT / Qwen3.5-35B-A3B 多模型家族与通用 MTP、2 步场景卡片与无障碍折叠抽屉、Flex 滚屏防裁切与全链路动态模型名、心跳 SSL 退避自愈、Cloudflared 429 早停、Windows WinError 10054 静音、聊天图片外置落盘与按需水合，以及 OpenAI `/v1/responses` + `/v1/chat/completions` + Anthropic `/v1/messages` + Ollama 多协议网关、单句级代码/数学自适应思考、动态 MoE 缓存、Heretic-v2 轻量 LoRA、在线算力卡沿用、长驻 WebSocket 真流式中继、一键 Benchmark 与多文档解析）。
 
 ---
 
@@ -117,7 +119,7 @@ colab-qwen4-studio/
 │   │   └── studio_router.py       # Studio 管理、模型、Drive、文档与调试接口
 │   └── static/                    # 纯原生 HTML/CSS/JS 前端工作台
 ├── vendor/colab-bridge/           # 零个人数据的 Google Colab 桥接纯源码骨架
-├── tests/test_qwen4_studio.py     # 72 项自动化测试套件
+├── tests/test_qwen4_studio.py     # 84 项自动化测试套件
 ├── install.ps1                    # 一键隔离装机脚本
 ├── export-portable.ps1            # 一键脱敏便携包打包脚本
 ├── run-gui.vbs / run.ps1 / stop.ps1

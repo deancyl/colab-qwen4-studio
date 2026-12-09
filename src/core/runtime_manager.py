@@ -20,6 +20,7 @@ try:
         DEFAULT_MODEL_REPO,
         DEFAULT_MTP_REPO,
         derive_model_alias,
+        detect_model_family,
         get_preset_by_repo,
         normalize_hf_repo_id,
         resolve_quant_patterns,
@@ -35,6 +36,7 @@ except (ImportError, ValueError):
         DEFAULT_MODEL_REPO,
         DEFAULT_MTP_REPO,
         derive_model_alias,
+        detect_model_family,
         get_preset_by_repo,
         normalize_hf_repo_id,
         resolve_quant_patterns,
@@ -55,7 +57,7 @@ _STAGE_PLAIN_MAP = {
     "uploading": "正在上传 Qwen4 远端启动器到云端容器...",
     "booting": "正在启动远端部署器...",
     "downloading_engine": "正在下载免编译 llama.cpp (CUDA 12.8) 推理引擎...",
-    "downloading_model": "正在拉取 Qwen4-35B-A3B 量化模型权重（首次约需 2~5 分钟）...",
+    "downloading_model": "正在拉取量化模型权重（首次约需 2~5 分钟）...",
     "starting_server": "正在启动 llama-server 并启用 Engram CPU 卸载...",
     "loading_model": "正在将骨干参数载入显存、Engram 表映射至内存/磁盘...",
     "warming_up": "正在执行 1-token 内存热身（加速首轮对话）...",
@@ -111,6 +113,7 @@ class RuntimeManager:
         self._reusing_runtime: Optional[tuple[str, str]] = None
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._hb_consecutive_failures = 0
+        self._hb_next_retry_at = 0.0
         self._relay_inflight = 0
         self._logs: List[Dict[str, Any]] = []
         self._log_seq = 0
@@ -128,7 +131,9 @@ class RuntimeManager:
             "quant": str(cfg.get("default_quant_free") or "UD-IQ2_XXS"),
             "ctx_size": int(cfg.get("default_ctx_free") or 8192),
             "enable_vision": False,
-            "enable_tunnel": True,
+            "enable_tunnel": bool(cfg.get("default_enable_tunnel", False)),
+            "scenario_id": str(cfg.get("active_scenario") or ""),
+            "model_family": detect_model_family(str(cfg.get("default_model_repo") or DEFAULT_MODEL_REPO)),
             "llama_tag": str(cfg.get("llama_tag") or "b13098"),
             "mtp_enabled": False,
             "mtp_mode": "off",
@@ -411,7 +416,11 @@ class RuntimeManager:
         model_alias = str(payload.get("model_alias") or "").strip() or derive_model_alias(model_repo)
 
         coding_mode = bool(payload.get("coding_mode", False))
-        is_qwen4 = bool(payload.get("is_qwen4", "qwen4" in model_repo.lower()))
+        model_family = str(payload.get("model_family") or "").strip().lower() or detect_model_family(model_repo)
+        is_qwen4 = bool(payload.get("is_qwen4", model_family == "qwen4"))
+        if is_qwen4 and model_family != "qwen4":
+            model_family = "qwen4"
+        scenario_id = str(payload.get("scenario_id") or "").strip().lower()
 
         def _opt_int(raw_val: Any, default_val: int) -> int:
             if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
@@ -463,17 +472,32 @@ class RuntimeManager:
         if sampling_profile not in {"chat", "coding"}:
             raise ValueError(f"不支持的采样模式: {sampling_profile}")
 
-        default_mtp = int(self.cfg.get("default_mtp_draft_max") if self.cfg.get("default_mtp_draft_max") is not None else 3)
-        if not is_qwen4:
+        if preset and preset.get("default_mtp_draft_max") is not None:
+            default_mtp = int(preset["default_mtp_draft_max"])
+        elif is_qwen4:
+            default_mtp = int(self.cfg.get("default_mtp_draft_max") if self.cfg.get("default_mtp_draft_max") is not None else 3)
+        elif model_family == "gemma4":
+            default_mtp = 4
+        else:
             default_mtp = 0
         mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp), 4))
 
-        mtp_model_file = str(payload.get("mtp_model_file") or "").strip().replace("\\", "/")
+        raw_mtp_file = payload.get("mtp_model_file")
+        if raw_mtp_file is None or (isinstance(raw_mtp_file, str) and not raw_mtp_file.strip()):
+            auto_mtp_file = ""
+            if mtp_draft_max > 0 and preset and (not is_qwen4):
+                auto_mtp_file = str(
+                    preset.get("default_mtp_file_pro" if mode == "pro" else "default_mtp_file_free") or ""
+                ).strip()
+            mtp_model_file = auto_mtp_file
+        else:
+            mtp_model_file = str(raw_mtp_file).strip().replace("\\", "/")
         mtp_model_repo = ""
         if mtp_model_file:
             if ".." in mtp_model_file or mtp_model_file.startswith("/") or not _MTP_FILE_RE.fullmatch(mtp_model_file):
                 raise ValueError(f"非法的外挂 MTP 模型文件路径: {mtp_model_file}")
-            raw_mtp_repo = str(payload.get("mtp_model_repo") or DEFAULT_MTP_REPO).strip()
+            default_mtp_repo_for_model = model_repo if (not is_qwen4) else DEFAULT_MTP_REPO
+            raw_mtp_repo = str(payload.get("mtp_model_repo") or default_mtp_repo_for_model).strip()
             mtp_model_repo = normalize_hf_repo_id(raw_mtp_repo)
 
         lora_file = str(payload.get("lora_file") or "").strip().replace("\\", "/")
@@ -530,10 +554,12 @@ class RuntimeManager:
             "download_patterns": download_patterns,
             "mmproj_repo": mmproj_repo,
             "mmproj_file": mmproj_file,
+            "model_family": model_family,
             "is_qwen4": is_qwen4,
+            "scenario_id": scenario_id,
             "ctx_size": ctx_size,
             "enable_vision": enable_vision,
-            "enable_tunnel": bool(payload.get("enable_tunnel", True)),
+            "enable_tunnel": bool(payload.get("enable_tunnel", self.cfg.get("default_enable_tunnel", False))),
             "coding_mode": coding_mode,
             "mtp_draft_max": mtp_draft_max,
             "mtp_model_repo": mtp_model_repo,
@@ -674,9 +700,11 @@ class RuntimeManager:
                 "ctx_size": plan["ctx_size"],
                 "enable_vision": plan["enable_vision"],
                 "enable_tunnel": plan["enable_tunnel"],
+                "model_family": plan["model_family"],
+                "scenario_id": plan["scenario_id"],
                 "llama_tag": plan["llama_tag"],
-                "mtp_enabled": bool(plan["mtp_draft_max"] > 0 and plan["is_qwen4"]),
-                "mtp_mode": ("external" if plan["mtp_model_file"] else "builtin") if (plan["mtp_draft_max"] > 0 and plan["is_qwen4"]) else "off",
+                "mtp_enabled": bool(plan["mtp_draft_max"] > 0 and (plan["is_qwen4"] or bool(plan["mtp_model_file"]))),
+                "mtp_mode": ("external" if plan["mtp_model_file"] else "builtin") if (plan["mtp_draft_max"] > 0 and (plan["is_qwen4"] or bool(plan["mtp_model_file"]))) else "off",
                 "mtp_draft_max": plan["mtp_draft_max"],
                 "mtp_model_repo": plan["mtp_model_repo"],
                 "mtp_model_file": plan["mtp_model_file"],
@@ -712,7 +740,7 @@ class RuntimeManager:
             })
 
             self.append_log(
-                f"开始部署 Qwen4-35B-A3B：模式={plan['mode'].upper()}，显卡={plan['gpu']}，量化={plan['quant']}，上下文={plan['ctx_size']}",
+                f"开始部署 {plan['model_alias']}：模式={plan['mode'].upper()}，显卡={plan['gpu']}，量化={plan['quant']}，上下文={plan['ctx_size']}",
                 f"DEPLOY PLAN: {json.dumps({**plan, 'accounts': plan['accounts']}, ensure_ascii=False)}",
             )
             t = threading.Thread(
@@ -846,6 +874,7 @@ class RuntimeManager:
             "download_patterns": plan["download_patterns"],
             "mmproj_repo": plan["mmproj_repo"],
             "mmproj_file": plan["mmproj_file"],
+            "model_family": plan["model_family"],
             "is_qwen4": plan["is_qwen4"],
             "ctx_size": plan["ctx_size"],
             "enable_vision": plan["enable_vision"],
@@ -1161,7 +1190,7 @@ class RuntimeManager:
                                     self._state.update({
                                         "stage": "ready",
                                         "ready": True,
-                                        "message": msg or "Qwen4-35B-A3B 推理服务已就绪",
+                                        "message": msg or f"{plan['model_alias']} 推理服务已就绪",
                                         "deploy_progress": dict(ready_prog),
                                         "transport": transport,
                                         "base_url": tunnel_url,
@@ -1371,7 +1400,12 @@ class RuntimeManager:
                                 if parsed.get("ram_total_gb"):
                                     self._state["ram_used_gb"] = float(parsed.get("ram_used_gb") or 0.0)
                                     self._state["ram_total_gb"] = float(parsed.get("ram_total_gb") or 0.0)
+                                prev_hb_fails = self._hb_consecutive_failures
+                                self._hb_consecutive_failures = 0
+                                self._hb_next_retry_at = 0.0
                                 self._state["last_heartbeat_at"] = time.time()
+                                if prev_hb_fails > 0 and liveness_log is None:
+                                    liveness_log = ("info", "Colab 节点心跳已恢复正常。")
                         if liveness_log is not None:
                             self.append_log(liveness_log[1], level=liveness_log[0])
                         return parsed
@@ -1379,20 +1413,53 @@ class RuntimeManager:
             self.append_log(f"心跳轮询出现波动：{exc}", level="warn")
             if check_liveness:
                 lost_now = False
+                sync_alive_note = ""
                 with self._lock:
-                    if expected_deploy_gen is None or self._deploy_gen == expected_deploy_gen:
-                        if self._state.get("ready"):
-                            self._hb_consecutive_failures += 1
-                            if self._hb_consecutive_failures >= 3:
+                    can_track = (expected_deploy_gen is None or self._deploy_gen == expected_deploy_gen) and bool(self._state.get("ready"))
+                    if can_track:
+                        self._hb_consecutive_failures += 1
+                        fails = self._hb_consecutive_failures
+                        backoff_seq = (20.0, 35.0, 50.0, 60.0)
+                        delay = backoff_seq[min(fails - 1, len(backoff_seq) - 1)]
+                        self._hb_next_retry_at = time.time() + delay
+                    else:
+                        fails = 0
+                        delay = 20.0
+                if fails >= 2:
+                    remote_confirmed_gone = False
+                    remote_confirmed_alive = False
+                    try:
+                        rt_res = self.adapter.list_runtimes(sync_remote=True)
+                        rt_list = rt_res.get("runtimes") if isinstance(rt_res, dict) else []
+                        matched = any(
+                            isinstance(r, dict)
+                            and str(r.get("account") or "") == str(account)
+                            and str(r.get("session_name") or "") == str(session_name)
+                            for r in (rt_list or [])
+                        )
+                        if matched:
+                            remote_confirmed_alive = True
+                            sync_alive_note = f"检测到本地网络/SSL 瞬时波动（第 {fails} 次），远端 GPU 节点仍在线，将在 {int(delay)} 秒后自动重试..."
+                        else:
+                            remote_confirmed_gone = True
+                    except Exception:
+                        sync_alive_note = f"网络瞬时波动（第 {fails} 次），将在 {int(delay)} 秒后继续重试探活..."
+
+                    threshold = 3 if remote_confirmed_gone else 5
+                    if fails >= threshold:
+                        with self._lock:
+                            if (expected_deploy_gen is None or self._deploy_gen == expected_deploy_gen) and self._state.get("ready"):
                                 self._state.update({
                                     "stage": "failed",
                                     "ready": False,
                                     "error": "HEARTBEAT_LOST",
-                                    "message": "Colab 运行时心跳连续 3 次失联（可能已被回收或断网），请重新部署。",
+                                    "message": f"Colab 运行时心跳连续 {fails} 次失联（可能已被回收或断网），请重新部署。",
                                 })
                                 lost_now = True
+                    elif sync_alive_note:
+                        self.append_log(sync_alive_note, level="warn")
                 if lost_now:
-                    self.append_log("Colab 心跳连续 3 次失联，已将服务标记为离线失败以防假绿灯。", level="error")
+                    self.append_log(f"Colab 心跳连续 {fails} 次失联，已将服务标记为离线失败以防假绿灯。", level="error")
         return None
 
     def _ensure_heartbeat_thread(self) -> None:
@@ -1425,7 +1492,8 @@ class RuntimeManager:
                     self.stop_active_runtime(release_colab=True)
                 continue
 
-            if (time.time() - last_hb) >= interval:
+            now_ts = time.time()
+            if (now_ts - last_hb) >= interval and now_ts >= self._hb_next_retry_at:
                 if self.is_relay_busy():
                     continue
                 self._poll_remote_status_once(account, session_name, expected_deploy_gen=hb_gen, check_liveness=True)

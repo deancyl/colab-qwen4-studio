@@ -13,7 +13,7 @@
       <div class="brand-logo" aria-hidden="true">Q4</div>
       <div>
         <div class="brand-title">Colab Qwen4 Studio</div>
-        <div class="brand-sub">Qwen4-35B-A3B 多模态对话 · ReAct Agent · OpenAI &amp; Ollama 网关</div>
+        <div class="brand-sub">多模态大模型工作台（Gemma 4 / Qwen4 / Qwen3.5）· ReAct Agent · OpenAI &amp; Ollama 网关</div>
       </div>
     </div>
 
@@ -226,208 +226,248 @@
     <section id="tab-runtime" class="tab-panel" role="tabpanel" hidden>
       <div class="runtime-grid">
         <div class="runtime-col scroller">
-          <div class="panel-card">
-            <div class="card-header-row">
-              <strong>1. 选择算力运行模式（Free / Pro 物理隔离）</strong>
-              <button type="button" id="btn-refresh-accounts" class="btn btn-ghost btn-sm">刷新 Colab 账号</button>
-            </div>
-            <div class="mode-switch" role="group" aria-label="运行模式切换">
-              <button type="button" class="mode-btn active" data-mode="free">
-                🆓 Colab Free 免费模式
-                <small>零费用 · T4 16GB · UD-IQ2_XXS · 多号轮换</small>
-              </button>
-              <button type="button" class="mode-btn" data-mode="pro">
-                ⚡ Colab Pro 付费模式
-                <small>L4 24GB High-RAM · UD-IQ3_XXS · 闲置自动止费</small>
-              </button>
-              <button type="button" class="mode-btn" data-mode="direct">
-                🔌 本地 / 云端直连
-                <small>直连 run_qwen4_t4.sh / Ollama / 任意 OpenAI API</small>
-              </button>
+          <!-- Compact Single-Row Compute Mode Switch -->
+          <div class="panel-card mode-bar-card">
+            <div class="mode-bar-row">
+              <div class="mode-switch compact-mode-switch" role="group" aria-label="算力运行模式切换">
+                <button type="button" class="mode-btn active" data-mode="free">
+                  🆓 Colab Free（免费 T4 16GB）
+                </button>
+                <button type="button" class="mode-btn" data-mode="pro">
+                  ⚡ Colab Pro（L4/A100 付费）
+                </button>
+                <button type="button" class="mode-btn" data-mode="direct">
+                  🔌 本地 / 云端直连
+                </button>
+              </div>
+              <button type="button" id="btn-refresh-accounts" class="btn btn-ghost btn-sm">🔄 刷新</button>
             </div>
           </div>
 
-          <!-- Colab Free / Pro Panel -->
+          <!-- Colab Free / Pro 2-Step Simple Deploy Panel -->
           <div id="panel-colab-deploy" class="panel-card">
             <div class="card-header-row">
-              <strong id="colab-panel-title">2. 选择 Free 账号与量化参数</strong>
-              <span id="colab-cost-badge" class="badge badge-free">零费用模式</span>
+              <strong id="colab-panel-title">1. 选择使用场景（全自动匹配最优模型与加速参数）</strong>
+              <span id="colab-cost-badge" class="badge badge-free">零费用模式 · 绝不触碰 Pro</span>
             </div>
 
-            <div id="account-list" class="account-list"></div>
+            <div id="scenario-card-grid" class="scenario-grid" role="group" aria-label="一键场景方案"></div>
 
-            <div class="model-picker-box">
-              <label>
-                <span>选择部署模型（支持官方原版 / OpenUncensored / 任意 HuggingFace GGUF 仓）</span>
-                <select id="deploy-model-preset" class="input-ctrl"></select>
+            <div class="simple-switch-bar">
+              <label class="simple-toggle-chip">
+                <input id="simple-vision-toggle" type="checkbox" checked>
+                <span>🖼️ 支持看图 / 读截图</span>
+                <small id="simple-vision-note" class="muted-text"></small>
               </label>
-              <div class="model-repo-row">
-                <input id="deploy-model-repo" type="text" class="input-ctrl" placeholder="粘贴 HuggingFace 链接或 owner/repo，例如 OpenUncensored/Qwen4-35B-A3B-Uncensored">
-                <button type="button" id="btn-inspect-model" class="btn btn-ghost btn-sm">🔍 探测量化</button>
+              <label id="wrap-simple-uncensored" class="simple-toggle-chip" hidden>
+                <input id="simple-uncensored-toggle" type="checkbox">
+                <span>🔓 解除内容审查（挂载 199MB LoRA，免下 20GB 大表）</span>
+              </label>
+            </div>
+
+            <div id="scenario-live-summary" class="scenario-summary-bar"></div>
+
+            <div id="heretic-bigtable-banner" class="notice-box notice-warn" hidden>
+              <div id="heretic-bigtable-text">检测到当前底座为 Heretic-v2 独立仓（含 20.3 GB 大表，超出 Free T4 的 12.7 GB 内存，速度会被磁盘换页拖慢至 26–40 tok/s）。</div>
+              <div class="btn-row" style="margin-top:6px">
+                <button type="button" id="btn-switch-heretic-lora" class="btn btn-primary btn-xs">⚡ 一键切到官方 UD-IQ2_XXS + 199MB LoRA（更快更省内存）</button>
+                <button type="button" id="btn-switch-gemma4-rec" class="btn btn-ghost btn-xs">🥇 改用推荐的 Gemma 4 26B-A4B</button>
               </div>
-              <div id="model-inspect-result" class="notice-box" hidden></div>
             </div>
 
-            <div class="preset-strip">
-              <button type="button" id="btn-preset-t4fast" class="btn btn-primary btn-sm">🚀 T4 2-bit 全显存极速</button>
-              <button type="button" id="btn-preset-coding" class="btn btn-ghost btn-sm">⚡ 编码 Agent 极速预设</button>
-              <button type="button" id="btn-preset-moe4bit" class="btn btn-ghost btn-sm">🧠 4-bit 质量优先（动态 MoE 缓存）</button>
-              <button type="button" id="btn-preset-chat" class="btn btn-ghost btn-sm">💬 恢复通用对话预设</button>
+            <div id="free-ram-warning" class="notice-box notice-warn" hidden>
+              实测提醒：Qwen4-35B-A3B 在 Colab Free（12.7 GB 内存）下同时开视觉投影易触发内存抖动。如需同时看图又高速写代码，强烈推荐上方 <strong>「🥇 写代码 + 看图全能 (Gemma 4 26B-A4B)」</strong> 或 <strong>「⚡ 超长工程 (Gemma 4 12B QAT)」</strong>。
             </div>
 
-            <div class="form-grid">
-              <label>
-                <span>GPU 显卡</span>
-                <select id="deploy-gpu" class="input-ctrl">
-                  <option value="T4">T4 (16GB VRAM)</option>
-                </select>
-              </label>
-              <label>
-                <span>GGUF 量化档位</span>
-                <select id="deploy-quant" class="input-ctrl">
-                  <option value="UD-IQ2_XXS">UD-IQ2_XXS (~11GB VRAM · T4 首选)</option>
-                  <option value="UD-IQ3_XXS">UD-IQ3_XXS (精度更高 · L4/32GB RAM 推荐)</option>
-                  <option value="UD-Q2_K_XL">UD-Q2_K_XL</option>
-                  <option value="UD-Q3_K_XL">UD-Q3_K_XL</option>
-                </select>
-              </label>
-              <label>
-                <span>上下文长度 (Context)</span>
-                <input id="deploy-ctx" type="number" min="2048" max="131072" step="1024" value="8192" class="input-ctrl">
-              </label>
-              <label>
-                <span>MTP 自投机解码（免费无损提速 1.3~1.5x）</span>
-                <select id="deploy-mtp" class="input-ctrl">
-                  <option value="3" selected>开启 · n=3（推荐 · 最高提速）</option>
-                  <option value="2">开启 · n=2（均衡稳健）</option>
-                  <option value="0">关闭（标准单 token 解码）</option>
-                </select>
-              </label>
-              <label>
-                <span>KV Cache 显存量化</span>
-                <select id="deploy-kv-cache" class="input-ctrl">
-                  <option value="q8_0" selected>q8_0（质量/显存平衡 · 推荐）</option>
-                  <option value="q4_0">q4_0（极限省显存 · T4 32K 上下文）</option>
-                  <option value="f16">f16（高精度 · 仅大显存推荐）</option>
-                </select>
-              </label>
-              <label>
-                <span>采样与思维链模式</span>
-                <select id="deploy-sampling" class="input-ctrl">
-                  <option value="chat" selected>通用对话模式（temp=0.7 · penalty=1.5）</option>
-                  <option value="coding">编码 Agent 模式（temp=0.4 · penalty=0 · 去旧思考）</option>
-                </select>
-              </label>
-              <label>
-                <span>MTP 草案头来源（草稿 KV 自动同步量化）</span>
-                <select id="deploy-mtp-external" class="input-ctrl">
-                  <option value="">模型内置 MTP 层（默认 · 免额外下载）</option>
-                </select>
-              </label>
-              <label>
-                <span>LoRA 去审查 / 风格补丁（--lora · 约 200MB）</span>
-                <select id="deploy-lora" class="input-ctrl">
-                  <option value="">不加载 LoRA 补丁（保持底座原样）</option>
-                </select>
-                <small id="lora-hint" class="muted-text"></small>
-              </label>
-              <label>
-                <span>前缀缓存复用（--cache-reuse · 降低 TTFT）</span>
-                <select id="deploy-cache-reuse" class="input-ctrl">
-                  <option value="256" selected>256 tokens（推荐 · 纯文本秒开续聊）</option>
-                  <option value="512">512 tokens（长系统提示词复用）</option>
-                  <option value="0">关闭（0）</option>
-                </select>
-                <small id="cache-reuse-hint" class="muted-text"></small>
-              </label>
-              <label id="wrap-n-parallel" hidden>
-                <span>Pro 并发槽位（-np · 多 Agent 并发）</span>
-                <select id="deploy-n-parallel" class="input-ctrl">
-                  <option value="1" selected>1（单路最快 · 推荐默认）</option>
-                  <option value="2">2（双并发 · 需适当加大上下文）</option>
-                  <option value="3">3（三并发）</option>
-                  <option value="4">4（四并发 · 仅大显存推荐）</option>
-                </select>
-                <small id="n-parallel-hint" class="muted-text"></small>
-              </label>
-              <label id="wrap-pro-idle" hidden>
-                <span>Pro 闲置自动停机（分钟）</span>
-                <input id="deploy-pro-idle" type="number" min="5" max="240" value="30" class="input-ctrl">
-              </label>
-            </div>
-
-            <div class="checkbox-row">
-              <label class="check-item">
-                <input id="deploy-vision" type="checkbox">
-                <span>启用多模态视觉（加载 mmproj-F16.gguf）</span>
-              </label>
-              <label class="check-item">
-                <input id="deploy-moe-cache" type="checkbox">
-                <span>启用动态 MoE 专家缓存（-cmoe / --moe-cache-mib · 16GB/24GB 解锁 4-bit）</span>
-              </label>
-              <label class="check-item" id="wrap-high-mem" hidden>
-                <input id="deploy-high-mem" type="checkbox" checked>
-                <span>启用 High-RAM（推荐 53GB 内存防 mmap OOM）</span>
-              </label>
-              <label class="check-item">
-                <input id="deploy-tunnel" type="checkbox" checked>
-                <span>开启加密 Cloudflared 流式隧道（关闭则走内核中继兜底）</span>
-              </label>
-            </div>
-
-            <div id="moe-cache-options" class="form-grid moe-subgrid" hidden>
-              <label>
-                <span>MoE 显存缓存预算 MiB（0 = 按 GPU 自动估算）</span>
-                <input id="deploy-moe-mib" type="number" min="0" max="65536" step="256" value="0" class="input-ctrl">
-              </label>
-              <label>
-                <span>CPU 辅助计算比例（0.0 ~ 1.0，T4 建议 0）</span>
-                <input id="deploy-moe-cpu-share" type="number" min="0" max="1" step="0.05" value="0" class="input-ctrl">
-              </label>
-              <div id="moe-cache-tip" class="notice-box full-span"></div>
-            </div>
-
-            <div id="free-ram-warning" class="notice-box notice-warn">
-              实测提醒：Colab Free 仅 12.7 GB 系统内存。纯文本对话请保持关闭视觉投影（最稳）；若需长期稳定多模态图像/视频分析，建议切换 <strong>Pro L4 High-RAM</strong> 或直连 32GB+ 内存服务器。
-            </div>
-
-            <div class="btn-row">
-              <button type="button" id="btn-deploy-colab" class="btn btn-primary">🚀 一键部署选中模型</button>
+            <div class="btn-row primary-deploy-row">
+              <button type="button" id="btn-deploy-colab" class="btn btn-primary btn-lg">🚀 一键启动算力</button>
               <button type="button" id="btn-stop-runtime" class="btn btn-danger-ghost">⏹ 停止并释放云端算力</button>
             </div>
           </div>
 
-          <!-- Google Drive Document Library & ParsedCache Panel -->
-          <div id="panel-drive-config" class="panel-card">
-            <div class="card-header-row">
-              <strong>☁️ Google Drive 文档库与解析缓存（跨账号持久化）</strong>
-              <span id="drive-status-badge" class="badge badge-idle">未检测</span>
+          <!-- Native <details> Secondary Drawers (modern-web-guidance: content-first-noise-reduction & accordion) -->
+          <details id="drawer-accounts" class="fold-card">
+            <summary class="fold-summary">
+              <span id="accounts-summary-text" class="fold-title">👤 Colab 账号池：正在检测...</span>
+              <span id="accounts-summary-badge" class="badge badge-idle">管理</span>
+            </summary>
+            <div class="fold-body">
+              <div id="account-list" class="account-list"></div>
             </div>
-            <div class="form-grid">
-              <label>
-                <span>共享网盘账号（复用 colab-bridge OAuth）</span>
-                <select id="drive-account-select" class="input-ctrl">
-                  <option value="auto">自动优选可用账号 (auto)</option>
-                </select>
-              </label>
-              <label>
-                <span>Drive 根目录名</span>
-                <input id="drive-root-folder" type="text" class="input-ctrl" value="ColabQwen4Studio">
-              </label>
+          </details>
+
+          <details id="drawer-drive" class="fold-card">
+            <summary class="fold-summary">
+              <span id="drive-summary-text" class="fold-title">☁️ Google Drive 文档库：未检测</span>
+              <span class="fold-summary-right">
+                <span id="drive-status-badge" class="badge badge-idle">未检测</span>
+                <button type="button" id="btn-open-drive-runtime" class="btn btn-primary btn-xs">📂 文档库</button>
+              </span>
+            </summary>
+            <div id="panel-drive-config" class="fold-body">
+              <div class="form-grid">
+                <label>
+                  <span>共享网盘账号（复用 colab-bridge OAuth）</span>
+                  <select id="drive-account-select" class="input-ctrl">
+                    <option value="auto">自动优选可用账号 (auto)</option>
+                  </select>
+                </label>
+                <label>
+                  <span>Drive 根目录名</span>
+                  <input id="drive-root-folder" type="text" class="input-ctrl" value="ColabQwen4Studio">
+                </label>
+              </div>
+              <div class="checkbox-row">
+                <label class="check-item">
+                  <input id="drive-enabled-toggle" type="checkbox" checked>
+                  <span>启用 Google Drive 持久化（Docs 存原件 + ParsedCache 秒速复用解析索引）</span>
+                </label>
+              </div>
+              <div id="drive-status-detail" class="muted-text small-note"></div>
+              <div id="drive-action-box" class="notice-box notice-warn" hidden></div>
+              <div class="btn-row">
+                <button type="button" id="btn-check-drive" class="btn btn-ghost btn-sm">🔍 检测 / 启用 Drive</button>
+              </div>
             </div>
-            <div class="checkbox-row">
-              <label class="check-item">
-                <input id="drive-enabled-toggle" type="checkbox" checked>
-                <span>启用 Google Drive 持久化（Docs 存原件 + ParsedCache 秒速复用解析索引）</span>
-              </label>
+          </details>
+
+          <details id="drawer-advanced" class="fold-card">
+            <summary class="fold-summary">
+              <span class="fold-title">⚙️ 高级专家参数 / 自定义 HuggingFace 模型（默认已最优，按需展开）</span>
+              <span class="badge badge-muted">专家微调</span>
+            </summary>
+            <div class="fold-body">
+              <div class="model-picker-box">
+                <label>
+                  <span>选择或粘贴任意 HuggingFace GGUF 仓库</span>
+                  <select id="deploy-model-preset" class="input-ctrl"></select>
+                </label>
+                <div class="model-repo-row">
+                  <input id="deploy-model-repo" type="text" class="input-ctrl" placeholder="粘贴 HuggingFace 链接或 owner/repo，例如 unsloth/gemma-4-26B-A4B-it-GGUF">
+                  <button type="button" id="btn-inspect-model" class="btn btn-ghost btn-sm">🔍 探测量化</button>
+                </div>
+                <div id="model-inspect-result" class="notice-box" hidden></div>
+              </div>
+
+              <div class="preset-strip">
+                <button type="button" id="btn-preset-t4fast" class="btn btn-ghost btn-xs">🚀 T4 2-bit 全显存极速</button>
+                <button type="button" id="btn-preset-coding" class="btn btn-ghost btn-xs">⚡ 编码 Agent 极速预设</button>
+                <button type="button" id="btn-preset-moe4bit" class="btn btn-ghost btn-xs">🧠 4-bit 动态 MoE 缓存</button>
+                <button type="button" id="btn-preset-chat" class="btn btn-ghost btn-xs">💬 通用对话预设</button>
+              </div>
+
+              <div class="form-grid">
+                <label id="wrap-deploy-gpu" hidden>
+                  <span>Pro GPU 显卡</span>
+                  <select id="deploy-gpu" class="input-ctrl">
+                    <option value="T4">T4 (16GB VRAM)</option>
+                  </select>
+                </label>
+                <label>
+                  <span>GGUF 量化档位</span>
+                  <select id="deploy-quant" class="input-ctrl">
+                    <option value="UD-Q3_K_XL">UD-Q3_K_XL</option>
+                    <option value="UD-IQ2_XXS">UD-IQ2_XXS</option>
+                  </select>
+                </label>
+                <label>
+                  <span>上下文长度 (Context)</span>
+                  <input id="deploy-ctx" type="number" min="2048" max="131072" step="1024" value="16384" class="input-ctrl">
+                </label>
+                <label>
+                  <span>MTP 投机解码（无损加速）</span>
+                  <select id="deploy-mtp" class="input-ctrl">
+                    <option value="4">开启 · n=4（Gemma 4 推荐 · 最高提速）</option>
+                    <option value="3" selected>开启 · n=3（Qwen4 推荐）</option>
+                    <option value="2">开启 · n=2（均衡稳健）</option>
+                    <option value="0">关闭（标准单 token 解码）</option>
+                  </select>
+                </label>
+                <label>
+                  <span>KV Cache 显存量化</span>
+                  <select id="deploy-kv-cache" class="input-ctrl">
+                    <option value="q4_0" selected>q4_0（极限省显存 · T4 推荐）</option>
+                    <option value="q8_0">q8_0（质量/显存平衡）</option>
+                    <option value="f16">f16（高精度 · 仅大显存推荐）</option>
+                  </select>
+                </label>
+                <label>
+                  <span>采样与思维链模式</span>
+                  <select id="deploy-sampling" class="input-ctrl">
+                    <option value="coding" selected>编码 Agent 模式（temp=0.4 · 严谨代码）</option>
+                    <option value="chat">通用对话模式（temp=0.7）</option>
+                  </select>
+                </label>
+                <label>
+                  <span>MTP 草案头来源（默认按模型自动匹配）</span>
+                  <select id="deploy-mtp-external" class="input-ctrl">
+                    <option value="">自动匹配 / 模型内置 MTP 层（默认）</option>
+                  </select>
+                </label>
+                <label>
+                  <span>LoRA 去审查 / 风格补丁（--lora）</span>
+                  <select id="deploy-lora" class="input-ctrl">
+                    <option value="">不加载 LoRA 补丁（保持底座原样）</option>
+                  </select>
+                  <small id="lora-hint" class="muted-text"></small>
+                </label>
+                <label hidden>
+                  <span>前缀缓存复用（自动管理：纯文本 256 / 视觉 0）</span>
+                  <select id="deploy-cache-reuse" class="input-ctrl">
+                    <option value="256" selected>256 tokens</option>
+                    <option value="512">512 tokens</option>
+                    <option value="0">关闭（0）</option>
+                  </select>
+                  <small id="cache-reuse-hint" class="muted-text"></small>
+                </label>
+                <label id="wrap-n-parallel" hidden>
+                  <span>Pro 并发槽位（-np · 多 Agent 并发）</span>
+                  <select id="deploy-n-parallel" class="input-ctrl">
+                    <option value="1" selected>1（单路最快 · 推荐默认）</option>
+                    <option value="2">2（双并发）</option>
+                    <option value="3">3（三并发）</option>
+                    <option value="4">4（四并发 · 仅大显存推荐）</option>
+                  </select>
+                  <small id="n-parallel-hint" class="muted-text"></small>
+                </label>
+                <label id="wrap-pro-idle" hidden>
+                  <span>Pro 闲置自动停机（分钟）</span>
+                  <input id="deploy-pro-idle" type="number" min="5" max="240" value="30" class="input-ctrl">
+                </label>
+              </div>
+
+              <div class="checkbox-row">
+                <label class="check-item">
+                  <input id="deploy-vision" type="checkbox" checked>
+                  <span>启用多模态视觉（加载 mmproj-F16.gguf）</span>
+                </label>
+                <label class="check-item">
+                  <input id="deploy-moe-cache" type="checkbox">
+                  <span>启用动态 MoE 专家缓存（-cmoe / --moe-cache-mib · 仅 4-bit 超显存实验）</span>
+                </label>
+                <label class="check-item" id="wrap-high-mem" hidden>
+                  <input id="deploy-high-mem" type="checkbox" checked>
+                  <span>启用 High-RAM（推荐 53GB 内存防 mmap OOM）</span>
+                </label>
+                <label class="check-item">
+                  <input id="deploy-tunnel" type="checkbox">
+                  <span>尝试开启 Cloudflared 公网隧道（默认关闭直走零限流 WebSocket 实时流式通道）</span>
+                </label>
+              </div>
+
+              <div id="moe-cache-options" class="form-grid moe-subgrid" hidden>
+                <label>
+                  <span>MoE 显存缓存预算 MiB（0 = 按 GPU 自动估算）</span>
+                  <input id="deploy-moe-mib" type="number" min="0" max="65536" step="256" value="0" class="input-ctrl">
+                </label>
+                <label>
+                  <span>CPU 辅助计算比例（0.0 ~ 1.0，T4 建议 0）</span>
+                  <input id="deploy-moe-cpu-share" type="number" min="0" max="1" step="0.05" value="0" class="input-ctrl">
+                </label>
+                <div id="moe-cache-tip" class="notice-box full-span"></div>
+              </div>
             </div>
-            <div id="drive-status-detail" class="muted-text small-note"></div>
-            <div id="drive-action-box" class="notice-box notice-warn" hidden></div>
-            <div class="btn-row">
-              <button type="button" id="btn-check-drive" class="btn btn-ghost btn-sm">🔍 检测 / 启用 Drive</button>
-              <button type="button" id="btn-open-drive-runtime" class="btn btn-primary btn-sm">📂 管理 Drive 文档库</button>
-            </div>
-          </div>
+          </details>
 
           <!-- Direct Endpoint Panel -->
           <div id="panel-direct-connect" class="panel-card" hidden>

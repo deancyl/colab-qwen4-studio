@@ -217,7 +217,7 @@ def create_gateway_router(
         st = runtime_mgr.get_public_status()
         base_model = str(st.get("model") or "qwen4-35b-a3b")
         now_ts = int(time.time())
-        names = [base_model, "qwen4-35b-a3b", "qwen4-35b-a3b-agent"]
+        names = [base_model, f"{base_model}-agent", "qwen4-35b-a3b", "qwen4-35b-a3b-agent"]
         if st.get("ready"):
             for m in upstream.list_upstream_models():
                 if m and m not in names:
