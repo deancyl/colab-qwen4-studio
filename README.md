@@ -1,6 +1,6 @@
 # Colab Qwen4 Studio
 
-[![Release](https://img.shields.io/badge/release-v0.0.1-blue)](#)
+[![Release](https://img.shields.io/badge/release-v0.0.2-blue)](#)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB)](#)
 [![Platform](https://img.shields.io/badge/Windows-Desktop%20WebUI-0078D6)](#)
 
@@ -85,7 +85,7 @@ wscript.exe .\run-gui.vbs
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前版本包含 **31 项端到端与单元测试**（覆盖 OpenAI/Ollama 双网关、ReAct Agent 与取消机制、SSRF/Origin 安全防护、多模型 HF 探测与 Uncensored 量化解析、Colab 文档引擎 SQLite FTS5 中英文检索与只读 SQL 精算、Google Drive 路由及 FFmpeg 真实 MP4 抽帧）。
+当前版本包含 **36 项端到端与单元测试**（覆盖 OpenAI `/v1/responses` + `/v1/chat/completions` + Anthropic `/v1/messages` + Ollama 多协议网关、防双 Agent 抢权与量化 Tool-Call JSON 修复、`b13090` + MTP 编码极速部署、ReAct Agent、多模型 HF 探测、多文档防注入上下文与批量解析、Colab 文档引擎 SQLite FTS5/只读 SQL 及 FFmpeg 真实 MP4 抽帧）。
 
 ---
 

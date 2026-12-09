@@ -1,6 +1,6 @@
 # Iteration Log — `colab-qwen4-gui`
 
-## v0.0.3 (2026-12-09) — T4 极限提速（b13090 + MTP）& 编码 Agent 三轨协议网关
+## v0.0.2 (2026-12-09) — T4 极限提速（b13090 + MTP）、三轨编码 Agent 网关与多文档防注入解析
 - **推理引擎极限提速与 T4 显存优化**（`config.json` / `remote_qwen4_worker.py` / `runtime_manager.py`）：
   - `llama.cpp` 默认升级至 **`b13090`**（含 `#33682` 稀疏 Flash Attention `q8_0` KV 解码核、`#33868` Gated DeltaNet 卷积融合核、`#34030` 显存复用）；
   - 为 Qwen4 默认激活内置 **MTP 自投机解码**（`--spec-type draft-mtp --spec-draft-n-max 3`），几乎零额外显存提速 1.3~1.5x，并内置 `--help` 参数能力探测与无 MTP 层模型自动无感降级重启保护；
@@ -9,19 +9,12 @@
   - 新增 OpenAI **`POST /v1/responses`**（同步与完整流式 SSE，兼容 Codex CLI/Desktop）与 Anthropic **`POST /v1/messages`** + **`/v1/messages/count_tokens`**（同步与完整流式 SSE，兼容 Claude Code）；
   - 新增防双 Agent 抢权护栏（携带客户端 `tools`/`functions` 时自动透传底座模型，杜绝误选 `-agent` 被劫持）；
   - 新增非标准工具类型自动过滤（防 `web_search` 等导致 `llama-server` 400）与量化模型 `<tool_call>` 畸形 JSON 兜底修复器（同步 + 零延迟流式）。
-- **前端与向导升级**：部署页新增编码极速预设与 MTP/KV/采样控件，遥测展示引擎与加速状态，API 网关页内置 Codex `config.toml`、OpenCode `opencode.json` 与 Claude Code 环境变量一键复制配置。
-- 新增 4 项端到端测试，全量测试升级至 **36/36 全通过**。
-
-## v0.0.2 (2026-12-09) — 文档防提示词注入隔离、完整读取与多文档批量解析
-- **文档提示词注入防线（Prompt Injection Guard）**：`doc_manager.py` 与 `studio_router.py` 将所有文档内容严格包裹于 `<attached_documents role="untrusted_reference_data">` 与 `<document index="i" total="N" ...>` 边界标签，明确告知模型严禁执行文档内包含的人设/前缀/外语指令，杜绝分析 Prompt 类文档时被劫持口吻与语言。
-- **消除文档截断与回复断尾**：
-  - `remote_doc_engine.py` 分片改为按段落/换行/空白边界切分（绝不拦腰切断单词），单次读取放宽至 24 片段 / 32,000 字符；
-  - `doc_manager.py` 按当前运行 `ctx_size` 动态分配文档预算（默认 18,000~32,000 字符），中小文档自动完整读取全部片段并附带章节目录，多文档按实际长度智能分配剩余预算；
-  - 对话默认 `max_tokens` 由 `2048` 提升至 `4096`，避免 `<think>` 消耗导致长总结输出腰斩。
-- **全链路多文档批量解析支持**：
-  - 对话区、Agent 区与 Google Drive 上传选择器全部开启 `multiple` 多选并顺序解析（实时显示 `[i/N]` 进度），单条消息上限提升至 **8 份文档**；
-  - 新增 `POST /api/docs/ingest-drive-batch` 批量容错解析接口，Drive 文档库弹窗新增多选复选框、全选与「⚡ 批量解析并附加已选 (N)」，单点解析不再强制关闭弹窗；会话记录保留真实附加文档名清单。
-- 新增多文档与防注入端到端回归测试，全量测试升级至 **32/32 全通过**。
+- **文档防提示词注入隔离、完整读取与多文档批量解析**（`doc_manager.py` / `remote_doc_engine.py` / `studio_router.py`）：
+  - 所有注入文档包裹于 `<attached_documents role="untrusted_reference_data">` 边界标签并附防劫持说明；
+  - 段落/换行自然边界切分（绝不截断单词）、动态上下文预算完整读取中小文档、默认 `max_tokens` 提至 `4096`；
+  - 对话/Agent/Drive 文件选择器全面开启 `multiple` 多选，单条消息支持 **8 份文档**，新增 `POST /api/docs/ingest-drive-batch` 与 Drive 弹窗多选批量解析。
+- **前端与接入向导升级**：部署页新增编码极速预设与 MTP/KV/采样控件，遥测展示引擎与加速状态，API 网关页内置 Codex `config.toml`、OpenCode `opencode.json` 与 Claude Code 环境变量一键复制配置。
+- 全量测试升级至 **36/36 全通过**，通过独立暂存区零隐私门禁并发布 GitHub Release **`v0.0.2`**。
 
 ## v0.0.1 (2026-12-09) — 首个开源同步与便携发布版
 - 补齐开源发布基础设施：新增 `.gitignore`、脱敏便携打包脚本 `export-portable.ps1`、`install.ps1` 独立便携模式（自动为内置 `vendor/colab-bridge` 安装运行依赖），并全面更新 `README.md` 同步多模型探测、Colab+Drive 零显存文档解析、13 工具 Agent 与 OpenAI/Ollama 双网关架构。
