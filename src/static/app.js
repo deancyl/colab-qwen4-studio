@@ -18,6 +18,8 @@
     pendingImages: [],
     pendingDocs: [],
     parsedDocs: [],
+    driveSelected: new Map(),
+    driveFiles: [],
     modelPresets: [],
     inspectedRepo: null,
     driveStatus: null,
@@ -632,6 +634,8 @@
     }
   }
 
+  const MAX_CHAT_DOCS = 8;
+
   function renderPendingDocChips() {
     const strip = $("#chat-doc-attachments");
     if (!strip) return;
@@ -654,18 +658,29 @@
       chip.append(txt, rm);
       strip.appendChild(chip);
     });
+    if (state.pendingDocs.length > 1) {
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "btn btn-ghost btn-xs";
+      clearBtn.textContent = `清空全部 (${state.pendingDocs.length})`;
+      clearBtn.addEventListener("click", () => {
+        state.pendingDocs = [];
+        renderPendingDocChips();
+      });
+      strip.appendChild(clearBtn);
+    }
   }
 
-  function attachDocToChat(doc) {
-    if (!doc || !doc.doc_id) return;
-    if (!state.pendingDocs.some((d) => d.doc_id === doc.doc_id)) {
-      if (state.pendingDocs.length >= 4) {
-        toast("单条消息最多附加 4 份文档");
-        return;
-      }
-      state.pendingDocs.push(doc);
-      renderPendingDocChips();
+  function attachDocToChat(doc, silent = false) {
+    if (!doc || !doc.doc_id) return false;
+    if (state.pendingDocs.some((d) => d.doc_id === doc.doc_id)) return true;
+    if (state.pendingDocs.length >= MAX_CHAT_DOCS) {
+      if (!silent) toast(`单条消息最多附加 ${MAX_CHAT_DOCS} 份文档`);
+      return false;
     }
+    state.pendingDocs.push(doc);
+    renderPendingDocChips();
+    return true;
   }
 
   async function refreshParsedDocs() {
@@ -722,23 +737,58 @@
     return /\.(pdf|docx?|xlsx?|xlsm|pptx?|csv|txt|md|json|ya?ml|xml|html?|py|js|ts|log)$/i.test(file.name || "");
   }
 
-  async function handleDocumentFile(file, attachChat = true) {
-    if (!file) return;
+  async function handleDocumentFile(file, attachChat = true, progressPrefix = "") {
+    if (!file) return null;
     const hint = $("#media-hint");
-    if (hint) hint.textContent = `正在解析文档 ${file.name}（Colab/Drive 零显存引擎）...`;
+    if (hint) hint.textContent = `${progressPrefix}正在解析文档 ${file.name}（Colab/Drive 零显存引擎）...`;
     try {
       const fd = new FormData();
       fd.append("file", file);
       const res = await apiJson("/api/docs/upload?save_to_drive=true", { method: "POST", body: fd });
       const doc = res.doc;
       if (attachChat && doc) attachDocToChat(doc);
-      refreshParsedDocs();
       const cacheNote = res.cache_hit ? "（命中 Drive 缓存）" : "";
       if (hint) hint.textContent = `已解析 ${doc.name}${cacheNote}`;
-      toast(`文档解析完成：${doc.name}（${doc.page_count || 1} 页/片段）`);
+      if (!progressPrefix) {
+        refreshParsedDocs();
+        toast(`文档解析完成：${doc.name}（${doc.page_count || 1} 页/片段）`);
+      }
+      return doc;
     } catch (err) {
       if (hint) hint.textContent = "";
-      toast(`文档解析失败：${err.message}`);
+      toast(`文档解析失败（${file.name}）：${err.message}`);
+      return null;
+    }
+  }
+
+  async function handleDocumentFiles(fileList, attachChat = true) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (files.length === 0) return;
+    if (files.length === 1) {
+      await handleDocumentFile(files[0], attachChat);
+      return;
+    }
+    let okCount = 0;
+    for (let i = 0; i < files.length; i++) {
+      const doc = await handleDocumentFile(files[i], attachChat, `[${i + 1}/${files.length}] `);
+      if (doc) okCount += 1;
+    }
+    refreshParsedDocs();
+    const hint = $("#media-hint");
+    if (hint) hint.textContent = `批量文档解析完成：成功 ${okCount}/${files.length} 份`;
+    toast(`批量解析完成：成功 ${okCount}/${files.length} 份文档`);
+  }
+
+  function updateDriveBatchButton() {
+    const btn = $("#btn-drive-batch-parse");
+    const selAll = $("#drive-select-all");
+    const n = state.driveSelected.size;
+    if (btn) {
+      btn.disabled = n === 0;
+      btn.textContent = `⚡ 批量解析并附加已选 (${n})`;
+    }
+    if (selAll) {
+      selAll.checked = state.driveFiles.length > 0 && n === state.driveFiles.length;
     }
   }
 
@@ -749,16 +799,34 @@
     if (!listEl || !statusEl) return;
     statusEl.textContent = "正在从 Google Drive 拉取文件列表...";
     listEl.replaceChildren();
+    state.driveSelected.clear();
+    state.driveFiles = [];
+    updateDriveBatchButton();
     try {
       const incAll = $("#drive-include-all")?.checked ? "true" : "false";
       const q = encodeURIComponent(($("#drive-search-input")?.value || "").trim());
       const res = await apiJson(`/api/drive/files?include_my_drive=${incAll}&q=${q}`);
       if (acctEl) acctEl.textContent = `${res.account} (${res.email || ""})`;
       const files = res.files || [];
-      statusEl.textContent = files.length > 0 ? `共找到 ${files.length} 个文件` : "当前目录暂无文件，可点击右上角「⬆️ 上传到 Drive」或勾选「搜索整个 My Drive」。";
+      state.driveFiles = files;
+      statusEl.textContent = files.length > 0
+        ? `共找到 ${files.length} 个文件（可勾选多份文档后点击左下角「批量解析并附加」）`
+        : "当前目录暂无文件，可点击右上角「⬆️ 上传到 Drive」或勾选「搜索整个 My Drive」。";
       for (const f of files) {
         const row = document.createElement("div");
         row.className = "drive-file-row";
+
+        const left = document.createElement("label");
+        left.className = "drive-file-left";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.dataset.driveFileId = f.id;
+        cb.addEventListener("change", () => {
+          if (cb.checked) state.driveSelected.set(f.id, f);
+          else state.driveSelected.delete(f.id);
+          updateDriveBatchButton();
+        });
+
         const meta = document.createElement("div");
         meta.className = "drive-file-meta";
         const name = document.createElement("strong");
@@ -766,15 +834,17 @@
         const sub = document.createElement("span");
         sub.className = "muted-text";
         const sz = f.size > 0 ? `${(f.size / 1024).toFixed(1)} KB` : (f.is_google_native ? "Google 在线文档" : "-");
-        sub.textContent = `${sz} · ${(f.modifiedTime || "").slice(0, 16).replace("T", " ")}`;
+        const alreadyAttached = state.pendingDocs.some((d) => d.drive_file_id === f.id);
+        sub.textContent = `${sz} · ${(f.modifiedTime || "").slice(0, 16).replace("T", " ")}${alreadyAttached ? " · ✓ 已在待发送列表" : ""}`;
         meta.append(name, sub);
+        left.append(cb, meta);
 
         const acts = document.createElement("div");
         acts.className = "toolbar-actions";
         const parseBtn = document.createElement("button");
         parseBtn.type = "button";
         parseBtn.className = "btn btn-primary btn-xs";
-        parseBtn.textContent = "⚡ 解析并附加";
+        parseBtn.textContent = alreadyAttached ? "✓ 已附加" : "⚡ 解析并附加";
         parseBtn.addEventListener("click", async () => {
           parseBtn.disabled = true;
           parseBtn.textContent = "解析中...";
@@ -792,12 +862,12 @@
             attachDocToChat(resIng.doc);
             refreshParsedDocs();
             toast(`已解析 Drive 文档：${f.name}${resIng.cache_hit ? "（缓存秒中）" : ""}`);
-            $("#drive-dialog")?.close();
+            parseBtn.textContent = "✓ 已附加";
           } catch (err) {
             toast(`解析失败：${err.message}`);
+            parseBtn.textContent = "⚡ 解析并附加";
           } finally {
             parseBtn.disabled = false;
-            parseBtn.textContent = "⚡ 解析并附加";
           }
         });
         const delBtn = document.createElement("button");
@@ -816,11 +886,54 @@
           }
         });
         acts.append(parseBtn, delBtn);
-        row.append(meta, acts);
+        row.append(left, acts);
         listEl.appendChild(row);
       }
+      updateDriveBatchButton();
     } catch (err) {
       statusEl.textContent = `❌ ${err.message}`;
+    }
+  }
+
+  async function runBatchDriveIngest() {
+    const selected = Array.from(state.driveSelected.values());
+    if (selected.length === 0) return;
+    const btn = $("#btn-drive-batch-parse");
+    const statusEl = $("#drive-modal-status");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = `正在批量解析 ${selected.length} 份文档...`;
+    }
+    if (statusEl) statusEl.textContent = `正在顺序解析 ${selected.length} 份 Drive 文档（Colab 零显存引擎）...`;
+    try {
+      const res = await apiJson("/api/docs/ingest-drive-batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          files: selected.map((f) => ({
+            file_id: f.id,
+            name: f.name,
+            mime_type: f.mimeType || "",
+            md5: f.md5Checksum || "",
+          })),
+        }),
+      });
+      for (const doc of res.docs || []) {
+        attachDocToChat(doc, true);
+      }
+      refreshParsedDocs();
+      const cacheNote = res.cache_hits ? `（其中 ${res.cache_hits} 份命中缓存）` : "";
+      if (res.failed > 0) {
+        const firstErr = (res.errors || [])[0];
+        toast(`批量解析完成：成功 ${res.succeeded} 份，失败 ${res.failed} 份（${firstErr ? firstErr.name + ": " + firstErr.error : ""}）`);
+      } else {
+        toast(`已批量解析并附加 ${res.succeeded} 份文档${cacheNote}`);
+        $("#drive-dialog")?.close();
+      }
+    } catch (err) {
+      toast(`批量解析失败：${err.message}`);
+    } finally {
+      updateDriveBatchButton();
     }
   }
 
@@ -1369,7 +1482,7 @@
           doc_ids: docIds,
           system_prompt: $("#chat-system-prompt").value,
           temperature: Number($("#chat-temp").value || 0.7),
-          max_tokens: Number($("#chat-max-tokens").value || 2048),
+          max_tokens: Number($("#chat-max-tokens").value || 4096),
         }),
       });
       if (!resp.ok || !resp.body) {
@@ -1738,19 +1851,45 @@
       await handleVideoFile(file);
     });
     $("#chat-doc-input")?.addEventListener("change", async (e) => {
-      const file = e.target.files?.[0];
+      const files = Array.from(e.target.files || []);
       e.target.value = "";
-      await handleDocumentFile(file, true);
+      await handleDocumentFiles(files, true);
     });
     $("#btn-open-drive-chat")?.addEventListener("click", openDriveDialog);
     $("#btn-open-drive-agent")?.addEventListener("click", openDriveDialog);
     $("#btn-open-drive-runtime")?.addEventListener("click", openDriveDialog);
     $("#btn-refresh-docs")?.addEventListener("click", refreshParsedDocs);
-    $("#agent-doc-upload-input")?.addEventListener("change", async (e) => {
-      const file = e.target.files?.[0];
-      e.target.value = "";
-      await handleDocumentFile(file, false);
+    $("#btn-attach-all-docs")?.addEventListener("click", () => {
+      if (!state.parsedDocs.length) {
+        toast("暂无可附加的已解析文档");
+        return;
+      }
+      let added = 0;
+      for (const d of state.parsedDocs) {
+        if (state.pendingDocs.length >= MAX_CHAT_DOCS) break;
+        if (!state.pendingDocs.some((x) => x.doc_id === d.doc_id) && attachDocToChat(d, true)) {
+          added += 1;
+        }
+      }
+      toast(added > 0 ? `已附加 ${added} 份文档到对话（当前共 ${state.pendingDocs.length} 份）` : "全部文档均已在对话附件列表中");
     });
+    $("#agent-doc-upload-input")?.addEventListener("change", async (e) => {
+      const files = Array.from(e.target.files || []);
+      e.target.value = "";
+      await handleDocumentFiles(files, false);
+    });
+    $("#drive-select-all")?.addEventListener("change", (e) => {
+      const checked = Boolean(e.target.checked);
+      state.driveSelected.clear();
+      if (checked) {
+        for (const f of state.driveFiles) state.driveSelected.set(f.id, f);
+      }
+      for (const cb of $$('#drive-file-list input[type="checkbox"]')) {
+        cb.checked = checked;
+      }
+      updateDriveBatchButton();
+    });
+    $("#btn-drive-batch-parse")?.addEventListener("click", runBatchDriveIngest);
 
     // Model selector & HF repo inspector
     $("#deploy-model-preset")?.addEventListener("change", (e) => {
@@ -1807,19 +1946,27 @@
       }
     });
     $("#drive-upload-input")?.addEventListener("change", async (e) => {
-      const file = e.target.files?.[0];
+      const files = Array.from(e.target.files || []);
       e.target.value = "";
-      if (!file) return;
-      const fd = new FormData();
-      fd.append("file", file);
-      $("#drive-modal-status").textContent = `正在上传 ${file.name} 到 Google Drive...`;
-      try {
-        await apiJson("/api/drive/upload", { method: "POST", body: fd });
-        toast(`已上传至 Google Drive：${file.name}`);
+      if (files.length === 0) return;
+      let okCount = 0;
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const fd = new FormData();
+        fd.append("file", file);
+        $("#drive-modal-status").textContent = `正在上传 [${i + 1}/${files.length}] ${file.name} 到 Google Drive...`;
+        try {
+          await apiJson("/api/drive/upload", { method: "POST", body: fd });
+          okCount += 1;
+        } catch (err) {
+          toast(`上传失败（${file.name}）：${err.message}`);
+        }
+      }
+      if (okCount > 0) {
+        toast(`已上传 ${okCount}/${files.length} 个文件至 Google Drive`);
         loadDriveFilesInModal();
-      } catch (err) {
-        $("#drive-modal-status").textContent = `❌ 上传失败：${err.message}`;
-        toast(`上传失败：${err.message}`);
+      } else {
+        $("#drive-modal-status").textContent = "❌ 上传失败，请重试";
       }
     });
 

@@ -371,8 +371,13 @@ body {
   display: flex; justify-content: space-between; align-items: center; gap: 8px;
   padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-alt);
 }
+.drive-file-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; cursor: pointer; }
 .drive-file-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .drive-file-meta strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drive-dialog-footer {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  flex-wrap: wrap; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
+}
 
 .composer {
   padding: 10px 18px 14px; background: var(--surface); border-top: 1px solid var(--border);

@@ -240,13 +240,31 @@ def _split_markdown_sections(md_text: str, default_title: str = "正文", max_ch
             sections.append({"title": cur_title, "page": 0, "content": txt})
         else:
             part = 1
-            for start in range(0, len(txt), max_chars):
-                sections.append({
-                    "title": f"{cur_title} (片段 {part})",
-                    "page": 0,
-                    "content": txt[start:start + max_chars],
-                })
-                part += 1
+            pos = 0
+            n_txt = len(txt)
+            while pos < n_txt:
+                end = min(n_txt, pos + max_chars)
+                if end < n_txt:
+                    # Prefer paragraph -> newline -> whitespace boundary to avoid cutting mid-word
+                    min_split = pos + max(200, int(max_chars * 0.6))
+                    cut = txt.rfind("\n\n", min_split, end)
+                    if cut == -1:
+                        cut = txt.rfind("\n", min_split, end)
+                    if cut == -1:
+                        cut = txt.rfind(" ", min_split, end)
+                    if cut > pos:
+                        end = cut
+                chunk = txt[pos:end].strip()
+                if chunk:
+                    sections.append({
+                        "title": f"{cur_title} (片段 {part})",
+                        "page": 0,
+                        "content": chunk,
+                    })
+                    part += 1
+                pos = end
+                while pos < n_txt and txt[pos] in "\r\n \t":
+                    pos += 1
         cur_buf = []
 
     for ln in lines:
@@ -703,8 +721,8 @@ def action_search(params: dict):
 def action_read(params: dict):
     doc_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(params.get("doc_id") or ""))
     start_sec = max(1, int(params.get("section_index") or params.get("page") or 1))
-    count = max(1, min(int(params.get("count") or 2), 6))
-    max_chars = max(500, min(int(params.get("max_chars") or 9000), 16000))
+    count = max(1, min(int(params.get("count") or 2), 24))
+    max_chars = max(500, min(int(params.get("max_chars") or 12000), 32000))
     db = BASE_DIR / doc_id / "index.sqlite"
     if not db.is_file():
         raise FileNotFoundError(f"文档索引不存在: {doc_id}")
@@ -723,13 +741,23 @@ def action_read(params: dict):
         remain = max_chars - used
         if remain <= 0:
             break
-        piece = str(content)[:remain]
+        raw_s = str(content)
+        if len(raw_s) <= remain:
+            piece = raw_s
+        else:
+            min_cut = max(80, int(remain * 0.65))
+            cut = raw_s.rfind("\n\n", min_cut, remain)
+            if cut == -1:
+                cut = raw_s.rfind("\n", min_cut, remain)
+            if cut == -1:
+                cut = raw_s.rfind(" ", min_cut, remain)
+            piece = raw_s[:cut if cut > 0 else remain].rstrip()
         out_sections.append({
             "section_index": sec_idx,
             "title": title,
             "page": page,
             "content": piece,
-            "truncated": len(str(content)) > len(piece),
+            "truncated": len(raw_s) > len(piece),
         })
         used += len(piece)
     return {"ok": True, "doc_id": doc_id, "sections": out_sections}

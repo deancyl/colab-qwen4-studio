@@ -64,7 +64,7 @@
               </label>
               <label>
                 <span>Max Tokens</span>
-                <input id="chat-max-tokens" type="number" min="128" max="16384" step="128" value="2048" class="input-ctrl">
+                <input id="chat-max-tokens" type="number" min="128" max="16384" step="128" value="4096" class="input-ctrl">
               </label>
             </div>
           </div>
@@ -104,9 +104,9 @@
                 🎬 上传短视频抽帧
                 <input id="chat-vid-input" type="file" accept="video/mp4,video/quicktime,video/webm" hidden>
               </label>
-              <label class="btn btn-ghost btn-sm file-btn">
-                📎 上传文档 (PDF/Office)
-                <input id="chat-doc-input" type="file" accept=".pdf,.docx,.xlsx,.xlsm,.pptx,.csv,.doc,.xls,.ppt,.txt,.md,.json,.py,.log" hidden>
+              <label class="btn btn-ghost btn-sm file-btn" title="支持多选 PDF/Word/Excel/PPT/CSV/文本，在 Colab CPU 零显存解析">
+                📎 上传文档 (可多选)
+                <input id="chat-doc-input" type="file" multiple accept=".pdf,.docx,.xlsx,.xlsm,.pptx,.csv,.doc,.xls,.ppt,.txt,.md,.json,.py,.log" hidden>
               </label>
               <button type="button" id="btn-open-drive-chat" class="btn btn-ghost btn-sm">☁️ Drive 文档库</button>
               <span id="media-hint" class="muted-text"></span>
@@ -162,13 +162,16 @@
           <div class="panel-card">
             <div class="card-header-row">
               <strong>📄 云端已解析文档</strong>
-              <button type="button" id="btn-refresh-docs" class="btn btn-ghost btn-xs">刷新</button>
+              <div class="toolbar-actions">
+                <button type="button" id="btn-attach-all-docs" class="btn btn-ghost btn-xs" title="将全部已解析文档附加到当前对话">全部+对话</button>
+                <button type="button" id="btn-refresh-docs" class="btn btn-ghost btn-xs">刷新</button>
+              </div>
             </div>
             <p class="muted-text small-note">PDF / Word / Excel / PPT 在 Colab 端零显存解析（FTS5 检索 + 表格 SQL 精算 + 扫描页视觉）。</p>
             <div class="btn-row">
               <label class="btn btn-ghost btn-sm file-btn">
-                上传解析
-                <input id="agent-doc-upload-input" type="file" accept=".pdf,.docx,.xlsx,.xlsm,.pptx,.csv,.doc,.xls,.ppt,.txt,.md,.json,.py,.log" hidden>
+                上传解析(可多选)
+                <input id="agent-doc-upload-input" type="file" multiple accept=".pdf,.docx,.xlsx,.xlsm,.pptx,.csv,.doc,.xls,.ppt,.txt,.md,.json,.py,.log" hidden>
               </label>
               <button type="button" id="btn-open-drive-agent" class="btn btn-ghost btn-sm">☁️ Drive 库</button>
             </div>
@@ -511,15 +514,24 @@
       </label>
       <button type="button" id="btn-drive-refresh-files" class="btn btn-ghost btn-sm">刷新</button>
       <label class="btn btn-primary btn-sm file-btn">
-        ⬆️ 上传到 Drive
-        <input id="drive-upload-input" type="file" accept=".pdf,.docx,.xlsx,.xlsm,.pptx,.csv,.doc,.xls,.ppt,.txt,.md,.json,.py,.log" hidden>
+        ⬆️ 上传到 Drive(可多选)
+        <input id="drive-upload-input" type="file" multiple accept=".pdf,.docx,.xlsx,.xlsm,.pptx,.csv,.doc,.xls,.ppt,.txt,.md,.json,.py,.log" hidden>
       </label>
     </div>
     <div id="drive-modal-status" class="muted-text small-note"></div>
     <div id="drive-file-list" class="drive-file-list scroller"></div>
-    <form method="dialog" class="dialog-actions">
-      <button value="cancel" class="btn btn-ghost">关闭</button>
-    </form>
+    <div class="drive-dialog-footer">
+      <div class="toolbar-actions">
+        <label class="check-item">
+          <input id="drive-select-all" type="checkbox">
+          <span>全选当前列表</span>
+        </label>
+        <button type="button" id="btn-drive-batch-parse" class="btn btn-primary btn-sm" disabled>⚡ 批量解析并附加已选 (0)</button>
+      </div>
+      <form method="dialog" class="dialog-actions" style="margin-top:0;">
+        <button value="cancel" class="btn btn-ghost">关闭</button>
+      </form>
+    </div>
   </dialog>
 
   <!-- Native Modal Dialog: Destructive Action Confirmation -->
