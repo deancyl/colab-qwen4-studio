@@ -34,6 +34,8 @@ LLAMA_DIR = "/content/llama"
 MODEL_DIR = "/content/models/qwen4"
 STATUS_FILE = f"{WORK_DIR}/status.json"
 LLAMA_LOG = f"{WORK_DIR}/llama_server.log"
+STRATA_LOG = f"{WORK_DIR}/strata.log"
+STRATA_ENV = f"{WORK_DIR}/strata_env"
 TUNNEL_LOG = f"{WORK_DIR}/cloudflared.log"
 
 
@@ -476,6 +478,230 @@ def run_step(cmd):
         raise RuntimeError(f"命令失败 (code={proc.returncode}): {' '.join(cmd)} | {tail}")
 
 
+def _locate_strata_bin():
+    for cand in (
+        shutil.which("strata"),
+        os.path.expanduser("~/.local/bin/strata"),
+        "/usr/local/bin/strata",
+        f"{STRATA_ENV}/bin/strata",
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+def _run_strata_pro_beta(
+    *,
+    stats,
+    model_repo,
+    quant,
+    download_patterns,
+    repo_model_dir,
+    ctx_size,
+    port,
+    api_key,
+    enable_tunnel,
+    model_alias,
+    kv_cache_type,
+):
+    strata_bin = _locate_strata_bin()
+    cached = bool(strata_bin)
+    write_status(
+        "downloading_engine",
+        (
+            "复用节点缓存的 Strata (Beta) 推理引擎..."
+            if cached
+            else "正在通过官方 install.sh 安装 Strata (Beta) 推理引擎（首次约 1~3 分钟）..."
+        ),
+        progress={
+            "phase": "downloading_engine",
+            "phase_label": "准备 Strata (Beta)",
+            "percent": 100.0 if cached else 10.0,
+            "overall_percent": 15.0 if cached else 8.0,
+        },
+    )
+    if not strata_bin:
+        inst_script = f"{WORK_DIR}/strata_install.sh"
+        downloaded = False
+        for url in (
+            "https://github.com/Niko1221/Strata/raw/main/install.sh",
+            "https://github.com/Niko1221/Strata/releases/latest/download/install.sh",
+        ):
+            dl = subprocess.run(
+                ["curl", "-fsSL", "--connect-timeout", "15", "--max-time", "120", url, "-o", inst_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+            )
+            if dl.returncode == 0 and os.path.isfile(inst_script) and os.path.getsize(inst_script) > 0:
+                downloaded = True
+                break
+        if not downloaded:
+            raise RuntimeError("无法下载 Niko1221/Strata 官方 install.sh，请检查节点网络或切换回 llama.cpp")
+        run_step(["bash", inst_script])
+        strata_bin = _locate_strata_bin()
+        if not strata_bin:
+            raise RuntimeError("Strata 官方 install.sh 执行完成但未找到可执行 strata 二进制，请切换回 llama.cpp")
+
+    write_status(
+        "downloading_model",
+        f"正在为 Strata (Beta) 拉取模型 {model_repo} ({quant})...",
+        progress={"phase": "downloading_model", "phase_label": "下载模型权重", "percent": 5.0, "overall_percent": 24.0},
+    )
+    download_hf_with_progress(
+        repo_id=model_repo,
+        allow_patterns=download_patterns,
+        local_dir=repo_model_dir,
+        label=f"{model_repo} ({quant})",
+        base_overall=22.0,
+        span_overall=48.0,
+    )
+
+    gguf_files = sorted(
+        glob.glob(f"{repo_model_dir}/**/*.gguf", recursive=True),
+        key=lambda p: os.path.getsize(p),
+        reverse=True,
+    )
+    model_target = gguf_files[0] if gguf_files else repo_model_dir
+
+    env = os.environ.copy()
+    if "T4" in str(stats.get("gpu_name") or "").upper():
+        env["STRATA_SM75_PERF"] = "1"
+    if api_key:
+        env["STRATA_API_KEY"] = api_key
+
+    help_txt = ""
+    try:
+        hp = subprocess.run(
+            [strata_bin, "serve", "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+        help_txt = hp.stdout or ""
+    except Exception:
+        help_txt = ""
+
+    profile_path = f"{WORK_DIR}/strata_profile.json"
+    profile_payload = {
+        "schema_version": 1,
+        "profile_name": "qwen4-studio",
+        "host": "127.0.0.1",
+        "port": int(port),
+        "model": model_target,
+        "ctx_size": int(ctx_size),
+    }
+    with open(profile_path, "w", encoding="utf-8") as pf:
+        json.dump(profile_payload, pf, ensure_ascii=False, indent=2)
+
+    if "--profile" in help_txt or ("--model" not in help_txt):
+        cmd = [strata_bin, "serve", "--profile", profile_path, "--port", str(port)]
+    else:
+        cmd = [strata_bin, "serve", "--model", model_target, "--port", str(port)]
+        if "--host" in help_txt:
+            cmd.extend(["--host", "127.0.0.1"])
+        if ctx_size > 0 and "--ctx-size" in help_txt:
+            cmd.extend(["--ctx-size", str(ctx_size)])
+
+    write_status(
+        "loading_model",
+        f"正在启动 Strata (Beta) 服务（{model_alias} · ctx={ctx_size} · KV={kv_cache_type}）...",
+        progress={"phase": "loading_model", "phase_label": "加载 Strata 引擎", "percent": 20.0, "overall_percent": 75.0},
+    )
+    with open(STRATA_LOG, "w", encoding="utf-8") as slog_fp:
+        strata_proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=slog_fp,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    ready_ok = False
+    t_wait0 = time.monotonic()
+    while time.monotonic() - t_wait0 < 360.0:
+        if strata_proc.poll() is not None:
+            tail = ""
+            try:
+                with open(STRATA_LOG, "r", encoding="utf-8", errors="replace") as sf:
+                    tail = sf.read()[-1000:]
+            except Exception:
+                pass
+            raise RuntimeError(f"Strata (Beta) 进程提前退出 (code={strata_proc.returncode}): {tail}")
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models", method="GET")
+            if api_key:
+                req.add_header("Authorization", f"Bearer {api_key}")
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                if 200 <= int(getattr(resp, "status", 0) or 0) < 300:
+                    ready_ok = True
+                    break
+        except Exception:
+            pass
+        time.sleep(2.0)
+
+    if not ready_ok:
+        strata_proc.terminate()
+        raise RuntimeError("Strata (Beta) 服务在 360s 内未就绪，请检查 strata.log")
+
+    tunnel_url = ""
+    tunnel_pid = None
+    tunnel_warn = ""
+    if enable_tunnel:
+        cf_bin = f"{WORK_DIR}/cloudflared"
+        try:
+            if not os.path.isfile(cf_bin) or os.path.getsize(cf_bin) == 0:
+                run_step(["wget", "-q", "-O", cf_bin, "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"])
+                os.chmod(cf_bin, 0o755)
+            pat = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+            with open(TUNNEL_LOG, "w", encoding="utf-8") as tlog_fp:
+                tproc = subprocess.Popen(
+                    [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate", "--protocol", "http2"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=tlog_fp,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            tunnel_pid = tproc.pid
+            for _ in range(18):
+                if tproc.poll() is not None:
+                    break
+                try:
+                    txt = open(TUNNEL_LOG, "r", encoding="utf-8", errors="replace").read()
+                    m = pat.search(txt)
+                    if m:
+                        tunnel_url = m.group(0)
+                        break
+                except Exception:
+                    pass
+                time.sleep(1.0)
+        except Exception as cf_exc:
+            tunnel_warn = str(cf_exc)
+
+    transport = "tunnel" if tunnel_url else "kernel_relay"
+    write_status(
+        "ready",
+        f"{model_alias} [Strata Beta] 推理服务已就绪",
+        engine="strata",
+        llama_pid=strata_proc.pid,
+        strata_pid=strata_proc.pid,
+        tunnel_pid=tunnel_pid,
+        tunnel_url=tunnel_url,
+        transport=transport,
+        tunnel_warning=tunnel_warn,
+        ctx_size=ctx_size,
+        mtp_enabled=False,
+        mtp_mode="off",
+        n_parallel=1,
+        progress={"phase": "ready", "phase_label": "服务就绪", "percent": 100.0, "overall_percent": 100.0},
+    )
+    return 0
+
+
 def main():
     os.makedirs(WORK_DIR, exist_ok=True)
     os.makedirs(LLAMA_DIR, exist_ok=True)
@@ -527,6 +753,22 @@ def main():
         repo_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", model_repo).strip("_") or "qwen4"
         repo_model_dir = f"{MODEL_DIR}/{repo_slug}"
         os.makedirs(repo_model_dir, exist_ok=True)
+
+        engine_name = str(CFG.get("engine") or "llama.cpp").strip().lower()
+        if engine_name == "strata":
+            return _run_strata_pro_beta(
+                stats=stats,
+                model_repo=model_repo,
+                quant=quant,
+                download_patterns=download_patterns,
+                repo_model_dir=repo_model_dir,
+                ctx_size=ctx_size,
+                port=port,
+                api_key=api_key,
+                enable_tunnel=enable_tunnel,
+                model_alias=model_alias,
+                kv_cache_type=kv_cache_type,
+            )
 
         base_url = f"https://github.com/ggml-org/llama.cpp/releases/download/{llama_tag}"
         server_dir = f"{LLAMA_DIR}/llama-{llama_tag}"

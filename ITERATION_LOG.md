@@ -1,5 +1,31 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.1.3 (2026-12-10) — `/ponytail-review` + `/ponytail-audit` 全量审计缺陷闭环加固
+- **Pro Beta 隧道与 Strata 引擎契约修复**（`remote_qwen4_worker.py` / `pro_ssh_tunnel.py` / `runtime_manager.py`）：
+  - 移除错误的 `pip install strata`，改为通过官方 `Niko1221/Strata` `install.sh` 安装预编译二进制，并在启动前探测 `strata serve --help` 生成 `strata_profile.json` 精准启动；重部署清理收窄为 `pkill -f 'strata serve'`；
+  - `ProSshTunnelManager` 与 `RuntimeManager.validate_deploy_request()` 双端增加 `session_name` 字符白名单正则（`^[A-Za-z0-9._-]{1,64}$`），彻底阻断 `ProxyCommand` 注入；
+  - `ProSshTunnelManager.start()` 将 `stdout` 改 `DEVNULL`、`stderr` 改临时日志文件（停止时对称清理），消除长时运行管道缓冲区死锁，并复用 `storage_utils.safe_decode()`；
+  - 心跳探活补齐 `transport == "pro_ssh"` 断线检测，隧道进程意外退出时自动回收并平滑降级回 `kernel_relay`；修复 `stale_ready` 竞态可能残留孤儿 `ssh.exe` 进程。
+- **长驻流式守护进程与内核中继空流加固**（`bridge_adapter.py` / `upstream_client.py`）：
+  - `ColabBridgeAdapter._ensure_stream_daemon_unlocked()` 将 `--stream-daemon` 的 `stderr` 从无人消费的 `PIPE` 改为临时日志文件并在关闭时清理，杜绝常驻管道死锁；
+  - `_stream_via_colab_kernel()` 显式区分 `saw_legacy_sse`，修复远端空流静默退出被误判为正常空回复的问题，确保正确重连或抛出 `UpstreamError(502)`。
+- **安全边界、并发锁、有界日志与 WebUI SSE 保活**（`main.py` / `doc_manager.py` / `remote_doc_engine.py` / `gateway_router.py` / `benchmark_runner.py` / `agent_engine.py` / `storage_utils.py` / `desktop_shell.py` / `studio_router.py`）：
+  - `main.py` 为内部管理 API 增加统一回环 IP 守卫，保护 `--host 0.0.0.0` 局域网暴露场景；
+  - `doc_manager.py` 本地脚本写入加锁并改用 `atomic_write_text`；`remote_doc_engine.py` SQLite 只读连接改用 `Path.as_uri()` 兼容 `#`/`?` 路径；
+  - 网关 API Key 鉴权改用 `hmac.compare_digest`；微基准历史读写加模块级互斥锁；清理 `agent_engine.py` 无用变量 `kw`；
+  - 新增 `storage_utils.append_bounded_log()`（5 MB 单备份自动轮转）统一接管 `crash.log` / `app.log` / `runtime_deploy.log` / `frontend_errors.log`；为 WebUI 聊天流与 Agent 流补齐 12s `: keepalive\n\n` 心跳。
+- 新增 7 项红灯先验 TDD 测试（`AuditFixesV013Tests`），全量回归升级至 **118/118 全通过**（`compileall` & `node --check` 零告警）。
+
+## v0.1.2-dev (2026-12-10) — Colab Pro 实验性能力（Beta）：原生 SSH 隧道 + Strata 推理引擎
+- **Pro 原生 SSH 端口转发隧道（Beta）**（`src/core/pro_ssh_tunnel.py` / `src/core/runtime_manager.py`）：
+  - 新增 `ProSshTunnelManager`，自动探测 Windows 原生 `ssh.exe`、`google-colab-cli`（`colab ssh --proxy-mode`）及 Ed25519 密钥，建立 `127.0.0.1:<local_port>` 到远端推理端口的直连隧道并探活 `/v1/models`；
+  - 若未安装 `google-colab-cli` 或建连失败，自动优雅回退至 Cloudflared / `kernel_relay`，绝不阻断部署；停止运行时与服务关闭时对称回收进程。
+- **Pro Strata 推理引擎（Beta · High-RAM 推荐）**（`src/core/remote_qwen4_worker.py` / `src/core/runtime_manager.py`）：
+  - 仅在 `mode == "pro"` 放开 `engine="strata"`，远端隔离安装并拉起 Strata OpenAI 兼容服务端（T4 `sm_75` 自动注入 `STRATA_SM75_PERF=1`），统一写入 `status.json`。
+- **UI 标注与 Free 模式物理隔离**（`src/static/index.html` / `src/static/styles.css` / `src/static/app.js`）：
+  - 仅在 Colab Pro 面板展示带 **`BETA`** 徽章的「🧪 Pro 实验性能力」区块与右侧状态摘要（`Strata (Beta)` / `pro_ssh (Beta)`）；Free 模式强制锁定 `llama.cpp` 且禁用 `pro_ssh`。
+- 新增 3 项 Pro Beta 单测，全量回归升级至 **111/111 全通过**（`compileall` & `node --check` 零告警）。
+
 ## v0.1.1 (2026-12-10) — `/ponytail-audit` + `/gemini-web-tokensave-goal` 双脑交叉审计全缺陷闭环
 - **可断点续传内核中继边界加固**（`upstream_client.py`）：
   - 远端 `tail` 改用 `'rb'` + `tell()/seek()` 回退未带 `\n` 半截行，杜绝并发写丢块与多字节 UTF-8 撕裂；

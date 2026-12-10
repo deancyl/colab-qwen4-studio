@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -14,6 +15,7 @@ except (ImportError, ValueError):
 
 BENCHMARK_FILENAME = "benchmarks.json"
 MAX_BENCHMARK_RECORDS = 20
+_BENCH_LOCK = threading.Lock()
 
 # Deterministic ~450+ token shared system prefix so --cache-reuse 256 can be empirically measured on Probe 3.
 _SHARED_CODING_SYSTEM = (
@@ -141,14 +143,16 @@ def load_benchmark_history(data_dir: Path) -> List[Dict[str, Any]]:
 
 
 def save_benchmark_record(data_dir: Path, record: Dict[str, Any]) -> List[Dict[str, Any]]:
-    history = load_benchmark_history(data_dir)
-    updated = ([record] + history)[:MAX_BENCHMARK_RECORDS]
-    atomic_write_json(Path(data_dir) / BENCHMARK_FILENAME, {"version": 1, "records": updated})
-    return updated
+    with _BENCH_LOCK:
+        history = load_benchmark_history(data_dir)
+        updated = ([record] + history)[:MAX_BENCHMARK_RECORDS]
+        atomic_write_json(Path(data_dir) / BENCHMARK_FILENAME, {"version": 1, "records": updated})
+        return updated
 
 
 def clear_benchmark_history(data_dir: Path) -> None:
-    atomic_write_json(Path(data_dir) / BENCHMARK_FILENAME, {"version": 1, "records": []})
+    with _BENCH_LOCK:
+        atomic_write_json(Path(data_dir) / BENCHMARK_FILENAME, {"version": 1, "records": []})
 
 
 def run_runtime_benchmark(

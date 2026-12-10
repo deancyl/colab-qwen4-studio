@@ -462,9 +462,6 @@ class AgentEngine:
 
             if name == "web_fetch_text":
                 current_url = validate_public_http_url(str(args.get("url") or ""))
-                kw: Dict[str, Any] = {"timeout": 15.0, "follow_redirects": False}
-                if self.http_proxy:
-                    kw["proxy"] = self.http_proxy
                 max_hops = 5
                 max_bytes = 256 * 1024
                 status_code = 0

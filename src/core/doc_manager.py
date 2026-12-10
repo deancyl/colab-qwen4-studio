@@ -19,6 +19,7 @@ try:
     from .storage_utils import (
         CREATE_NO_WINDOW,
         atomic_write_json,
+        atomic_write_text,
         safe_decode,
         safe_read_json,
         sanitize_filename,
@@ -28,6 +29,7 @@ except (ImportError, ValueError):
     from core.storage_utils import (  # type: ignore
         CREATE_NO_WINDOW,
         atomic_write_json,
+        atomic_write_text,
         safe_decode,
         safe_read_json,
         sanitize_filename,
@@ -275,8 +277,9 @@ class DocManager:
 
     def _run_local_doc_engine(self, action: str, params: Dict[str, Any], timeout_sec: float = 60.0) -> Dict[str, Any]:
         script_txt = build_remote_doc_engine_script()
-        if not self.local_engine_script.is_file() or self.local_engine_script.read_text(encoding="utf-8") != script_txt:
-            self.local_engine_script.write_text(script_txt, encoding="utf-8")
+        with self._lock:
+            if not self.local_engine_script.is_file() or self.local_engine_script.read_text(encoding="utf-8") != script_txt:
+                atomic_write_text(self.local_engine_script, script_txt)
         env = os.environ.copy()
         env["QWEN4_DOC_BASE"] = str(self.local_parsed_dir)
         env["QWEN4_DOC_RAW"] = str(self.local_raw_dir)

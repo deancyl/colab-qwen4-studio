@@ -35,6 +35,7 @@ try:
         inspect_hf_model_repo,
     )
     from ..core.storage_utils import (
+        append_bounded_log,
         atomic_write_json,
         atomic_write_text,
         extract_video_keyframes,
@@ -60,6 +61,7 @@ except (ImportError, ValueError):
         inspect_hf_model_repo,
     )
     from core.storage_utils import (  # type: ignore
+        append_bounded_log,
         atomic_write_json,
         atomic_write_text,
         extract_video_keyframes,
@@ -239,10 +241,10 @@ def create_studio_router(
         src = str(payload.get("source") or "")[:300]
         stack = str(payload.get("stack") or "")[:2000]
         with contextlib.suppress(OSError):
-            with open(resolved_logs_dir / "frontend_errors.log", "a", encoding="utf-8") as fh:
-                fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [{kind}] {msg} ({src})\n")
-                if stack:
-                    fh.write(f"{stack}\n")
+            entry = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [{kind}] {msg} ({src})\n"
+            if stack:
+                entry += f"{stack}\n"
+            append_bounded_log(resolved_logs_dir / "frontend_errors.log", entry)
         return {"ok": True}
 
     @router.get("/api/studio/config")
@@ -792,6 +794,7 @@ def create_studio_router(
             worker = threading.Thread(target=_worker, name="qwen4-chat-stream", daemon=True)
             worker.start()
 
+            last_emit_at = time.monotonic()
             try:
                 while True:
                     try:
@@ -800,6 +803,9 @@ def create_studio_router(
                         if await request.is_disconnected():
                             abort_ev.set()
                             break
+                        if time.monotonic() - last_emit_at >= 12.0:
+                            last_emit_at = time.monotonic()
+                            yield ": keepalive\n\n"
                         continue
                     if kind == "done":
                         break
@@ -820,9 +826,11 @@ def create_studio_router(
                         user_saved = True
                     if reasoning:
                         reasoning_parts.append(reasoning)
+                        last_emit_at = time.monotonic()
                         yield f"data: {json.dumps({'type': 'reasoning', 'delta': reasoning}, ensure_ascii=False)}\n\n"
                     if piece:
                         full_parts.append(piece)
+                        last_emit_at = time.monotonic()
                         yield f"data: {json.dumps({'type': 'delta', 'delta': piece}, ensure_ascii=False)}\n\n"
 
                 if abort_ev.is_set():
@@ -1139,6 +1147,7 @@ def create_studio_router(
             worker = threading.Thread(target=_worker, name=f"qwen4-agent-{run_id[:12]}", daemon=True)
             worker.start()
 
+            last_emit_at = time.monotonic()
             try:
                 while True:
                     try:
@@ -1147,9 +1156,13 @@ def create_studio_router(
                         if await request.is_disconnected():
                             cancel_ev.set()
                             break
+                        if time.monotonic() - last_emit_at >= 12.0:
+                            last_emit_at = time.monotonic()
+                            yield ": keepalive\n\n"
                         continue
                     if kind == "done":
                         break
+                    last_emit_at = time.monotonic()
                     yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
             finally:
                 cancel_ev.set()

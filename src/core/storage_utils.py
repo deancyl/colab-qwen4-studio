@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -111,6 +112,25 @@ def safe_read_json(path: Path) -> Optional[Dict[str, Any]]:
             if not backup.exists():
                 shutil.copy2(path, backup)
         return None
+
+
+_LOG_ROTATE_LOCK = threading.Lock()
+
+
+def append_bounded_log(path: Path, text: str, *, max_bytes: int = 5 * 1024 * 1024) -> None:
+    """Append UTF-8 log text with automatic single-backup size rotation."""
+    if not text:
+        return
+    p = Path(path)
+    limit = max(256, int(max_bytes))
+    with _LOG_ROTATE_LOCK:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            if p.is_file() and p.stat().st_size >= limit:
+                backup = p.with_name(f"{p.name}.1")
+                atomic_replace_with_retry(p, backup, retries=4, base_delay=0.02)
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(text)
 
 
 _FFMPEG_CACHE: Optional[Dict[str, Any]] = None

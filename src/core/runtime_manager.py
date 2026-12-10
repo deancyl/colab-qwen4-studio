@@ -26,8 +26,9 @@ try:
         normalize_hf_repo_id,
         resolve_quant_patterns,
     )
+    from .pro_ssh_tunnel import ProSshTunnelManager
     from .remote_qwen4_worker import build_remote_worker_script
-    from .storage_utils import atomic_write_json, safe_read_json
+    from .storage_utils import append_bounded_log, atomic_write_json, safe_read_json
     from .upstream_client import normalize_base_url
 except (ImportError, ValueError):
     from core.model_catalog import (  # type: ignore
@@ -43,8 +44,9 @@ except (ImportError, ValueError):
         normalize_hf_repo_id,
         resolve_quant_patterns,
     )
+    from core.pro_ssh_tunnel import ProSshTunnelManager  # type: ignore
     from core.remote_qwen4_worker import build_remote_worker_script  # type: ignore
-    from core.storage_utils import atomic_write_json, safe_read_json  # type: ignore
+    from core.storage_utils import append_bounded_log, atomic_write_json, safe_read_json  # type: ignore
     from core.upstream_client import normalize_base_url  # type: ignore
 
 PRO_ALLOWED_GPUS = ("L4", "T4", "A100", "G4", "H100")
@@ -180,7 +182,9 @@ class RuntimeManager:
             "moe_cache_note": "",
             "n_parallel": int(cfg.get("default_n_parallel") or 1),
             "coding_mode": False,
-            "transport": "",  # direct | tunnel | kernel_relay
+            "engine": "llama.cpp",
+            "enable_pro_ssh_tunnel": False,
+            "transport": "",  # direct | tunnel | pro_ssh | kernel_relay
             "base_url": "",
             "api_key": "",
             "model_repo": str(cfg.get("default_model_repo") or DEFAULT_MODEL_REPO),
@@ -200,6 +204,7 @@ class RuntimeManager:
             "error": "",
         }
         self._restore_persisted_direct()
+        self._pro_ssh_tunnel = ProSshTunnelManager()
 
     def _restore_persisted_direct(self) -> None:
         saved = safe_read_json(self.state_file)
@@ -243,11 +248,10 @@ class RuntimeManager:
             if len(self._logs) > 400:
                 self._logs = self._logs[-400:]
             with contextlib.suppress(OSError):
-                with open(self.deploy_log_file, "a", encoding="utf-8") as fh:
-                    fh.write(f"[{ts_full}] [{level.upper()}] {plain_msg}")
-                    if raw_text != plain_msg:
-                        fh.write(f" | RAW: {raw_text}")
-                    fh.write("\n")
+                entry_line = f"[{ts_full}] [{level.upper()}] {plain_msg}"
+                if raw_text != plain_msg:
+                    entry_line += f" | RAW: {raw_text}"
+                append_bounded_log(self.deploy_log_file, entry_line + "\n")
 
     def get_logs(self, since_seq: int = 0) -> Dict[str, Any]:
         with self._lock:
@@ -570,6 +574,16 @@ class RuntimeManager:
         if not _LLAMA_TAG_RE.fullmatch(llama_tag):
             raise ValueError(f"非法的 llama.cpp 版本标签: {llama_tag}")
 
+        raw_engine = str(payload.get("engine") or "llama.cpp").strip().lower()
+        if raw_engine not in {"llama.cpp", "strata"}:
+            raise ValueError(f"不支持的推理引擎: {raw_engine}")
+        engine = raw_engine if mode == "pro" else "llama.cpp"
+        enable_pro_ssh_tunnel = bool(payload.get("enable_pro_ssh_tunnel", False)) if mode == "pro" else False
+
+        session_name = str(payload.get("session_name") or self.cfg.get("default_session_name") or "qwen4-studio").strip()
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", session_name):
+            raise ValueError(f"非法的 Colab 会话名（仅允许字母、数字、._-）: {session_name}")
+
         raw_patterns = payload.get("download_patterns")
         explicit_patterns = [str(x).strip() for x in raw_patterns if str(x).strip()] if isinstance(raw_patterns, list) else None
         download_patterns = resolve_quant_patterns(model_repo, quant, explicit_patterns)
@@ -618,8 +632,10 @@ class RuntimeManager:
             "moe_cache_cpu_share": moe_cache_cpu_share,
             "n_parallel": n_parallel,
             "llama_tag": llama_tag,
+            "engine": engine,
+            "enable_pro_ssh_tunnel": enable_pro_ssh_tunnel,
             "reuse_existing": bool(payload.get("reuse_existing", True)),
-            "session_name": str(payload.get("session_name") or self.cfg.get("default_session_name") or "qwen4-studio").strip(),
+            "session_name": session_name,
             "pro_idle_stop_minutes": max(5, min(_opt_int(payload.get("pro_idle_stop_minutes"), int(self.cfg.get("pro_idle_stop_minutes") or 30)), 240)),
         }
 
@@ -742,6 +758,8 @@ class RuntimeManager:
                 "ctx_size": plan["ctx_size"],
                 "enable_vision": plan["enable_vision"],
                 "enable_tunnel": plan["enable_tunnel"],
+                "engine": plan["engine"],
+                "enable_pro_ssh_tunnel": plan["enable_pro_ssh_tunnel"],
                 "model_family": plan["model_family"],
                 "scenario_id": plan["scenario_id"],
                 "qwen4_variant": plan.get("qwen4_variant") or "",
@@ -853,6 +871,8 @@ class RuntimeManager:
                 self._allocated_runtime = None
         self.append_log(reason, level="warn")
         with contextlib.suppress(Exception):
+            self._pro_ssh_tunnel.stop()
+        with contextlib.suppress(Exception):
             self.adapter.stop_runtime(account=account, session_name=session_name, stop_all_for_account=False)
 
     def _try_reuse_existing_runtime(
@@ -963,6 +983,7 @@ class RuntimeManager:
             "moe_cache_mib": plan["moe_cache_mib"],
             "moe_cache_cpu_share": plan["moe_cache_cpu_share"],
             "n_parallel": plan["n_parallel"],
+            "engine": plan["engine"],
             "api_key": session_secret,
             "model_alias": plan["model_alias"],
         }
@@ -1150,6 +1171,7 @@ class RuntimeManager:
                         "    except Exception:\n"
                         "        pass\n"
                         "subprocess.run(['pkill', '-x', 'llama-server'], stderr=subprocess.DEVNULL)\n"
+                        "subprocess.run(['pkill', '-f', 'strata serve'], stderr=subprocess.DEVNULL)\n"
                         "subprocess.run(['pkill', '-x', 'cloudflared'], stderr=subprocess.DEVNULL)\n"
                         "if kill_pids or subprocess.run(['pgrep', '-x', 'llama-server'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:\n"
                         "    for _ in range(20):\n"
@@ -1263,6 +1285,28 @@ class RuntimeManager:
                         if stage == "ready":
                             tunnel_url = str(st.get("tunnel_url") or "")
                             transport = str(st.get("transport") or ("tunnel" if tunnel_url else "kernel_relay"))
+                            started_pro_ssh = False
+                            if (
+                                plan["mode"] == "pro"
+                                and plan.get("enable_pro_ssh_tunnel")
+                                and not self._is_deploy_cancelled(deploy_gen, cancel_ev)
+                            ):
+                                ssh_ok, ssh_url, ssh_msg = self._pro_ssh_tunnel.start(
+                                    session_name=plan["session_name"],
+                                    remote_port=int(self.cfg.get("llama_port") or 8081),
+                                    api_key=session_secret,
+                                )
+                                if ssh_ok and ssh_url:
+                                    transport = "pro_ssh"
+                                    tunnel_url = ssh_url
+                                    started_pro_ssh = True
+                                    self.append_log(ssh_msg, f"PRO_SSH_READY: {ssh_url}")
+                                else:
+                                    self.append_log(
+                                        f"{ssh_msg}，已自动回退至 {transport} 通道",
+                                        f"PRO_SSH_FALLBACK({transport}): {ssh_msg}",
+                                        level="warn",
+                                    )
                             stale_ready = False
                             with self._lock:
                                 if self._deploy_gen != deploy_gen:
@@ -1279,6 +1323,7 @@ class RuntimeManager:
                                         "deploy_progress": dict(ready_prog),
                                         "transport": transport,
                                         "base_url": tunnel_url,
+                                        "engine": str(st.get("engine") or plan.get("engine") or "llama.cpp"),
                                         "llama_tag": str(st.get("llama_tag") or plan.get("llama_tag") or "b13098"),
                                         "ctx_size": int(st.get("ctx_size") or plan.get("ctx_size") or 8192),
                                         "mtp_enabled": bool(st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0)),
@@ -1310,6 +1355,9 @@ class RuntimeManager:
                                         "last_heartbeat_at": time.time(),
                                     })
                             if stale_ready:
+                                if started_pro_ssh:
+                                    with contextlib.suppress(Exception):
+                                        self._pro_ssh_tunnel.stop()
                                 self._safe_release_runtime(acc, plan["session_name"], f"部署代际已过期，释放 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
                                 return
                             if st.get("mtp_fallback_warning"):
@@ -1477,6 +1525,13 @@ class RuntimeManager:
                                     self._state["base_url"] = ""
                                     self._state["message"] = "Cloudflared 隧道已断开，已自动切换至内核中继模式兜底"
                                     liveness_log = ("warn", "心跳探活发现 Cloudflared 隧道进程已退出，已自动切换至内核中继模式兜底。")
+                                elif check_liveness and self._state.get("transport") == "pro_ssh" and not self._pro_ssh_tunnel.is_running():
+                                    with contextlib.suppress(Exception):
+                                        self._pro_ssh_tunnel.stop()
+                                    self._state["transport"] = "kernel_relay"
+                                    self._state["base_url"] = ""
+                                    self._state["message"] = "Pro SSH 隧道已断开，已自动切换至内核中继模式兜底"
+                                    liveness_log = ("warn", "心跳探活发现 Pro SSH 隧道进程已退出，已自动切换至内核中继模式兜底。")
                                 if parsed.get("gpu_name"):
                                     self._state["gpu_name"] = str(parsed["gpu_name"])
                                 if parsed.get("vram_total_mb"):
@@ -1598,6 +1653,8 @@ class RuntimeManager:
             self._state["stage"] = "stopping"
             self._state["ready"] = False
 
+        with contextlib.suppress(Exception):
+            self._pro_ssh_tunnel.stop()
         if callable(getattr(self.adapter, "close_stream_daemon", None)):
             with contextlib.suppress(Exception):
                 self.adapter.close_stream_daemon()
@@ -1640,6 +1697,8 @@ class RuntimeManager:
             ready = self._state["ready"]
             account = self._state["account"]
             session_name = self._state["session_name"]
+        with contextlib.suppress(Exception):
+            self._pro_ssh_tunnel.stop()
         if callable(getattr(self.adapter, "close_stream_daemon", None)):
             with contextlib.suppress(Exception):
                 self.adapter.close_stream_daemon()

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -91,6 +93,8 @@ class ColabBridgeAdapter:
         self._stream_lock = threading.Lock()
         self._stream_proc: Optional[subprocess.Popen] = None
         self._stream_key: Optional[Tuple[str, str]] = None
+        self._stream_stderr_fp: Any = None
+        self._stream_stderr_path: Optional[Path] = None
 
     def _resolve_runtime(self) -> Tuple[Path, Path, Path]:
         candidates: List[Path] = []
@@ -295,34 +299,44 @@ class ColabBridgeAdapter:
         proc = self._stream_proc
         self._stream_proc = None
         self._stream_key = None
-        if proc is None:
-            return
-        try:
-            if proc.stdin is not None and proc.poll() is None:
-                proc.stdin.write(b'{"cmd": "close"}\n')
-                proc.stdin.flush()
-                proc.stdin.close()
-        except Exception:
-            pass
-        for stream_attr in ("stdout", "stderr"):
+        stderr_fp = self._stream_stderr_fp
+        stderr_path = self._stream_stderr_path
+        self._stream_stderr_fp = None
+        self._stream_stderr_path = None
+        if proc is not None:
             try:
-                st = getattr(proc, stream_attr, None)
-                if st is not None:
-                    st.close()
+                if proc.stdin is not None and proc.poll() is None:
+                    proc.stdin.write(b'{"cmd": "close"}\n')
+                    proc.stdin.flush()
+                    proc.stdin.close()
             except Exception:
                 pass
-        if proc.poll() is None:
-            try:
-                proc.wait(timeout=2)
-            except Exception:
+            for stream_attr in ("stdout", "stderr"):
                 try:
-                    proc.terminate()
+                    st = getattr(proc, stream_attr, None)
+                    if st is not None:
+                        st.close()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                try:
                     proc.wait(timeout=2)
                 except Exception:
                     try:
-                        proc.kill()
+                        proc.terminate()
+                        proc.wait(timeout=2)
                     except Exception:
-                        pass
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+        if stderr_fp is not None:
+            with contextlib.suppress(Exception):
+                stderr_fp.close()
+        if stderr_path is not None:
+            with contextlib.suppress(OSError):
+                if stderr_path.exists():
+                    stderr_path.unlink()
 
     def close_stream_daemon(self) -> None:
         """Gracefully shut down the persistent kernel_relay WebSocket hot-line subprocess."""
@@ -345,11 +359,26 @@ class ColabBridgeAdapter:
             env["HTTP_PROXY"] = self.http_proxy
             env["HTTPS_PROXY"] = self.http_proxy
 
+        stderr_fp = None
+        stderr_path: Optional[Path] = None
+        try:
+            tmp_err = tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix="q4_bridge_stream_",
+                suffix=".log",
+                delete=False,
+            )
+            stderr_fp = tmp_err
+            stderr_path = Path(tmp_err.name)
+        except Exception:
+            stderr_fp = None
+            stderr_path = None
+
         cmd = [str(py_exe), str(self.worker_cli), "--stream-daemon"]
         kwargs: Dict[str, Any] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
+            "stderr": stderr_fp if stderr_fp is not None else subprocess.DEVNULL,
             "env": env,
             "cwd": str(bridge_home),
         }
@@ -363,6 +392,12 @@ class ColabBridgeAdapter:
         try:
             proc = subprocess.Popen(cmd, **kwargs)
         except OSError as exc:
+            if stderr_fp is not None:
+                with contextlib.suppress(Exception):
+                    stderr_fp.close()
+            if stderr_path is not None:
+                with contextlib.suppress(OSError):
+                    stderr_path.unlink()
             raise BridgeAdapterError(f"无法启动 Colab Bridge 长驻流式守护进程: {exc}", code="BRIDGE_SPAWN_ERROR") from exc
 
         handshake = json.dumps(
@@ -377,11 +412,11 @@ class ColabBridgeAdapter:
                 raw_line = proc.stdout.readline()
                 if not raw_line:
                     err_txt = ""
-                    try:
-                        if proc.stderr is not None:
-                            err_txt = safe_decode(proc.stderr.read()).strip()[-300:]
-                    except Exception:
-                        pass
+                    if stderr_path is not None:
+                        with contextlib.suppress(Exception):
+                            if stderr_fp is not None:
+                                stderr_fp.flush()
+                            err_txt = safe_decode(stderr_path.read_bytes()).strip()[-300:]
                     raise BridgeAdapterError(f"长驻流式守护进程意外退出: {err_txt or 'EOF'}", code="BRIDGE_STREAM_EOF")
                 line = safe_decode(raw_line).strip()
                 if not line:
@@ -395,6 +430,8 @@ class ColabBridgeAdapter:
                 if ev.get("event") == "ready":
                     self._stream_proc = proc
                     self._stream_key = key
+                    self._stream_stderr_fp = stderr_fp
+                    self._stream_stderr_path = stderr_path
                     return proc
                 if ev.get("event") == "error":
                     raise BridgeAdapterError(
@@ -404,6 +441,8 @@ class ColabBridgeAdapter:
         except Exception:
             self._stream_proc = proc
             self._stream_key = key
+            self._stream_stderr_fp = stderr_fp
+            self._stream_stderr_path = stderr_path
             self._close_stream_daemon_unlocked()
             raise
 

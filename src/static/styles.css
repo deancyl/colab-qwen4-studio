@@ -206,6 +206,13 @@ body {
 .badge-idle, .badge-muted { background: var(--surface-alt); color: var(--muted); }
 .badge-free, .badge-ready { background: var(--free-bg); color: var(--free-fg); border-color: var(--free-bd); }
 .badge-pro, .badge-busy { background: var(--pro-bg); color: var(--pro-fg); border-color: var(--pro-bd); }
+.badge-beta { background: #f3e8ff; color: #7e22ce; border-color: #d8b4fe; font-size: 11px; padding: 1px 7px; }
+.pro-beta-box {
+  margin-top: 10px; padding: 12px; border-radius: 10px;
+  border: 1px dashed #c084fc; background: rgba(168, 85, 247, 0.05);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.pro-beta-header { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13px; }
 .badge-error { background: var(--danger-bg); color: var(--danger-fg); border-color: var(--danger-bd); }
 
 /* Layouts */

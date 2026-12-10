@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as _dt
+import hmac
 import json
 import threading
 import time
@@ -120,7 +121,7 @@ def _check_gateway_auth(request: Request, cfg: Dict[str, Any]) -> None:
         token = auth[7:].strip()
     elif x_key:
         token = x_key
-    if token != expected:
+    if not hmac.compare_digest(token, expected):
         raise HTTPException(
             status_code=401,
             detail={

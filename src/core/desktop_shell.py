@@ -22,9 +22,9 @@ import uvicorn
 from fastapi import FastAPI
 
 try:
-    from .storage_utils import safe_read_json
+    from .storage_utils import append_bounded_log, safe_read_json
 except (ImportError, ValueError):
-    from core.storage_utils import safe_read_json  # type: ignore
+    from core.storage_utils import append_bounded_log, safe_read_json  # type: ignore
 
 
 @dataclass
@@ -318,9 +318,7 @@ def run_desktop_main(
     def log_line(msg: str) -> None:
         line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
         with contextlib.suppress(Exception):
-            logs_dir.mkdir(parents=True, exist_ok=True)
-            with open(logs_dir / "app.log", "a", encoding="utf-8") as fh:
-                fh.write(line)
+            append_bounded_log(logs_dir / "app.log", line)
         with contextlib.suppress(Exception):
             print(msg, flush=True)
 

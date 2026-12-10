@@ -490,6 +490,28 @@
                 </label>
                 <div id="moe-cache-tip" class="notice-box full-span"></div>
               </div>
+
+              <div id="wrap-pro-beta" class="pro-beta-box" hidden>
+                <div class="pro-beta-header">
+                  <span>🧪 Pro 实验性能力</span>
+                  <span class="badge badge-beta">BETA</span>
+                  <span class="muted-text small-note">仅 Colab Pro 付费模式可用，Free 模式物理隔离</span>
+                </div>
+                <div class="form-grid">
+                  <label>
+                    <span>推理引擎（Pro Beta）</span>
+                    <select id="deploy-pro-engine" class="input-ctrl">
+                      <option value="llama.cpp" selected>llama.cpp (b13098 · 默认稳健 / 支持 Gemma 4 视觉)</option>
+                      <option value="strata">Strata [BETA] (动态 MoE 专家缓存 · 推荐 High-RAM)</option>
+                    </select>
+                  </label>
+                </div>
+                <label class="check-item">
+                  <input id="deploy-pro-ssh-tunnel" type="checkbox">
+                  <span>启用原生 Colab SSH 隧道 <span class="badge badge-beta">BETA</span>（绕过 Cloudflared 429 与中继延迟；需本机已装 <code>google-colab-cli</code>，失败自动回退）</span>
+                </label>
+                <div id="pro-beta-hint" class="muted-text small-note">提示：Pro SSH 隧道前置指令 <code>uv tool install google-colab-cli &amp;&amp; colab login</code>；如未安装将自动无缝回退，不阻断部署。</div>
+              </div>
             </div>
           </details>
 

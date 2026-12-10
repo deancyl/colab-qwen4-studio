@@ -5743,5 +5743,315 @@ class TestAuditHardeningV011(unittest.TestCase):
             self.assertIn("unexpected serializer boom", r2.text)
 
 
+class ProBetaTests(unittest.TestCase):
+    def test_01_free_mode_blocks_strata_and_pro_ssh_while_pro_allows(self):
+        from core.runtime_manager import RuntimeManager
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(
+                adapter=FakeAdapter(),
+                cfg={"default_session_name": "s1"},
+                data_dir=Path(td),
+            )
+            accounts = [
+                {"account": "free-1", "tier": "free"},
+                {"account": "pro-1", "tier": "pro"},
+            ]
+            free_plan = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free-1"],
+                    "engine": "strata",
+                    "enable_pro_ssh_tunnel": True,
+                },
+                accounts=accounts,
+            )
+            self.assertEqual(free_plan["engine"], "llama.cpp")
+            self.assertFalse(free_plan["enable_pro_ssh_tunnel"])
+
+            pro_plan = mgr.validate_deploy_request(
+                {
+                    "mode": "pro",
+                    "accounts": ["pro-1"],
+                    "gpu": "L4",
+                    "engine": "strata",
+                    "enable_pro_ssh_tunnel": True,
+                },
+                accounts=accounts,
+            )
+            self.assertEqual(pro_plan["engine"], "strata")
+            self.assertTrue(pro_plan["enable_pro_ssh_tunnel"])
+
+            with self.assertRaises(ValueError):
+                mgr.validate_deploy_request(
+                    {"mode": "pro", "accounts": ["pro-1"], "engine": "invalid_eng"},
+                    accounts=accounts,
+                )
+
+    def test_02_remote_worker_includes_strata_beta_branch(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script({
+            "engine": "strata",
+            "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+            "quant": "UD-Q4_K_XL",
+            "ctx_size": 32768,
+            "llama_port": 8081,
+            "api_key": "q4-test",
+        })
+        compile(script, "<remote_strata_worker>", "exec")
+        self.assertIn("_run_strata_pro_beta", script)
+        self.assertIn("STRATA_SM75_PERF", script)
+        self.assertIn('"engine": "strata"', script)
+
+    def test_03_pro_ssh_tunnel_graceful_fallback_and_cleanup(self):
+        from core.pro_ssh_tunnel import ProSshTunnelManager
+        from unittest import mock as _mock
+
+        mgr = ProSshTunnelManager()
+        with _mock.patch.object(
+            ProSshTunnelManager,
+            "check_prerequisites",
+            return_value={
+                "ready": False,
+                "ssh_exe": "",
+                "colab_cli": "",
+                "has_key": False,
+                "missing": ["google-colab-cli (colab 命令)"],
+                "install_hint": "uv tool install google-colab-cli && colab login",
+            },
+        ):
+            ok, url, msg = mgr.start(session_name="qwen4-studio", remote_port=8081, api_key="k1")
+            self.assertFalse(ok)
+            self.assertEqual(url, "")
+            self.assertIn("google-colab-cli", msg)
+
+        fake_proc = _mock.MagicMock()
+        fake_proc.poll.return_value = None
+        with (
+            _mock.patch.object(
+                ProSshTunnelManager,
+                "check_prerequisites",
+                return_value={
+                    "ready": True,
+                    "ssh_exe": "ssh",
+                    "colab_cli": "colab",
+                    "has_key": True,
+                    "missing": [],
+                    "install_hint": "",
+                },
+            ),
+            _mock.patch("core.pro_ssh_tunnel.subprocess.Popen", return_value=fake_proc),
+            _mock.patch("core.pro_ssh_tunnel._probe_http_models", return_value=True),
+        ):
+            ok, url, msg = mgr.start(session_name="qwen4-studio", remote_port=8081, api_key="k1", timeout_sec=5.0)
+            self.assertTrue(ok)
+            self.assertTrue(url.startswith("http://127.0.0.1:"))
+            self.assertTrue(mgr.is_running())
+            mgr.stop()
+            self.assertFalse(mgr.is_running())
+            fake_proc.terminate.assert_called_once()
+
+
+class AuditFixesV013Tests(unittest.TestCase):
+    def test_01_strata_uses_official_install_and_profile_cli(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script({
+            "engine": "strata",
+            "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+            "quant": "UD-Q4_K_XL",
+            "ctx_size": 32768,
+            "llama_port": 8081,
+            "api_key": "q4-test",
+        })
+        compile(script, "<remote_strata_v013>", "exec")
+        self.assertNotIn('"pip", "install", "-q", "-U", "strata"', script)
+        self.assertIn("Niko1221/Strata", script)
+        self.assertIn("install.sh", script)
+        self.assertIn("strata_profile.json", script)
+        self.assertIn("--help", script)
+
+    def test_02_pro_ssh_rejects_shell_injection_and_avoids_pipe_deadlock(self):
+        from core.pro_ssh_tunnel import ProSshTunnelManager
+        from core.runtime_manager import RuntimeManager
+        import subprocess as _sp
+        from unittest import mock as _mock
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=FakeAdapter(), cfg={"default_session_name": "s1"}, data_dir=Path(td))
+            with self.assertRaises(ValueError):
+                mgr.validate_deploy_request(
+                    {"mode": "pro", "accounts": ["pro-1"], "session_name": "bad && calc"},
+                    accounts=[{"account": "pro-1", "tier": "pro"}],
+                )
+
+        tun = ProSshTunnelManager()
+        ok, url, msg = tun.start(session_name="bad;whoami", remote_port=8081)
+        self.assertFalse(ok)
+        self.assertEqual(url, "")
+        self.assertIn("非法", msg)
+
+        fake_proc = _mock.MagicMock()
+        fake_proc.poll.return_value = None
+        captured_kw = {}
+
+        def _fake_popen(cmd, **kw):
+            captured_kw.update(kw)
+            return fake_proc
+
+        with (
+            _mock.patch.object(
+                ProSshTunnelManager,
+                "check_prerequisites",
+                return_value={"ready": True, "ssh_exe": "ssh", "colab_cli": "colab", "has_key": True, "missing": [], "install_hint": ""},
+            ),
+            _mock.patch("core.pro_ssh_tunnel.subprocess.Popen", side_effect=_fake_popen),
+            _mock.patch("core.pro_ssh_tunnel._probe_http_models", return_value=True),
+        ):
+            ok, url, _ = tun.start(session_name="qwen4-studio", remote_port=8081, timeout_sec=5.0)
+            self.assertTrue(ok)
+            self.assertEqual(captured_kw.get("stdout"), _sp.DEVNULL)
+            self.assertNotEqual(captured_kw.get("stderr"), _sp.PIPE)
+            tun.stop()
+
+    def test_03_pro_ssh_heartbeat_fallback_to_kernel_relay(self):
+        from core.runtime_manager import RuntimeManager
+        from unittest import mock as _mock
+
+        class _HbAdapter(FakeAdapter):
+            def exec_code(self, **kwargs):
+                return {"stdout": '__Q4_ST__{"stage":"ready","llama_alive":true}\n'}
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=_HbAdapter(), cfg={"default_session_name": "s1"}, data_dir=Path(td))
+            with mgr._lock:
+                mgr._state.update({
+                    "mode": "pro",
+                    "stage": "ready",
+                    "ready": True,
+                    "transport": "pro_ssh",
+                    "base_url": "http://127.0.0.1:54321",
+                    "account": "pro-1",
+                    "session_name": "s1",
+                })
+            with _mock.patch.object(mgr._pro_ssh_tunnel, "is_running", return_value=False):
+                mgr._poll_remote_status_once("pro-1", "s1", check_liveness=True)
+            pub = mgr.get_public_status()
+            self.assertEqual(pub["transport"], "kernel_relay")
+            self.assertEqual(pub["base_url"], "")
+
+    def test_04_stream_daemon_avoids_stderr_pipe_deadlock(self):
+        from core.bridge_adapter import ColabBridgeAdapter
+        import subprocess as _sp
+        from unittest import mock as _mock
+
+        class _FakeStdout:
+            def readline(self):
+                return b'{"event": "ready"}\n'
+
+            def close(self):
+                pass
+
+        fake_proc = _mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdin = _mock.MagicMock()
+        fake_proc.stdout = _FakeStdout()
+        fake_proc.stderr = None
+        captured_kw = {}
+
+        def _fake_popen(cmd, **kw):
+            captured_kw.update(kw)
+            return fake_proc
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = ColabBridgeAdapter(base_dir=Path(td))
+            with (
+                _mock.patch.object(ad, "_resolve_runtime", return_value=(Path(td), Path(td), Path(sys.executable))),
+                _mock.patch("core.bridge_adapter.subprocess.Popen", side_effect=_fake_popen),
+            ):
+                with ad._stream_lock:
+                    ad._ensure_stream_daemon_unlocked("acc1", "s1")
+                self.assertNotEqual(captured_kw.get("stderr"), _sp.PIPE)
+                ad.close_stream_daemon()
+
+    def test_05_kernel_relay_empty_silent_exit_raises_upstream_error(self):
+        import contextlib as _cl
+        from core.upstream_client import UpstreamError, UpstreamInferenceClient
+
+        class _EmptyStreamAdapter(FakeAdapter):
+            def exec_code_stream(self, **kwargs):
+                if False:
+                    yield ""
+
+        class _FakeMgr:
+            def __init__(self):
+                self.adapter = _EmptyStreamAdapter()
+
+            def get_active_upstream(self):
+                return {"ready": True, "transport": "kernel_relay", "account": "a1", "session_name": "s1", "llama_port": 8081, "api_key": "k"}
+
+            def mark_activity(self):
+                pass
+
+            def relay_busy(self):
+                return _cl.nullcontext()
+
+        cli = UpstreamInferenceClient(runtime_mgr=_FakeMgr())
+        from unittest import mock as _mock
+        with _mock.patch("core.upstream_client.time.sleep"):
+            with self.assertRaises(UpstreamError) as ctx:
+                list(cli.stream_chat_completion({"messages": [{"role": "user", "content": "hi"}]}))
+            self.assertIn("未收到完整结束标记", str(ctx.exception))
+
+    def test_06_internal_studio_api_blocks_non_loopback_client_without_origin(self):
+        from fastapi.testclient import TestClient
+        import main as studio_main
+
+        with tempfile.TemporaryDirectory() as td:
+            app = studio_main.create_app(
+                adapter_override=FakeAdapter(),
+                data_dir_override=Path(td),
+                config_file=Path(td) / "cfg.json",
+            )
+            client = TestClient(app, client=("192.168.1.88", 50000))
+            r_cfg = client.get("/api/studio/config")
+            self.assertEqual(r_cfg.status_code, 403)
+            r_health = client.get("/api/health")
+            self.assertEqual(r_health.status_code, 200)
+            r_models = client.get("/v1/models")
+            self.assertEqual(r_models.status_code, 200)
+
+    def test_07_sqlite_ro_uri_handles_hash_path_and_bounded_log_rotates(self):
+        import sqlite3
+        from core.storage_utils import append_bounded_log
+        from core.remote_doc_engine import build_remote_doc_engine_script
+
+        with tempfile.TemporaryDirectory(prefix="q4_proj#1_") as td:
+            base = Path(td)
+            doc_dir = base / "doc_hash"
+            doc_dir.mkdir(parents=True, exist_ok=True)
+            tdb = doc_dir / "tables.sqlite"
+            conn = sqlite3.connect(str(tdb))
+            conn.execute("CREATE TABLE sheet_1 (k TEXT, v INT)")
+            conn.execute("INSERT INTO sheet_1 VALUES ('a', 42)")
+            conn.commit()
+            conn.close()
+
+            ns: Dict[str, Any] = {"__name__": "__test_rde__"}
+            exec(compile(build_remote_doc_engine_script(), "<rde_v013>", "exec"), ns)
+            ns["BASE_DIR"] = base
+            res = ns["action_query_table"]({"doc_id": "doc_hash", "sql": "SELECT k, v FROM sheet_1"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["rows"], [["a", 42]])
+
+            log_p = base / "bounded.log"
+            for i in range(25):
+                append_bounded_log(log_p, f"line-{i:02d}-" + ("x" * 60) + "\n", max_bytes=300)
+            self.assertTrue(log_p.is_file())
+            self.assertTrue(log_p.with_name("bounded.log.1").is_file())
+            self.assertLessEqual(log_p.stat().st_size, 360)
+
+
 if __name__ == "__main__":
     unittest.main()

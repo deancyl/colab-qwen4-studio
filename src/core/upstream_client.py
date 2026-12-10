@@ -349,6 +349,7 @@ class UpstreamInferenceClient:
                     )
                     buf = ""
                     saw_sseq = False
+                    saw_legacy_sse = False
                     saw_done = False
                     saw_timeout = False
                     try:
@@ -386,6 +387,7 @@ class UpstreamInferenceClient:
                                             yielded_any = True
                                             yield chunk
                                 elif kind == "sse":
+                                    saw_legacy_sse = True
                                     chunk = _decode_chunk(val)
                                     if chunk is not None:
                                         cursor += 1
@@ -416,12 +418,13 @@ class UpstreamInferenceClient:
                                         yielded_any = True
                                         yield chunk
                             elif kind == "sse":
+                                saw_legacy_sse = True
                                 chunk = _decode_chunk(val)
                                 if chunk is not None:
                                     cursor += 1
                                     yielded_any = True
                                     yield chunk
-                        if saw_done or (not saw_timeout and not saw_sseq):
+                        if saw_done or (not saw_timeout and saw_legacy_sse):
                             return
                         if resume_attempt < len(resume_delays):
                             time.sleep(resume_delays[resume_attempt])

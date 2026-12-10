@@ -799,7 +799,7 @@ def action_query_table(params: dict):
     if not tdb.is_file():
         raise FileNotFoundError(f"该文档不是结构化表格或未生成 SQLite 视图: {doc_id}")
 
-    conn = sqlite3.connect(f"file:{tdb}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{tdb.resolve().as_uri()}?mode=ro", uri=True)
     try:
         conn.execute("PRAGMA query_only = ON")
         cur = conn.execute(sql)

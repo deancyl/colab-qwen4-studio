@@ -489,6 +489,11 @@
       if ($("#simple-vision-toggle")) $("#simple-vision-toggle").checked = savedVision;
       $("#wrap-high-mem").hidden = !isPro;
       $("#wrap-pro-idle").hidden = !isPro;
+      if ($("#wrap-pro-beta")) $("#wrap-pro-beta").hidden = !isPro;
+      if (!isPro) {
+        if ($("#deploy-pro-engine")) $("#deploy-pro-engine").value = "llama.cpp";
+        if ($("#deploy-pro-ssh-tunnel")) $("#deploy-pro-ssh-tunnel").checked = false;
+      }
       if ($("#wrap-n-parallel")) $("#wrap-n-parallel").hidden = !isPro;
       if (!isPro && $("#deploy-n-parallel")) $("#deploy-n-parallel").value = "1";
       if (state.activeScenario) {
@@ -1636,12 +1641,14 @@
       : "关闭 (全显存)";
     const reuseLabel = Number(rt.cache_reuse_active || 0) > 0 ? `reuse=${rt.cache_reuse_active}` : "reuse=关";
     const npLabel = `np=${Number(rt.n_parallel || 1)}`;
+    const engineDisplay = rt.engine === "strata" ? "Strata (Beta)" : (rt.llama_tag || "b13098");
+    const transportDisplay = rt.transport === "pro_ssh" ? "pro_ssh (Beta)" : (rt.transport || "-");
     const pairs = [
       ["运行模式", rt.mode || "-"],
-      ["传输通道", rt.transport || "-"],
+      ["传输通道", transportDisplay],
       ["账号 / 端点", rt.account || rt.base_url || "-"],
       ["模型别名", rt.lora_file ? `${rt.model || "qwen4-35b-a3b"} + LoRA` : (rt.model || "qwen4-35b-a3b")],
-      ["引擎 / 加速", `${rt.llama_tag || "b13098"} · ${mtpLabel}`],
+      ["引擎 / 加速", `${engineDisplay} · ${rt.engine === "strata" ? "动态 MoE (Beta)" : mtpLabel}`],
       ["上下文 / KV", `${rt.ctx_size || 8192} · ${rt.kv_cache_type || "q8_0"} (草稿同步)`],
       ["MoE 专家缓存", moeLabel],
       ["前缀复用 / 槽位", `${reuseLabel} · ${npLabel}`],
@@ -2886,6 +2893,8 @@
           moe_cache_mib: Number.isFinite(moeMibVal) ? moeMibVal : 0,
           moe_cache_cpu_share: Number.isFinite(moeCpuShareVal) ? moeCpuShareVal : 0,
           n_parallel: Number.isFinite(nParallelVal) ? nParallelVal : 1,
+          engine: state.runtimeMode === "pro" ? ($("#deploy-pro-engine")?.value || "llama.cpp") : "llama.cpp",
+          enable_pro_ssh_tunnel: state.runtimeMode === "pro" ? Boolean($("#deploy-pro-ssh-tunnel")?.checked) : false,
           pro_idle_stop_minutes: Number($("#deploy-pro-idle").value || 30),
           force_replace: needsReplace,
         };
@@ -3058,6 +3067,11 @@
     $("#deploy-vision")?.addEventListener("change", syncV004ControlsUI);
     $("#deploy-ctx")?.addEventListener("input", syncV004ControlsUI);
     $("#deploy-n-parallel")?.addEventListener("change", syncV004ControlsUI);
+    $("#deploy-pro-engine")?.addEventListener("change", () => {
+      if ($("#deploy-pro-engine")?.value === "strata" && $("#deploy-vision")?.checked) {
+        toast("提示：Strata (Beta) 主攻纯文本长上下文与 MoE，如需 Gemma 4 看图请切回 llama.cpp", "warn");
+      }
+    });
     $("#btn-run-benchmark")?.addEventListener("click", runRuntimeBenchmark);
     $("#btn-clear-benchmarks")?.addEventListener("click", clearRuntimeBenchmarks);
 

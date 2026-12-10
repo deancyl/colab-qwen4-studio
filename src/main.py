@@ -35,9 +35,12 @@ for _d in (CONFIG_DIR, DATA_DIR, LOGS_DIR):
 
 def _append_crash_log(title: str, tb_text: str) -> None:
     with contextlib.suppress(Exception):
-        LOGS_DIR.mkdir(parents=True, exist_ok=True)
-        with open(LOGS_DIR / "crash.log", "a", encoding="utf-8") as fh:
-            fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {title}\n{tb_text}\n")
+        from core.storage_utils import append_bounded_log
+
+        append_bounded_log(
+            LOGS_DIR / "crash.log",
+            f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {title}\n{tb_text}\n",
+        )
 
 
 if sys.stdout is None or sys.stderr is None:
@@ -181,6 +184,12 @@ def _is_loopback_origin(origin: str) -> bool:
     return parsed.scheme in {"http", "https"} and host in {"127.0.0.1", "localhost", "::1"}
 
 
+def _is_loopback_client(request: Request) -> bool:
+    client = getattr(request, "client", None)
+    host = (getattr(client, "host", "") or "").strip().lower()
+    return host in {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
 def create_app(
     *,
     config_override: Optional[Dict[str, Any]] = None,
@@ -262,6 +271,16 @@ def create_app(
     async def guard_internal_studio_origins(request: Request, call_next):
         path = request.url.path
         origin = (request.headers.get("origin") or "").strip()
+        is_internal_api = (
+            not _is_public_gateway_path(path)
+            and path not in {"/", "/api/health"}
+            and not path.startswith("/static/")
+        )
+        if is_internal_api and not _is_loopback_client(request):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Internal Studio management API is restricted to loopback clients."},
+            )
         if origin and not _is_public_gateway_path(path) and not _is_loopback_origin(origin):
             return JSONResponse(
                 status_code=403,
