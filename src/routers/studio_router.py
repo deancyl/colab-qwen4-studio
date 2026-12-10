@@ -318,6 +318,10 @@ def create_studio_router(
     def api_shutdown(request: Request):
         if not _is_loopback(request):
             raise HTTPException(status_code=403, detail="仅允许本机回环关闭服务。")
+        log_fn = runtime_state.get("log_fn")
+        if callable(log_fn):
+            with contextlib.suppress(Exception):
+                log_fn("收到界面「退出服务」请求 (/api/system/shutdown)，本地后台即将退出。")
         stop_ev = runtime_state.get("stop_event")
         if isinstance(stop_ev, threading.Event):
             stop_ev.set()

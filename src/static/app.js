@@ -688,12 +688,26 @@
     const q4Hint = state.activeScenario === "qwen4_fast_uncensored" && state.qwen4Variant === "openuncensored"
       ? "短剧批量写作建议在聊天栏选「⚡ 思考：快速直答」(中文拒答 12%)"
       : "";
+    const isQwen4RepoNow = repoVal.toLowerCase().includes("qwen4") || repoVal.toLowerCase().includes("qwen-4");
+    const wantStrata = isPro
+      ? ($("#deploy-pro-engine")?.value === "strata" && isQwen4RepoNow)
+      : (state.activeScenario === "qwen4_fast_uncensored" && Boolean($("#qwen4-strata-toggle")?.checked));
+    const isOfficialQwen4Now = (
+      (state.activeScenario === "qwen4_fast_uncensored" && state.qwen4Variant === "official")
+      || repoVal.toLowerCase() === "unsloth/qwen4-35b-a3b-gguf"
+    ) && !loraVal;
+    const strataTag = !wantStrata
+      ? ""
+      : (isOfficialQwen4Now
+        ? `引擎 Strata (Beta · 原生 .strata ${isPro ? "Balanced/Ultra" : "Compact"} 零转换 · 异常同卡回退)`
+        : "引擎 Strata (Beta · GGUF 自动装配+内置 MTP · 异常同卡回退)");
     const parts = [
       `当前生效：${gpu}`,
       `模型 ${modelName}`,
-      `量化 ${quant}`,
+      (wantStrata && isOfficialQwen4Now) ? `权重 ${isPro ? "原生 .strata (Balanced/Ultra)" : "原生 .strata (Compact 10.7G)"}` : `量化 ${quant}`,
+      strataTag,
       visOn ? "视觉开" : "纯文本",
-      mtpN > 0 ? (extMtp ? `MTP n=${mtpN} (外挂加速)` : `MTP n=${mtpN}`) : "标准解码",
+      wantStrata ? "" : (mtpN > 0 ? (extMtp ? `MTP n=${mtpN} (外挂加速)` : `MTP n=${mtpN}`) : "标准解码"),
       `上下文 ${Math.round(ctx / 1024)}K · KV=${kv}`,
       loraVal ? "⚠️ 动态 LoRA（会降速 ~80%）" : "",
       q4Hint,
@@ -1518,6 +1532,28 @@
     starting_tunnel: "建立隧道",
   };
   let _lastDeployPollTs = 0;
+  let _pollFailCount = 0;
+  let _localBackendDown = false;
+  const _LOCAL_DOWN_MSG = "⚠️ 本地后台服务已断开（端口无响应），界面状态已冻结。请通过桌面快捷方式重新启动；Free 远端算力不受影响，重启后可直接沿用。";
+
+  function setLocalBackendDown(down) {
+    if (down === _localBackendDown) return;
+    _localBackendDown = down;
+    const badge = $("#status-badge");
+    const msgEl = $("#telemetry-message");
+    if (down) {
+      if (badge) {
+        badge.textContent = "本地后台已断开";
+        badge.className = "badge badge-error";
+      }
+      if (msgEl) msgEl.textContent = _LOCAL_DOWN_MSG;
+      const labelEl = $("#deploy-progress-label");
+      if (labelEl) labelEl.textContent = "部署总进度 · 本地后台服务已断开（计时已暂停）";
+      toast("本地后台服务已断开，请重新启动 Colab Qwen4 Studio");
+    } else {
+      toast("本地后台服务已恢复连接");
+    }
+  }
 
   function formatDurationMMSS(sec) {
     const s = Math.max(0, Math.floor(Number(sec || 0)));
@@ -1527,6 +1563,7 @@
   }
 
   function renderDeployProgressTick() {
+    if (_localBackendDown) return;
     const rt = state.runtime;
     const block = $("#deploy-progress-block");
     if (!block) return;
@@ -1641,14 +1678,17 @@
       : "关闭 (全显存)";
     const reuseLabel = Number(rt.cache_reuse_active || 0) > 0 ? `reuse=${rt.cache_reuse_active}` : "reuse=关";
     const npLabel = `np=${Number(rt.n_parallel || 1)}`;
-    const engineDisplay = rt.engine === "strata" ? "Strata (Beta)" : (rt.llama_tag || "b13098");
+    const strataSubTag = rt.strata_mode === "native_strata"
+      ? `原生 .strata (${rt.strata_build || "Compact"})`
+      : (rt.strata_mode === "gguf" ? "GGUF 自动装配" : "动态 MoE");
+    const engineDisplay = rt.engine === "strata" ? `Strata Beta · ${strataSubTag}` : (rt.llama_tag || "b13098");
     const transportDisplay = rt.transport === "pro_ssh" ? "pro_ssh (Beta)" : (rt.transport || "-");
     const pairs = [
       ["运行模式", rt.mode || "-"],
       ["传输通道", transportDisplay],
       ["账号 / 端点", rt.account || rt.base_url || "-"],
       ["模型别名", rt.lora_file ? `${rt.model || "qwen4-35b-a3b"} + LoRA` : (rt.model || "qwen4-35b-a3b")],
-      ["引擎 / 加速", `${engineDisplay} · ${rt.engine === "strata" ? "动态 MoE (Beta)" : mtpLabel}`],
+      ["引擎 / 加速", `${engineDisplay} · ${rt.engine === "strata" ? (rt.mtp_enabled ? "MTP 已开启" : "动态 MoE (Beta)") : mtpLabel}`],
       ["上下文 / KV", `${rt.ctx_size || 8192} · ${rt.kv_cache_type || "q8_0"} (草稿同步)`],
       ["MoE 专家缓存", moeLabel],
       ["前缀复用 / 槽位", `${reuseLabel} · ${npLabel}`],
@@ -1827,8 +1867,12 @@
         state.logSeq = logRes.last_seq;
         appendRuntimeLogs(logRes.logs || []);
       }
+      _pollFailCount = 0;
+      setLocalBackendDown(false);
     } catch {
-      // ignore transient poll errors
+      // tolerate transient blips; 3 consecutive failures (~10s) = local backend gone
+      _pollFailCount += 1;
+      if (_pollFailCount >= 3) setLocalBackendDown(true);
     }
   }
 
@@ -2893,7 +2937,10 @@
           moe_cache_mib: Number.isFinite(moeMibVal) ? moeMibVal : 0,
           moe_cache_cpu_share: Number.isFinite(moeCpuShareVal) ? moeCpuShareVal : 0,
           n_parallel: Number.isFinite(nParallelVal) ? nParallelVal : 1,
-          engine: state.runtimeMode === "pro" ? ($("#deploy-pro-engine")?.value || "llama.cpp") : "llama.cpp",
+          engine: state.runtimeMode === "pro"
+            ? ($("#deploy-pro-engine")?.value || "llama.cpp")
+            : ((state.activeScenario === "qwen4_fast_uncensored" && $("#qwen4-strata-toggle")?.checked) ? "strata" : "llama.cpp"),
+          strata_format: "auto",
           enable_pro_ssh_tunnel: state.runtimeMode === "pro" ? Boolean($("#deploy-pro-ssh-tunnel")?.checked) : false,
           pro_idle_stop_minutes: Number($("#deploy-pro-idle").value || 30),
           force_replace: needsReplace,
@@ -2957,6 +3004,9 @@
         applyScenarioCard("qwen4_fast_uncensored", { silent: true, preserveSwitches: true });
       });
     }
+    $("#qwen4-strata-toggle")?.addEventListener("change", () => {
+      updateScenarioSummaryUI();
+    });
     $("#btn-switch-sc117-fast")?.addEventListener("click", () => {
       setSelectedQwen4Variant("sc117");
       applyScenarioCard("qwen4_fast_uncensored", { userClicked: true, preserveSwitches: false });
@@ -3068,9 +3118,15 @@
     $("#deploy-ctx")?.addEventListener("input", syncV004ControlsUI);
     $("#deploy-n-parallel")?.addEventListener("change", syncV004ControlsUI);
     $("#deploy-pro-engine")?.addEventListener("change", () => {
-      if ($("#deploy-pro-engine")?.value === "strata" && $("#deploy-vision")?.checked) {
-        toast("提示：Strata (Beta) 主攻纯文本长上下文与 MoE，如需 Gemma 4 看图请切回 llama.cpp", "warn");
+      if ($("#deploy-pro-engine")?.value === "strata") {
+        const repoLow = ($("#deploy-model-repo")?.value || "").toLowerCase();
+        if (!repoLow.includes("qwen4") && !repoLow.includes("qwen-4")) {
+          toast("提示：Strata (Beta) 仅支持 Qwen4 家族，当前非 Qwen4 模型部署时将自动锁定 llama.cpp", "warn");
+        } else if ($("#deploy-vision")?.checked) {
+          toast("提示：Strata (Beta) 主攻纯文本长上下文与 MoE，如需 Gemma 4 看图请切回 llama.cpp", "warn");
+        }
       }
+      updateScenarioSummaryUI();
     });
     $("#btn-run-benchmark")?.addEventListener("click", runRuntimeBenchmark);
     $("#btn-clear-benchmarks")?.addEventListener("click", clearRuntimeBenchmarks);

@@ -286,6 +286,12 @@
                   </span>
                 </label>
               </div>
+              <div class="qwen4-strata-row" style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border-color, #e2e8f0)">
+                <label class="check-item" for="qwen4-strata-toggle">
+                  <input id="qwen4-strata-toggle" type="checkbox">
+                  <span>🧪 启用 Strata 引擎 <span class="badge badge-beta">BETA</span>（官方原版走原生 <code>.strata</code> 零转换；SC117/短剧走 GGUF 自动装配+内置 MTP；异常同卡无损回退 llama.cpp）</span>
+                </label>
+              </div>
             </fieldset>
 
             <div id="scenario-live-summary" class="scenario-summary-bar"></div>
@@ -502,7 +508,7 @@
                     <span>推理引擎（Pro Beta）</span>
                     <select id="deploy-pro-engine" class="input-ctrl">
                       <option value="llama.cpp" selected>llama.cpp (b13098 · 默认稳健 / 支持 Gemma 4 视觉)</option>
-                      <option value="strata">Strata [BETA] (动态 MoE 专家缓存 · 推荐 High-RAM)</option>
+                      <option value="strata">Strata [BETA] (仅 Qwen4 · 原版原生 .strata / 消融版 GGUF 装配 · 异常同卡回退)</option>
                     </select>
                   </label>
                 </div>

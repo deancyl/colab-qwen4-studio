@@ -5766,7 +5766,8 @@ class ProBetaTests(unittest.TestCase):
                 },
                 accounts=accounts,
             )
-            self.assertEqual(free_plan["engine"], "llama.cpp")
+            # v0.1.4: Free + Qwen4 允许 Strata (Beta)，但 Pro SSH 隧道仍严格隔离为 False
+            self.assertEqual(free_plan["engine"], "strata")
             self.assertFalse(free_plan["enable_pro_ssh_tunnel"])
 
             pro_plan = mgr.validate_deploy_request(
@@ -5869,8 +5870,9 @@ class AuditFixesV013Tests(unittest.TestCase):
         self.assertNotIn('"pip", "install", "-q", "-U", "strata"', script)
         self.assertIn("Niko1221/Strata", script)
         self.assertIn("install.sh", script)
-        self.assertIn("strata_profile.json", script)
-        self.assertIn("--help", script)
+        self.assertIn("setup.py", script)
+        self.assertIn("strata-qwen4-35b-a3b-*.json", script)
+        self.assertIn('"--profile"', script)
 
     def test_02_pro_ssh_rejects_shell_injection_and_avoids_pipe_deadlock(self):
         from core.pro_ssh_tunnel import ProSshTunnelManager
@@ -6051,6 +6053,706 @@ class AuditFixesV013Tests(unittest.TestCase):
             self.assertTrue(log_p.is_file())
             self.assertTrue(log_p.with_name("bounded.log.1").is_file())
             self.assertLessEqual(log_p.stat().st_size, 360)
+
+
+class StrataT4BetaTests(unittest.TestCase):
+    """v0.1.4 Strata (Beta) 适配 Tesla T4（Qwen4 专属 + 驱动体检自动回退）TDD 回归。"""
+
+    def _load_worker_ns(self, cfg: Dict[str, Any], work_dir: str) -> Dict[str, Any]:
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script(cfg)
+        ns: Dict[str, Any] = {"__name__": "__test_strata_worker__"}
+        exec(compile(script, "<remote_worker_v014>", "exec"), ns)
+        ns["WORK_DIR"] = work_dir
+        ns["STATUS_FILE"] = str(Path(work_dir) / "status.json")
+        ns["STRATA_LOG"] = str(Path(work_dir) / "strata.log")
+        ns["TUNNEL_LOG"] = str(Path(work_dir) / "tunnel.log")
+        return ns
+
+    def test_01_driver_version_parse_and_cuda_mode_selection(self):
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata"}, td)
+            parse_fn = ns["_parse_driver_version"]
+            select_fn = ns["_select_strata_cuda_mode"]
+
+            self.assertEqual(parse_fn("550.54.15"), (550, 54))
+            self.assertEqual(parse_fn("575.51"), (575, 51))
+            self.assertEqual(parse_fn("580.65.06"), (580, 65))
+            self.assertEqual(parse_fn(""), (0, 0))
+            self.assertEqual(parse_fn("N/A"), (0, 0))
+
+            m_old, msg_old = select_fn("550.54.15")
+            self.assertEqual(m_old, "fallback")
+            self.assertIn("575.51", msg_old)
+
+            self.assertEqual(select_fn("575.50")[0], "fallback")
+            self.assertEqual(select_fn("")[0], "fallback")
+            self.assertEqual(select_fn("575.51")[0], "cuda12")
+            self.assertEqual(select_fn("580.64")[0], "cuda12")
+            self.assertEqual(select_fn("580.65")[0], "cuda13")
+            self.assertEqual(select_fn("590.10")[0], "cuda13")
+
+    def test_02_validate_deploy_free_qwen4_strata_and_gemma4_locked(self):
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(
+                adapter=FakeAdapter(),
+                data_dir=Path(td),
+                cfg={"default_enable_tunnel": False},
+            )
+            accounts = [
+                {"name": "free1", "tier": "FREE", "is_pro": False},
+                {"name": "pro1", "tier": "PRO", "is_pro": True},
+            ]
+            # Free + Qwen4 允许 Strata Beta，并透传 strata_bf16_tc
+            plan_free_q4 = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free1"],
+                    "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                    "quant": "UD-IQ2_XXS",
+                    "engine": "strata",
+                    "strata_bf16_tc": True,
+                },
+                accounts=accounts,
+            )
+            self.assertEqual(plan_free_q4["engine"], "strata")
+            self.assertTrue(plan_free_q4["strata_bf16_tc"])
+
+            # Free + Gemma 4 强制锁定 llama.cpp
+            plan_free_g4 = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free1"],
+                    "model_repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+                    "quant": "UD-Q3_K_XL",
+                    "engine": "strata",
+                },
+                accounts=accounts,
+            )
+            self.assertEqual(plan_free_g4["engine"], "llama.cpp")
+
+            # Pro + Gemma 4 同样强制锁定 llama.cpp
+            plan_pro_g4 = mgr.validate_deploy_request(
+                {
+                    "mode": "pro",
+                    "gpu": "L4",
+                    "accounts": ["pro1"],
+                    "model_repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+                    "quant": "UD-Q4_K_XL",
+                    "engine": "strata",
+                },
+                accounts=accounts,
+            )
+            self.assertEqual(plan_pro_g4["engine"], "llama.cpp")
+
+    def test_03_worker_strata_driver_too_old_falls_back_to_llama(self):
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata", "model_family": "qwen4"}, td)
+            events = []
+            ns["write_status"] = lambda stage, msg, **extra: events.append((stage, msg, extra))
+            rc = ns["_run_strata_pro_beta"](
+                stats={"gpu_name": "Tesla T4", "vram_total_mb": 15360, "vram_used_mb": 0, "ram_total_gb": 12.7, "ram_used_gb": 1.2, "driver_version": "550.54.15"},
+                model_repo="unsloth/Qwen4-35B-A3B-GGUF",
+                quant="UD-IQ2_XXS",
+                download_patterns=["*UD-IQ2_XXS*.gguf"],
+                repo_model_dir=td,
+                ctx_size=16384,
+                port=8081,
+                api_key="k",
+                enable_tunnel=False,
+                model_alias="qwen4-35b-a3b",
+                kv_cache_type="q4_0",
+            )
+            self.assertIsNone(rc)
+            self.assertTrue(any("自动回退" in m and ex.get("engine") == "llama.cpp" for _, m, ex in events))
+
+    def test_04_path_a_custom_gguf_setup_and_serve_t4_cuda12(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # 1) 双分片（SC117）与单文件（bartowski OpenUncensored）分片解析 + KV 映射
+            sc_dir = td_path / "sc117" / "UD-IQ2_XS"
+            sc_dir.mkdir(parents=True)
+            s1 = sc_dir / "Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00001-of-00002.gguf"
+            s2 = sc_dir / "Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00002-of-00002.gguf"
+            s1.write_bytes(b"GGUF" * 16)
+            s2.write_bytes(b"GGUF" * 8)
+
+            ow_dir = td_path / "openuncensored"
+            ow_dir.mkdir(parents=True)
+            single = ow_dir / "OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ2_XS.gguf"
+            single.write_bytes(b"GGUF" * 12)
+
+            ns = self._load_worker_ns(
+                {"engine": "strata", "model_family": "qwen4", "strata_bf16_tc": True, "strata_format": "gguf", "mtp_draft_max": 3},
+                td,
+            )
+            self.assertEqual(ns["_map_strata_kv"]("q8_0"), "int8")
+            self.assertEqual(ns["_map_strata_kv"]("f16"), "fp16")
+            self.assertEqual(ns["_map_strata_kv"]("q4_0"), "q4_0")
+
+            r_s1, r_s2 = ns["_resolve_gguf_shards"](str(td_path / "sc117"), "UD-IQ2_XS")
+            self.assertEqual(Path(r_s1).name, s1.name)
+            self.assertEqual(Path(r_s2).name, s2.name)
+
+            o_s1, o_s2 = ns["_resolve_gguf_shards"](str(ow_dir), "IQ2_XS")
+            self.assertEqual(Path(o_s1).name, single.name)
+            self.assertEqual(Path(o_s2).name, single.name)
+
+            # 2) 完整 Path A 端到端：下载 -> setup.py(--gguf-file) -> 修补 aliases -> strata serve
+            term_root = td_path / "fake_strata_term"
+            (term_root / "bin").mkdir(parents=True)
+            (term_root / "python" / "bin").mkdir(parents=True)
+            fake_bin = term_root / "bin" / "strata"
+            fake_py = term_root / "python" / "bin" / "python3"
+            fake_setup = term_root / "setup.py"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_setup.write_text("# setup\n", encoding="utf-8")
+
+            dl_calls = []
+            events = []
+            ns["write_status"] = lambda stage, msg, **extra: events.append((stage, msg, extra))
+            ns["_locate_strata_bin"] = lambda: str(fake_bin)
+            ns["_locate_strata_bundle"] = lambda _b: (str(term_root), str(fake_py), str(fake_setup))
+            ns["_ensure_hf_transfer_deps"] = lambda: None
+            ns["_snapshot_download_with_progress"] = lambda repo_id, allow_patterns, local_dir, label, **kw: dl_calls.append(
+                (repo_id, allow_patterns, local_dir, label)
+            )
+
+            popen_calls = []
+
+            class _SetupProc:
+                pid = 31313
+
+                def poll(self):
+                    return 0
+
+                @property
+                def returncode(self):
+                    return 0
+
+            class _ServeProc:
+                pid = 42424
+
+                def poll(self):
+                    return None
+
+            class _FakeResp:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            def _fake_popen(cmd, **kw):
+                env = dict(kw.get("env") or {})
+                popen_calls.append((list(cmd), env))
+                if any("setup.py" in str(x) for x in cmd):
+                    shome = Path(env["STRATA_INSTALL_DIR"])
+                    shome.mkdir(parents=True, exist_ok=True)
+                    cfg_out = shome / "strata-qwen4-35b-a3b-custom-qwen4-35b-a3b-sc117.json"
+                    cfg_out.write_text(
+                        json.dumps(
+                            {
+                                "exe": "component:strata-q4-lite",
+                                "tokenizer": str(td_path / "tok"),
+                                "args": ["--native", "trunk40.gguf", "--ple-gguf", str(s2)],
+                                "model_name": "qwen4-35b-a3b",
+                                "qwen4_mtp": str(td_path / "mtp-rt-blk40"),
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    return _SetupProc()
+                return _ServeProc()
+
+            from unittest import mock as _mock
+            fake_disk = _mock.MagicMock(free=60 * (1024 ** 3))
+            with _mock.patch.object(ns["shutil"], "disk_usage", return_value=fake_disk), \
+                 _mock.patch.object(ns["subprocess"], "Popen", side_effect=_fake_popen), \
+                 _mock.patch.object(ns["urllib"].request, "urlopen", return_value=_FakeResp()):
+                rc = ns["_run_strata_pro_beta"](
+                    stats={"gpu_name": "Tesla T4", "vram_total_mb": 15360, "vram_used_mb": 0, "ram_total_gb": 12.7, "ram_used_gb": 1.2, "driver_version": "575.51"},
+                    model_repo="SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                    quant="UD-IQ2_XS",
+                    download_patterns=["UD-IQ2_XS/*"],
+                    repo_model_dir=str(td_path / "sc117"),
+                    ctx_size=16384,
+                    port=8081,
+                    api_key="sec-key",
+                    enable_tunnel=False,
+                    model_alias="qwen4-35b-a3b-sc117",
+                    kv_cache_type="q4_0",
+                    enable_vision=False,
+                    mtp_draft_max=3,
+                    strata_format="gguf",
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(dl_calls), 1)
+            self.assertEqual(len(popen_calls), 2)
+            setup_cmd, setup_env = popen_calls[0]
+            serve_cmd, serve_env = popen_calls[1]
+
+            # 验证 setup.py 参数精确匹配上游 argparse
+            self.assertIn("--family", setup_cmd)
+            self.assertIn("qwen4-35b-a3b", setup_cmd)
+            self.assertIn("GSQ-RCO-IQ2_S", setup_cmd)
+            self.assertIn("--vision", setup_cmd)
+            self.assertEqual(setup_cmd[setup_cmd.index("--vision") + 1], "no")
+            self.assertIn("--kv", setup_cmd)
+            self.assertEqual(setup_cmd[setup_cmd.index("--kv") + 1], "q4_0")
+            self.assertIn(f"shard1={s1}", setup_cmd)
+            self.assertIn(f"shard2={s2}", setup_cmd)
+            self.assertEqual(setup_env.get("STRATA_CONTROL_INSTALL"), "1")
+            self.assertEqual(setup_env.get("STRATA_CUDA"), "12")
+            self.assertEqual(setup_env.get("STRATA_SM75_PERF"), "1")
+            self.assertEqual(setup_env.get("STRATA_BF16_TC"), "1")
+
+            # 验证 strata serve 拿到合法 run config（含 args list + exe + tokenizer + aliases）
+            self.assertEqual(serve_cmd[1], "serve")
+            self.assertIn("--profile", serve_cmd)
+            served_cfg_path = Path(serve_cmd[serve_cmd.index("--profile") + 1])
+            served_cfg = json.loads(served_cfg_path.read_text(encoding="utf-8"))
+            self.assertIsInstance(served_cfg.get("args"), list)
+            self.assertIn("qwen4-35b-a3b-sc117", served_cfg.get("aliases") or [])
+            self.assertEqual(served_cfg.get("api_key"), "sec-key")
+            self.assertEqual(serve_env.get("STRATA_CUDA"), "12")
+            ready_ev = [ex for st, _, ex in events if st == "ready"]
+            self.assertTrue(ready_ev)
+            self.assertTrue(ready_ev[-1].get("mtp_enabled"))
+            self.assertEqual(ready_ev[-1].get("strata_mode"), "gguf")
+
+    def test_05_path_b_official_native_strata_routing_and_flow(self):
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(
+                adapter=FakeAdapter(),
+                data_dir=Path(td),
+                cfg={"default_enable_tunnel": False},
+            )
+            accounts = [
+                {"name": "free1", "tier": "FREE", "is_pro": False},
+                {"name": "pro1", "tier": "PRO", "is_pro": True},
+            ]
+            # 官方原版 Qwen4 + Strata -> 自动路由到路径 B (native_strata)
+            plan_off = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free1"],
+                    "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                    "qwen4_variant": "official",
+                    "quant": "UD-IQ2_XXS",
+                    "engine": "strata",
+                },
+                accounts=accounts,
+            )
+            self.assertEqual(plan_off["engine"], "strata")
+            self.assertEqual(plan_off["strata_format"], "native_strata")
+
+            # SC117 / OpenUncensored + Strata -> 自动路由到路径 A (gguf)
+            plan_sc = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free1"],
+                    "model_repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                    "qwen4_variant": "sc117",
+                    "quant": "UD-IQ2_XS",
+                    "engine": "strata",
+                },
+                accounts=accounts,
+            )
+            self.assertEqual(plan_sc["strata_format"], "gguf")
+
+            # 档位自动选择与路径 B 端到端
+            ns = self._load_worker_ns({"engine": "strata", "model_family": "qwen4", "strata_format": "native_strata"}, td)
+            self.assertEqual(ns["_select_strata_native_build"](15360, "UD-IQ2_XXS"), "Compact")
+            self.assertEqual(ns["_select_strata_native_build"](23034, "UD-IQ3_XXS"), "Balanced")
+            self.assertEqual(ns["_select_strata_native_build"](40960, "UD-Q4_K_XL"), "Ultra")
+            self.assertEqual(ns["_select_strata_native_build"](23034, "UD-IQ2_XXS"), "Compact")
+
+            td_path = Path(td)
+            term_root = td_path / "fake_strata_term"
+            (term_root / "bin").mkdir(parents=True)
+            (term_root / "python" / "bin").mkdir(parents=True)
+            fake_bin = term_root / "bin" / "strata"
+            fake_py = term_root / "python" / "bin" / "python3"
+            fake_setup = term_root / "setup.py"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_setup.write_text("# setup\n", encoding="utf-8")
+
+            dl_calls = []
+            events = []
+            ns["write_status"] = lambda stage, msg, **extra: events.append((stage, msg, extra))
+            ns["_locate_strata_bin"] = lambda: str(fake_bin)
+            ns["_locate_strata_bundle"] = lambda _b: (str(term_root), str(fake_py), str(fake_setup))
+            ns["_ensure_hf_transfer_deps"] = lambda: None
+
+            def _fake_snap_b(repo_id, allow_patterns, local_dir, label, **kw):
+                dl_calls.append((repo_id, list(allow_patterns), local_dir))
+                ld = Path(local_dir)
+                ld.mkdir(parents=True, exist_ok=True)
+                (ld / "Qwen4-35B-A3B-Compact.strata").write_bytes(b"STRATA")
+                (ld / "Qwen4-35B-A3B-PLE-Q4.gguf").write_bytes(b"PLE")
+                (ld / "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata").write_bytes(b"MTP")
+
+            ns["_snapshot_download_with_progress"] = _fake_snap_b
+
+            popen_calls = []
+
+            class _SetupProc:
+                pid = 51515
+                returncode = 0
+
+                def poll(self):
+                    return 0
+
+            class _ServeProc:
+                pid = 62626
+
+                def poll(self):
+                    return None
+
+            class _FakeResp:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            def _fake_popen(cmd, **kw):
+                env = dict(kw.get("env") or {})
+                popen_calls.append((list(cmd), env))
+                if any("setup.py" in str(x) for x in cmd):
+                    shome = Path(env["STRATA_INSTALL_DIR"])
+                    shome.mkdir(parents=True, exist_ok=True)
+                    (shome / "strata-qwen4-35b-a3b-compact.json").write_text(
+                        json.dumps(
+                            {
+                                "exe": "component:strata-q4-lite/strata-q4-lite",
+                                "tokenizer": str(td_path / "tok"),
+                                "args": ["--model", "Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "Qwen4-35B-A3B-PLE-Q4.gguf"],
+                                "model_name": "qwen4-35b-a3b",
+                                "qwen4_mtp": str(td_path / "strata_data/models/qwen4-35b-a3b/Qwen4-35B-A3B-MTP.strata"),
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    return _SetupProc()
+                return _ServeProc()
+
+            from unittest import mock as _mock
+            with _mock.patch.object(ns["subprocess"], "Popen", side_effect=_fake_popen), \
+                 _mock.patch.object(ns["urllib"].request, "urlopen", return_value=_FakeResp()):
+                rc = ns["_run_strata_pro_beta"](
+                    stats={"gpu_name": "Tesla T4", "vram_total_mb": 15360, "vram_used_mb": 0, "ram_total_gb": 12.7, "ram_used_gb": 1.2, "driver_version": "580.82.07"},
+                    model_repo="unsloth/Qwen4-35B-A3B-GGUF",
+                    quant="UD-IQ2_XXS",
+                    download_patterns=["UD-IQ2_XXS/*"],
+                    repo_model_dir=str(td_path / "unsloth"),
+                    ctx_size=16384,
+                    port=8081,
+                    api_key="k",
+                    enable_tunnel=False,
+                    model_alias="qwen4-35b-a3b",
+                    kv_cache_type="q4_0",
+                    enable_vision=False,
+                    mtp_draft_max=3,
+                    strata_format="native_strata",
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(dl_calls[0][0], "strata-engine/Qwen4-35B-A3B-Strata")
+            self.assertIn("Qwen4-35B-A3B-Compact.strata", dl_calls[0][1])
+            self.assertIn("Qwen4-35B-A3B-PLE-Q4.gguf", dl_calls[0][1])
+            # 确认 MTP 远端文件名已映射为 setup.py 期望的 Qwen4-35B-A3B-MTP.strata
+            mtp_local = td_path / "strata_data" / "models" / "qwen4-35b-a3b" / "Qwen4-35B-A3B-MTP.strata"
+            self.assertTrue(mtp_local.exists())
+            setup_cmd = popen_calls[0][0]
+            self.assertIn("Compact", setup_cmd)
+            self.assertIn("--ple", setup_cmd)
+            self.assertIn("q4", setup_cmd)
+            ready_ev = [ex for st, _, ex in events if st == "ready"]
+            self.assertTrue(ready_ev)
+            self.assertEqual(ready_ev[-1].get("strata_mode"), "native_strata")
+            self.assertEqual(ready_ev[-1].get("strata_build"), "Compact")
+
+    def test_06_worker_strata_any_stage_failure_lossless_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sc_dir = td_path / "sc117" / "UD-IQ2_XS"
+            sc_dir.mkdir(parents=True)
+            s1 = sc_dir / "Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00001-of-00002.gguf"
+            s2 = sc_dir / "Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00002-of-00002.gguf"
+            s1.write_bytes(b"A" * 4096)
+            s2.write_bytes(b"B" * 4096)
+
+            ns = self._load_worker_ns({"engine": "strata", "model_family": "qwen4", "strata_format": "gguf"}, td)
+            events = []
+            ns["write_status"] = lambda stage, msg, **extra: events.append((stage, msg, extra))
+            ns["_locate_strata_bin"] = lambda: "/usr/local/bin/strata"
+            ns["_locate_strata_bundle"] = lambda _b: (td, sys.executable, str(td_path / "setup.py"))
+            (td_path / "setup.py").write_text("# setup\n", encoding="utf-8")
+            ns["_ensure_hf_transfer_deps"] = lambda: None
+            ns["_snapshot_download_with_progress"] = lambda *a, **kw: None
+
+            from unittest import mock as _mock
+            # 1) 磁盘空间不足 -> 原地回退 llama.cpp，保留已下载 GGUF
+            low_disk = _mock.MagicMock(free=1 * (1024 ** 3))
+            with _mock.patch.object(ns["shutil"], "disk_usage", return_value=low_disk):
+                rc1 = ns["_run_strata_pro_beta"](
+                    stats={"gpu_name": "Tesla T4", "vram_total_mb": 15360, "vram_used_mb": 0, "ram_total_gb": 12.7, "ram_used_gb": 1.2, "driver_version": "580.82.07"},
+                    model_repo="SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                    quant="UD-IQ2_XS",
+                    download_patterns=["UD-IQ2_XS/*"],
+                    repo_model_dir=str(td_path / "sc117"),
+                    ctx_size=16384,
+                    port=8081,
+                    api_key="k",
+                    enable_tunnel=False,
+                    model_alias="qwen4-35b-a3b-sc117",
+                    kv_cache_type="q4_0",
+                    strata_format="gguf",
+                )
+            self.assertIsNone(rc1)
+            self.assertTrue(s1.is_file())
+            self.assertTrue(any(ex.get("engine") == "llama.cpp" and "磁盘" in m for _, m, ex in events))
+
+            # 2) setup.py 退出码非 0 -> 不抛异常，清理临时目录，原地回退 llama.cpp
+            events.clear()
+            prep_dir = td_path / "strata_data" / "models" / "qwen4-35b-a3b" / "prepared"
+            prep_dir.mkdir(parents=True)
+            (prep_dir / "junk.tmp").write_bytes(b"123")
+
+            class _FailProc:
+                pid = 777
+                returncode = 2
+
+                def poll(self):
+                    return 2
+
+            ok_disk = _mock.MagicMock(free=60 * (1024 ** 3))
+            with _mock.patch.object(ns["shutil"], "disk_usage", return_value=ok_disk), \
+                 _mock.patch.object(ns["subprocess"], "Popen", return_value=_FailProc()):
+                rc2 = ns["_run_strata_pro_beta"](
+                    stats={"gpu_name": "Tesla T4", "vram_total_mb": 15360, "vram_used_mb": 0, "ram_total_gb": 12.7, "ram_used_gb": 1.2, "driver_version": "580.82.07"},
+                    model_repo="SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                    quant="UD-IQ2_XS",
+                    download_patterns=["UD-IQ2_XS/*"],
+                    repo_model_dir=str(td_path / "sc117"),
+                    ctx_size=16384,
+                    port=8081,
+                    api_key="k",
+                    enable_tunnel=False,
+                    model_alias="qwen4-35b-a3b-sc117",
+                    kv_cache_type="q4_0",
+                    strata_format="gguf",
+                )
+            self.assertIsNone(rc2)
+            self.assertFalse(prep_dir.exists())
+            self.assertTrue(s1.is_file())
+            self.assertTrue(any(ex.get("engine") == "llama.cpp" and ex.get("strata_fallback_warning") for _, _, ex in events))
+
+    def test_07_account_pool_fail_fast_on_deterministic_error(self):
+        from core.runtime_manager import _is_deterministic_remote_error
+        import threading
+
+        self.assertTrue(_is_deterministic_remote_error("Strata (Beta) 进程提前退出 (code=2): strata: run config needs an args array of strings"))
+        self.assertTrue(_is_deterministic_remote_error("name 'download_hf_with_progress' is not defined"))
+        self.assertTrue(_is_deterministic_remote_error("未找到匹配的 GGUF 权重文件 (quant=UD-IQ2_XS)"))
+        self.assertFalse(_is_deterministic_remote_error("Connection was lost."))
+        self.assertFalse(_is_deterministic_remote_error("DEPLOY_TIMEOUT"))
+        self.assertFalse(_is_deterministic_remote_error("NO_GPU"))
+
+        class _PoolAdapter(FakeAdapter):
+            def __init__(self, remote_err: str):
+                super().__init__()
+                self.remote_err = remote_err
+                self.created_accounts: List[str] = []
+
+            def create_runtime(self, *, account: str, session_name: str, gpu: str, high_mem: bool, auto_failover: bool = False):
+                self.created_accounts.append(account)
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any):
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, session_name: Optional[str] = None, **kwargs: Any):
+                return {"stdout": "WORKER_PID=999\n"}
+
+        # 确定性报错：池内 3 个 Free 号，第 1 个失败后立刻熔断，不再连烧第 2、3 个号
+        with tempfile.TemporaryDirectory() as td:
+            adp = _PoolAdapter("strata: run config needs an args array of strings (code=2)")
+            mgr = RuntimeManager(
+                adapter=adp,
+                data_dir=Path(td),
+                cfg={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 5.0},
+            )
+            plan = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free-1", "free-2"],
+                    "model_repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                    "quant": "UD-IQ2_XS",
+                    "engine": "strata",
+                },
+                accounts=[
+                    {"account": "free-1", "tier": "free"},
+                    {"account": "free-2", "tier": "free"},
+                ],
+            )
+            mgr._poll_remote_status_once = lambda *a, **kw: {
+                "stage": "failed",
+                "error": "Strata (Beta) 进程提前退出 (code=2): strata: run config needs an args array of strings",
+                "message": "部署失败",
+            }
+            mgr._deploy_worker_loop(plan, "sec", deploy_gen=0, cancel_ev=threading.Event())
+            self.assertEqual(adp.created_accounts, ["free-1"])
+
+        # 基础设施报错（如 NO_GPU）：仍正常切换下一个 Free 账号重试
+        with tempfile.TemporaryDirectory() as td:
+            adp2 = _PoolAdapter("NO_GPU")
+            mgr2 = RuntimeManager(
+                adapter=adp2,
+                data_dir=Path(td),
+                cfg={"deploy_poll_interval_sec": 0.05, "deploy_timeout_sec": 5.0},
+            )
+            plan2 = mgr2.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free-1", "free-2"],
+                    "model_repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                    "quant": "UD-IQ2_XS",
+                    "engine": "llama.cpp",
+                },
+                accounts=[
+                    {"account": "free-1", "tier": "free"},
+                    {"account": "free-2", "tier": "free"},
+                ],
+            )
+            mgr2._poll_remote_status_once = lambda *a, **kw: {
+                "stage": "failed",
+                "error": "NO_GPU",
+                "message": "未检测到 NVIDIA GPU",
+            }
+            mgr2._deploy_worker_loop(plan2, "sec", deploy_gen=0, cancel_ev=threading.Event())
+            self.assertEqual(adp2.created_accounts, ["free-1", "free-2"])
+
+
+class StrataLiveT4FixesV014Tests(unittest.TestCase):
+    """v0.1.4 实机 T4 回归：--parallel 槽位锁定 / api_key 同步 / Xet 高速下载 / 本地断连告警 / 退出日志。"""
+
+    def _load_worker_ns(self, cfg: Dict[str, Any], work_dir: str) -> Dict[str, Any]:
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script(cfg)
+        ns: Dict[str, Any] = {"__name__": "__test_strata_live_v014__"}
+        exec(compile(script, "<remote_worker_live_v014>", "exec"), ns)
+        ns["WORK_DIR"] = work_dir
+        return ns
+
+    def _write_cfg(self, home: Path, extra: Dict[str, Any]) -> Path:
+        home.mkdir(parents=True, exist_ok=True)
+        cfg = {
+            "exe": "component:strata-q4-lite/strata-q4-lite",
+            "args": ["--model", "/m/Compact.strata", "--max-ctx", "16384", "--kv", "q4_0"],
+            "tokenizer": "/m/tokenizer",
+            "model_name": "qwen4-35b-a3b-compact",
+        }
+        cfg.update(extra)
+        p = home / "strata-qwen4-35b-a3b-compact.json"
+        p.write_text(json.dumps(cfg), encoding="utf-8")
+        return p
+
+    def test_01_run_config_locks_parallel_slots_and_syncs_current_api_key(self):
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata"}, td)
+            home = Path(td) / "strata_home"
+            # 复用节点：上一轮 setup.py 写入的旧 key 必须被本轮会话密钥覆盖，否则中继 401
+            self._write_cfg(home, {"api_key": "stale-old-key", "parallel": 12})
+            path, cfg = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b", "fresh-key", prefer_substr="compact", n_parallel=1
+            )
+            self.assertTrue(path)
+            self.assertEqual(cfg["parallel"], 1)
+            self.assertEqual(cfg["api_key"], "fresh-key")
+            on_disk = json.loads(Path(path).read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["parallel"], 1)
+            self.assertEqual(on_disk["api_key"], "fresh-key")
+            self.assertIn("qwen4-35b-a3b", on_disk["aliases"])
+
+            # 非法槽位数夹紧到 1..4
+            _, cfg2 = ns["_locate_and_patch_strata_run_config"](str(home), "qwen4-35b-a3b", "k", n_parallel=0)
+            self.assertEqual(cfg2["parallel"], 1)
+            _, cfg3 = ns["_locate_and_patch_strata_run_config"](str(home), "qwen4-35b-a3b", "k", n_parallel=99)
+            self.assertEqual(cfg3["parallel"], 4)
+
+    def test_02_serve_cmd_passes_parallel_and_xet_high_performance_enabled(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script({"engine": "strata"})
+        self.assertIn('"--parallel", str(strata_np)', script)
+        self.assertIn('os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"', script)
+
+    def test_03_frontend_alerts_on_local_backend_disconnect_and_freezes_timer(self):
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("_pollFailCount", js_txt)
+        self.assertIn("本地后台服务已断开", js_txt)
+        self.assertIn("if (_localBackendDown) return;", js_txt)
+
+    def test_04_exit_paths_write_reason_to_app_log(self):
+        shell_txt = (TOOL_ROOT / "src" / "core" / "desktop_shell.py").read_text(encoding="utf-8")
+        router_txt = (TOOL_ROOT / "src" / "routers" / "studio_router.py").read_text(encoding="utf-8")
+        self.assertIn('runtime_state["log_fn"] = log_line', shell_txt)
+        self.assertIn("托盘菜单「退出服务」", shell_txt)
+        self.assertIn('runtime_state.get("log_fn")', router_txt)
+        self.assertIn("/api/system/shutdown", router_txt)
+        self.assertIn("收到界面「退出服务」请求", router_txt)
+
+    def test_05_stale_strata_server_port_guard_and_cleanup_patterns(self):
+        import socket as _sock
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script({"engine": "strata"})
+        # 旧 `strata.py serve` 必须能被匹配清理（`strata serve` 匹配不到 `strata.py serve`）
+        self.assertIn("strata(.py)? serve", script)
+        mgr_txt = (TOOL_ROOT / "src" / "core" / "runtime_manager.py").read_text(encoding="utf-8")
+        self.assertIn("strata(.py)? serve", mgr_txt)
+        # llama-server 就绪判定必须确认监听者是自己，防止旧服务 /health 假阳性
+        self.assertIn("proc.pid in owners", script)
+        # 官方 .strata 回退不得宣称「免重下」
+        self.assertIn("GGUF 格式不通用", script)
+
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata"}, td)
+            srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+            try:
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(1)
+                busy_port = srv.getsockname()[1]
+                self.assertTrue(ns["_port_in_use"](busy_port))
+            finally:
+                srv.close()
+            self.assertFalse(ns["_port_in_use"](busy_port))
+            self.assertTrue(ns["_free_listen_port"](busy_port, wait_sec=0.5))
+
+    def test_06_native_strata_cache_kept_on_fallback_when_disk_allows(self):
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata"}, td)
+            data = Path(td) / "strata_data"
+            models = data / "models" / "qwen4-35b-a3b"
+            packs = data / "packs"
+            models.mkdir(parents=True)
+            packs.mkdir(parents=True)
+            (models / "Qwen4-35B-A3B-Compact.strata").write_bytes(b"x")
+            ns["_cleanup_strata_temp"](str(data), "native_strata", keep_min_free_gib=0)
+            self.assertTrue(models.is_dir())
+            self.assertFalse(packs.exists())
+            ns["_cleanup_strata_temp"](str(data), "native_strata", keep_min_free_gib=10 ** 7)
+            self.assertFalse(models.exists())
 
 
 if __name__ == "__main__":

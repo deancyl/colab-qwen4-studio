@@ -22,6 +22,8 @@ import math
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -233,10 +235,10 @@ def _assemble_llama_cmd(
 
 
 def _gpu_ram_stats():
-    stats = {"gpu_name": "", "vram_used_mb": 0, "vram_total_mb": 0, "ram_used_gb": 0.0, "ram_total_gb": 0.0}
+    stats = {"gpu_name": "", "vram_used_mb": 0, "vram_total_mb": 0, "driver_version": "", "ram_used_gb": 0.0, "ram_total_gb": 0.0}
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,driver_version", "--format=csv,noheader,nounits"],
             text=True,
             timeout=5,
         ).strip().splitlines()[0]
@@ -245,6 +247,8 @@ def _gpu_ram_stats():
             stats["gpu_name"] = parts[0]
             stats["vram_used_mb"] = int(float(parts[1]))
             stats["vram_total_mb"] = int(float(parts[2]))
+        if len(parts) >= 4:
+            stats["driver_version"] = parts[3]
     except Exception:
         pass
     try:
@@ -478,6 +482,53 @@ def run_step(cmd):
         raise RuntimeError(f"命令失败 (code={proc.returncode}): {' '.join(cmd)} | {tail}")
 
 
+def _ensure_hf_transfer_deps():
+    try:
+        import huggingface_hub as _hh  # noqa: F401
+        import hf_transfer as _ht  # noqa: F401
+    except Exception:
+        pip_stop = threading.Event()
+        pip_t0 = time.monotonic()
+
+        def _pip_mon():
+            while not pip_stop.wait(4.0):
+                el = int(time.monotonic() - pip_t0)
+                write_status(
+                    "downloading_model",
+                    f"正在安装高速下载依赖 huggingface_hub + hf_transfer（首次约需 15~25 秒，已耗时 {_format_eta(el)}）...",
+                    progress={"phase": "downloading_model", "phase_label": "安装下载组件", "elapsed_sec": el, "overall_percent": 16.0},
+                )
+
+        pt = threading.Thread(target=_pip_mon, daemon=True)
+        pt.start()
+        try:
+            run_step([sys.executable, "-m", "pip", "install", "-q", "-U", "huggingface_hub", "hf_transfer"])
+        finally:
+            pip_stop.set()
+            pt.join(timeout=2.0)
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    # huggingface_hub >= 1.x: hf_transfer deprecated, Xet high-throughput mode replaces it
+    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+
+
+def _parse_driver_version(ver):
+    s = str(ver or "").strip()
+    m = re.match(r"^(\d+)(?:\.(\d+))?", s)
+    if not m:
+        return (0, 0)
+    return (int(m.group(1)), int(m.group(2) or 0))
+
+
+def _select_strata_cuda_mode(driver_version):
+    drv = _parse_driver_version(driver_version)
+    raw = str(driver_version or "").strip() or "未知"
+    if drv >= (580, 65):
+        return ("cuda13", f"节点驱动 {raw} >= 580.65，启用 Strata 默认 CUDA 13 引擎")
+    if drv >= (575, 51):
+        return ("cuda12", f"节点驱动 {raw}（575.51~580.64），自动启用 Strata CUDA 12 兼容引擎 (STRATA_CUDA=12)")
+    return ("fallback", f"当前 Colab 节点驱动版本过旧（{raw} < 575.51），自动回退至 llama.cpp 继续部署")
+
+
 def _locate_strata_bin():
     for cand in (
         shutil.which("strata"),
@@ -488,6 +539,309 @@ def _locate_strata_bin():
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
     return ""
+
+
+def _locate_strata_bundle(strata_bin):
+    real_bin = os.path.realpath(str(strata_bin or "")) if strata_bin else ""
+    candidates = []
+    if real_bin:
+        candidates.append(os.path.dirname(os.path.dirname(real_bin)))
+    candidates.append(os.path.expanduser("~/.local/share/strata/terminal/current"))
+    term_root = ""
+    for cand in candidates:
+        if cand and os.path.isfile(os.path.join(cand, "setup.py")):
+            term_root = cand
+            break
+    if not term_root and candidates:
+        term_root = candidates[0]
+    setup_py = os.path.join(term_root, "setup.py") if term_root else ""
+    bundled_py = ""
+    for py_cand in (
+        os.path.join(term_root, "python", "bin", "python3") if term_root else "",
+        os.path.join(term_root, "python", "bin", "python") if term_root else "",
+        sys.executable,
+    ):
+        if py_cand and os.path.isfile(py_cand):
+            bundled_py = py_cand
+            break
+    return term_root, bundled_py or sys.executable, setup_py
+
+
+def _map_strata_kv(kv_cache_type):
+    kv = str(kv_cache_type or "q4_0").strip().lower()
+    mapping = {
+        "q8_0": "int8",
+        "int8": "int8",
+        "f16": "fp16",
+        "fp16": "fp16",
+        "q4_0": "q4_0",
+        "k8v4": "k8v4",
+    }
+    return mapping.get(kv, "q4_0")
+
+
+def _select_strata_native_build(vram_total_mb, quant):
+    q_low = str(quant or "").strip().lower()
+    if any(tok in q_low for tok in ("iq2", "q2_", "compact")):
+        return "Compact"
+    vram = int(vram_total_mb or 0)
+    if vram >= 32000:
+        return "Ultra"
+    if vram >= 22000:
+        return "Balanced"
+    return "Compact"
+
+
+def _resolve_gguf_shards(repo_model_dir, quant):
+    all_ggufs = []
+    for root_d, _, fnames in os.walk(repo_model_dir):
+        rel_dir = os.path.relpath(root_d, repo_model_dir).replace("\\", "/").lower()
+        if rel_dir == "mtp" or rel_dir.startswith("mtp/") or "/mtp/" in f"/{rel_dir}/":
+            continue
+        for fn in fnames:
+            low = fn.lower()
+            if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith("mtp-"):
+                continue
+            all_ggufs.append(os.path.join(root_d, fn))
+    all_ggufs.sort()
+    q_low = str(quant or "").strip().lower()
+    q_matched = []
+    if q_low:
+        if "/" in q_low:
+            q_dir, q_tail = q_low.rsplit("/", 1)
+            q_tail_pat = re.compile(rf"(?:^|(?<!ud)(?<!ad)(?<!rco)[-_/\.]|/){re.escape(q_tail)}(?:$|[-_/\.])")
+            q_matched = [
+                p for p in all_ggufs
+                if os.path.relpath(p, repo_model_dir).replace("\\", "/").lower().startswith(q_dir + "/")
+                and q_tail_pat.search(os.path.basename(p).lower())
+            ]
+        else:
+            q_matched = [
+                p for p in all_ggufs
+                if q_low in os.path.relpath(p, repo_model_dir).replace("\\", "/").lower().split("/")[:-1]
+            ]
+            if not q_matched:
+                q_pat = re.compile(rf"(?:^|(?<!ud)(?<!ad)(?<!rco)[-_/\.]|/){re.escape(q_low)}(?:$|[-_/\.])")
+                q_matched = [
+                    p for p in all_ggufs
+                    if q_pat.search(os.path.relpath(p, repo_model_dir).replace("\\", "/").lower())
+                ]
+        if not q_matched:
+            q_matched = [p for p in all_ggufs if q_low in p.lower()]
+    pool = q_matched or all_ggufs
+    if not pool:
+        return "", ""
+    first_shards = [p for p in pool if "-00001-of-" in os.path.basename(p).lower()]
+    if first_shards:
+        s1 = first_shards[0]
+        base1 = os.path.basename(s1)
+        idx_tag = base1.lower().find("-00001-of-")
+        prefix = base1[:idx_tag] if idx_tag > 0 else ""
+        dir1 = os.path.dirname(s1)
+        siblings = sorted(
+            p for p in pool
+            if os.path.dirname(p) == dir1
+            and (not prefix or os.path.basename(p).startswith(prefix))
+            and re.search(r"-\d{5}-of-\d{5}\.gguf$", os.path.basename(p), re.I)
+        )
+        s2 = siblings[-1] if len(siblings) >= 2 else s1
+        return s1, s2
+    return pool[0], pool[0]
+
+
+def _build_strata_setup_cmd(
+    *,
+    bundled_py,
+    setup_py,
+    strata_format,
+    model_build,
+    shard1,
+    shard2,
+    custom_label,
+    ctx_size,
+    kv_cache_type,
+    enable_vision,
+    mtp_draft_max,
+    port,
+    api_key,
+    strata_data,
+    cuda_mode,
+):
+    cmd = [
+        bundled_py,
+        setup_py,
+        "--family", "qwen4-35b-a3b",
+        "--model", str(model_build),
+        "--context", str(int(ctx_size)),
+        "--kv", _map_strata_kv(kv_cache_type),
+        "--vision", "yes" if enable_vision else "no",
+        "--mtp", "auto" if int(mtp_draft_max or 0) > 0 else "off",
+        "--host", "127.0.0.1",
+        "--port", str(int(port)),
+        "--data-dir", str(strata_data),
+        "--cuda", "12" if cuda_mode == "cuda12" else "13",
+        "--no-browser",
+        "--yes",
+        "--no-start",
+    ]
+    if api_key:
+        cmd.extend(["--api-key", str(api_key)])
+    if strata_format == "native_strata":
+        cmd.extend(["--ple", "q4"])
+    else:
+        cmd.extend([
+            "--gguf-dir", os.path.dirname(str(shard1)),
+            "--gguf-file", f"shard1={shard1}",
+            "--gguf-file", f"shard2={shard2}",
+        ])
+        if custom_label:
+            cmd.extend(["--custom-label", str(custom_label)])
+    return cmd
+
+
+def _locate_and_patch_strata_run_config(strata_home, model_alias, api_key, prefer_substr="", n_parallel=1):
+    if not os.path.isdir(strata_home):
+        return "", None
+    cands = [
+        p for p in glob.glob(os.path.join(strata_home, "strata-qwen4-35b-a3b-*.json"))
+        if os.path.isfile(p) and not p.endswith(".bak")
+    ]
+    if not cands:
+        return "", None
+    pref = str(prefer_substr or "").strip().lower()
+    cands.sort(
+        key=lambda p: (1 if (pref and pref in os.path.basename(p).lower()) else 0, os.path.getmtime(p)),
+        reverse=True,
+    )
+    for cfg_path in cands:
+        try:
+            with open(cfg_path, "r", encoding="utf-8-sig") as fp:
+                cfg = json.load(fp)
+        except Exception:
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        args = cfg.get("args")
+        if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+            continue
+        if not isinstance(cfg.get("exe"), str) or not cfg.get("exe"):
+            continue
+        if not isinstance(cfg.get("tokenizer"), str) or not cfg.get("tokenizer"):
+            continue
+        alias_clean = str(model_alias or "").strip()
+        if alias_clean and alias_clean != str(cfg.get("model_name") or "").strip():
+            cur_aliases = cfg.get("aliases")
+            if isinstance(cur_aliases, str):
+                alias_list = [x.strip() for x in cur_aliases.split(",") if x.strip()]
+            elif isinstance(cur_aliases, list):
+                alias_list = [str(x).strip() for x in cur_aliases if str(x).strip()]
+            else:
+                alias_list = []
+            if alias_clean not in alias_list:
+                alias_list.append(alias_clean)
+            cfg["aliases"] = alias_list
+        if api_key:
+            # always sync the current session secret (a reused node keeps the previous run's key -> relay 401)
+            cfg["api_key"] = str(api_key)
+        # lock engine slots: without it Strata auto-picks --parallel 12 on T4, reserving ~4.5 GiB VRAM
+        # for MTP slots and spilling ~31% of experts into pinned RAM
+        try:
+            np_val = int(n_parallel or 1)
+        except (TypeError, ValueError):
+            np_val = 1
+        cfg["parallel"] = max(1, min(np_val, 4))
+        tmp_p = cfg_path + ".tmp"
+        with open(tmp_p, "w", encoding="utf-8") as wf:
+            json.dump(cfg, wf, ensure_ascii=False, indent=2)
+        os.replace(tmp_p, cfg_path)
+        return cfg_path, cfg
+    return "", None
+
+
+def _port_in_use(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        return s.connect_ex(("127.0.0.1", int(port))) == 0
+    except Exception:
+        return False
+    finally:
+        s.close()
+
+
+def _listen_pids(port):
+    pids = set()
+    try:
+        out = subprocess.run(
+            ["ss", "-ltnpH", f"sport = :{int(port)}"],
+            capture_output=True, timeout=5,
+        ).stdout.decode("utf-8", errors="replace")
+    except Exception:
+        return pids
+    for m in re.finditer(r"pid=(\d+)", out):
+        pids.add(int(m.group(1)))
+    return pids
+
+
+def _kill_stale_strata():
+    if os.name == "nt":
+        return
+    # NOTE: the server runs as `python3.12 .../strata.py serve`, so a plain `strata serve` pattern never matches
+    for pat in (["pkill", "-f", "strata(.py)? serve"], ["pkill", "-x", "strata-q4-lite"]):
+        try:
+            subprocess.run(pat, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=5)
+        except Exception:
+            pass
+
+
+def _free_listen_port(port, wait_sec=8.0):
+    """Free our serving port from stale listeners (old Strata/llama-server of a reused node)."""
+    if not _port_in_use(port):
+        return True
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in _listen_pids(port):
+            if pid == os.getpid():
+                continue
+            try:
+                os.kill(pid, sig)
+            except Exception:
+                pass
+        deadline = time.time() + max(0.2, float(wait_sec) / 2.0)
+        while time.time() < deadline:
+            if not _port_in_use(port):
+                return True
+            time.sleep(0.25)
+    return not _port_in_use(port)
+
+
+def _disk_free_gib(path):
+    probe = path
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        return shutil.disk_usage(probe or "/").free / (1024 ** 3)
+    except Exception:
+        return 0.0
+
+
+def _cleanup_strata_temp(strata_data, strata_format, keep_min_free_gib=30.0):
+    _kill_stale_strata()
+    targets = [os.path.join(strata_data, "packs")]
+    if strata_format == "native_strata":
+        # keep the ~23 GB official .strata cache for the next Strata attempt when the disk still fits the GGUF fallback
+        if _disk_free_gib(strata_data) < float(keep_min_free_gib):
+            targets.append(os.path.join(strata_data, "models", "qwen4-35b-a3b"))
+    else:
+        targets.append(os.path.join(strata_data, "models", "qwen4-35b-a3b", "prepared"))
+    for tp in targets:
+        try:
+            if os.path.isdir(tp):
+                shutil.rmtree(tp, ignore_errors=True)
+        except Exception:
+            pass
 
 
 def _run_strata_pro_beta(
@@ -503,203 +857,425 @@ def _run_strata_pro_beta(
     enable_tunnel,
     model_alias,
     kv_cache_type,
+    enable_vision=False,
+    mtp_draft_max=3,
+    strata_format="auto",
+    fallback_note_out=None,
 ):
-    strata_bin = _locate_strata_bin()
-    cached = bool(strata_bin)
-    write_status(
-        "downloading_engine",
-        (
-            "复用节点缓存的 Strata (Beta) 推理引擎..."
-            if cached
-            else "正在通过官方 install.sh 安装 Strata (Beta) 推理引擎（首次约 1~3 分钟）..."
-        ),
-        progress={
-            "phase": "downloading_engine",
-            "phase_label": "准备 Strata (Beta)",
-            "percent": 100.0 if cached else 10.0,
-            "overall_percent": 15.0 if cached else 8.0,
-        },
-    )
-    if not strata_bin:
-        inst_script = f"{WORK_DIR}/strata_install.sh"
-        downloaded = False
-        for url in (
-            "https://github.com/Niko1221/Strata/raw/main/install.sh",
-            "https://github.com/Niko1221/Strata/releases/latest/download/install.sh",
-        ):
-            dl = subprocess.run(
-                ["curl", "-fsSL", "--connect-timeout", "15", "--max-time", "120", url, "-o", inst_script],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-            )
-            if dl.returncode == 0 and os.path.isfile(inst_script) and os.path.getsize(inst_script) > 0:
-                downloaded = True
-                break
-        if not downloaded:
-            raise RuntimeError("无法下载 Niko1221/Strata 官方 install.sh，请检查节点网络或切换回 llama.cpp")
-        run_step(["bash", inst_script])
-        strata_bin = _locate_strata_bin()
-        if not strata_bin:
-            raise RuntimeError("Strata 官方 install.sh 执行完成但未找到可执行 strata 二进制，请切换回 llama.cpp")
+    strata_home = os.path.join(WORK_DIR, "strata_home")
+    strata_data = os.path.join(WORK_DIR, "strata_data")
+    strata_setup_log = os.path.join(WORK_DIR, "strata_setup.log")
+    eff_format = str(strata_format or "auto").strip().lower()
+    if eff_format not in {"native_strata", "gguf"}:
+        eff_format = (
+            "native_strata"
+            if str(model_repo or "").strip().lower() == "unsloth/qwen4-35b-a3b-gguf"
+            else "gguf"
+        )
 
-    write_status(
-        "downloading_model",
-        f"正在为 Strata (Beta) 拉取模型 {model_repo} ({quant})...",
-        progress={"phase": "downloading_model", "phase_label": "下载模型权重", "percent": 5.0, "overall_percent": 24.0},
-    )
-    download_hf_with_progress(
-        repo_id=model_repo,
-        allow_patterns=download_patterns,
-        local_dir=repo_model_dir,
-        label=f"{model_repo} ({quant})",
-        base_overall=22.0,
-        span_overall=48.0,
-    )
+    def _fallback(reason_text, cleanup=True):
+        if cleanup:
+            _cleanup_strata_temp(strata_data, eff_format)
+        reuse_note = (
+            "官方 .strata 与 GGUF 格式不通用，需下载对应 GGUF"
+            if eff_format == "native_strata"
+            else "免重下已缓存模型"
+        )
+        warn_msg = f"Strata (Beta) 未能完成启动（{reason_text}），已在当前节点自动回退至 llama.cpp 继续部署（{reuse_note}）"
+        if isinstance(fallback_note_out, list):
+            fallback_note_out.append(warn_msg)
+        write_status(
+            "downloading_engine",
+            f"⚠️ {warn_msg}",
+            engine="llama.cpp",
+            strata_fallback_warning=warn_msg,
+            progress={
+                "phase": "downloading_engine",
+                "phase_label": "Strata 自动回退 llama.cpp",
+                "percent": 12.0,
+                "overall_percent": 10.0,
+            },
+        )
+        return None
 
-    gguf_files = sorted(
-        glob.glob(f"{repo_model_dir}/**/*.gguf", recursive=True),
-        key=lambda p: os.path.getsize(p),
-        reverse=True,
-    )
-    model_target = gguf_files[0] if gguf_files else repo_model_dir
+    cuda_mode, cuda_note = _select_strata_cuda_mode(stats.get("driver_version"))
+    if cuda_mode == "fallback":
+        return _fallback(cuda_note, cleanup=False)
 
-    env = os.environ.copy()
-    if "T4" in str(stats.get("gpu_name") or "").upper():
-        env["STRATA_SM75_PERF"] = "1"
-    if api_key:
-        env["STRATA_API_KEY"] = api_key
-
-    help_txt = ""
     try:
-        hp = subprocess.run(
-            [strata_bin, "serve", "--help"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            timeout=10,
+        os.makedirs(strata_home, exist_ok=True)
+        os.makedirs(strata_data, exist_ok=True)
+
+        strata_bin = _locate_strata_bin()
+        cached = bool(strata_bin)
+        write_status(
+            "downloading_engine",
+            (
+                f"复用节点缓存的 Strata (Beta) Terminal（{cuda_note}）..."
+                if cached
+                else f"正在通过官方 install.sh 安装 Strata (Beta) Terminal（{cuda_note} · 首次约 30~60 秒）..."
+            ),
+            engine="strata",
+            progress={
+                "phase": "downloading_engine",
+                "phase_label": "准备 Strata (Beta)",
+                "percent": 100.0 if cached else 10.0,
+                "overall_percent": 12.0 if cached else 6.0,
+            },
         )
-        help_txt = hp.stdout or ""
-    except Exception:
-        help_txt = ""
-
-    profile_path = f"{WORK_DIR}/strata_profile.json"
-    profile_payload = {
-        "schema_version": 1,
-        "profile_name": "qwen4-studio",
-        "host": "127.0.0.1",
-        "port": int(port),
-        "model": model_target,
-        "ctx_size": int(ctx_size),
-    }
-    with open(profile_path, "w", encoding="utf-8") as pf:
-        json.dump(profile_payload, pf, ensure_ascii=False, indent=2)
-
-    if "--profile" in help_txt or ("--model" not in help_txt):
-        cmd = [strata_bin, "serve", "--profile", profile_path, "--port", str(port)]
-    else:
-        cmd = [strata_bin, "serve", "--model", model_target, "--port", str(port)]
-        if "--host" in help_txt:
-            cmd.extend(["--host", "127.0.0.1"])
-        if ctx_size > 0 and "--ctx-size" in help_txt:
-            cmd.extend(["--ctx-size", str(ctx_size)])
-
-    write_status(
-        "loading_model",
-        f"正在启动 Strata (Beta) 服务（{model_alias} · ctx={ctx_size} · KV={kv_cache_type}）...",
-        progress={"phase": "loading_model", "phase_label": "加载 Strata 引擎", "percent": 20.0, "overall_percent": 75.0},
-    )
-    with open(STRATA_LOG, "w", encoding="utf-8") as slog_fp:
-        strata_proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=slog_fp,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-
-    ready_ok = False
-    t_wait0 = time.monotonic()
-    while time.monotonic() - t_wait0 < 360.0:
-        if strata_proc.poll() is not None:
-            tail = ""
-            try:
-                with open(STRATA_LOG, "r", encoding="utf-8", errors="replace") as sf:
-                    tail = sf.read()[-1000:]
-            except Exception:
-                pass
-            raise RuntimeError(f"Strata (Beta) 进程提前退出 (code={strata_proc.returncode}): {tail}")
-        try:
-            req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models", method="GET")
-            if api_key:
-                req.add_header("Authorization", f"Bearer {api_key}")
-            with urllib.request.urlopen(req, timeout=2.5) as resp:
-                if 200 <= int(getattr(resp, "status", 0) or 0) < 300:
-                    ready_ok = True
-                    break
-        except Exception:
-            pass
-        time.sleep(2.0)
-
-    if not ready_ok:
-        strata_proc.terminate()
-        raise RuntimeError("Strata (Beta) 服务在 360s 内未就绪，请检查 strata.log")
-
-    tunnel_url = ""
-    tunnel_pid = None
-    tunnel_warn = ""
-    if enable_tunnel:
-        cf_bin = f"{WORK_DIR}/cloudflared"
-        try:
-            if not os.path.isfile(cf_bin) or os.path.getsize(cf_bin) == 0:
-                run_step(["wget", "-q", "-O", cf_bin, "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"])
-                os.chmod(cf_bin, 0o755)
-            pat = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
-            with open(TUNNEL_LOG, "w", encoding="utf-8") as tlog_fp:
-                tproc = subprocess.Popen(
-                    [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate", "--protocol", "http2"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=tlog_fp,
+        if not strata_bin:
+            inst_script = os.path.join(WORK_DIR, "strata_install.sh")
+            downloaded = False
+            for url in (
+                "https://github.com/Niko1221/Strata/releases/latest/download/install.sh",
+                "https://github.com/Niko1221/Strata/raw/main/install.sh",
+            ):
+                dl = subprocess.run(
+                    ["curl", "-fsSL", "--connect-timeout", "15", "--max-time", "120", url, "-o", inst_script],
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
-                    start_new_session=True,
+                    text=True,
+                    errors="replace",
                 )
-            tunnel_pid = tproc.pid
-            for _ in range(18):
-                if tproc.poll() is not None:
+                if dl.returncode == 0 and os.path.isfile(inst_script) and os.path.getsize(inst_script) > 0:
+                    downloaded = True
                     break
+            if not downloaded:
+                return _fallback("无法下载 Niko1221/Strata 官方 install.sh", cleanup=False)
+            run_step(["bash", inst_script])
+            strata_bin = _locate_strata_bin()
+            if not strata_bin:
+                return _fallback("Strata 官方 install.sh 执行完成但未找到可执行 strata", cleanup=False)
+
+        _term_root, bundled_py, setup_py = _locate_strata_bundle(strata_bin)
+        if not setup_py or not os.path.isfile(setup_py):
+            return _fallback("Strata Terminal 目录缺少 setup.py，无法装配 Qwen4 运行配置", cleanup=False)
+
+        _ensure_hf_transfer_deps()
+
+        env = os.environ.copy()
+        env["STRATA_CONTROL_INSTALL"] = "1"
+        env["STRATA_INSTALL_DIR"] = strata_home
+        env["STRATA_CUDA"] = "12" if cuda_mode == "cuda12" else "13"
+        gpu_up = str(stats.get("gpu_name") or "").upper()
+        if any(tok in gpu_up for tok in ("T4", "RTX 20", "QUADRO RTX")):
+            env["STRATA_SM75_PERF"] = "1"
+        if bool(CFG.get("strata_bf16_tc", False)):
+            env["STRATA_BF16_TC"] = "1"
+        if api_key:
+            env["STRATA_API_KEY"] = api_key
+
+        shard1 = ""
+        shard2 = ""
+        custom_label = ""
+        strata_build = ""
+
+        if eff_format == "native_strata":
+            strata_build = _select_strata_native_build(stats.get("vram_total_mb"), quant)
+            native_dir = os.path.join(strata_data, "models", "qwen4-35b-a3b")
+            os.makedirs(native_dir, exist_ok=True)
+            native_patterns = [
+                f"Qwen4-35B-A3B-{strata_build}.strata",
+                "Qwen4-35B-A3B-PLE-Q4.gguf",
+                "tokenizer/*",
+            ]
+            if int(mtp_draft_max or 0) > 0:
+                native_patterns.append("Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata")
+            if enable_vision:
+                native_patterns.append("Qwen4-35B-A3B-Vision.strata")
+
+            write_status(
+                "downloading_model",
+                f"正在拉取 Strata 官方原生权重 Qwen4-35B-A3B-{strata_build}.strata + PLE-Q4（免转换 · 对 12.7GB 内存友好）...",
+                engine="strata",
+                progress={"phase": "downloading_model", "phase_label": f"下载原生 .strata ({strata_build})", "percent": 2.0, "overall_percent": 16.0},
+            )
+            _snapshot_download_with_progress(
+                repo_id="strata-engine/Qwen4-35B-A3B-Strata",
+                allow_patterns=native_patterns,
+                local_dir=native_dir,
+                label=f"Qwen4-35B-A3B-{strata_build}.strata + PLE-Q4",
+                overall_start=16.0,
+                overall_end=58.0,
+            )
+            mtp_remote_fp = os.path.join(native_dir, "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata")
+            mtp_local_fp = os.path.join(native_dir, "Qwen4-35B-A3B-MTP.strata")
+            if os.path.isfile(mtp_remote_fp) and not os.path.isfile(mtp_local_fp):
                 try:
-                    txt = open(TUNNEL_LOG, "r", encoding="utf-8", errors="replace").read()
-                    m = pat.search(txt)
-                    if m:
-                        tunnel_url = m.group(0)
-                        break
+                    os.replace(mtp_remote_fp, mtp_local_fp)
+                except OSError:
+                    shutil.copy2(mtp_remote_fp, mtp_local_fp)
+            model_build = strata_build
+            prefer_substr = strata_build.lower()
+        else:
+            strata_build = "GGUF"
+            write_status(
+                "downloading_model",
+                f"正在为 Strata (Beta · GGUF 路径) 拉取模型 {model_repo} ({quant})...",
+                engine="strata",
+                progress={"phase": "downloading_model", "phase_label": "下载模型权重", "percent": 2.0, "overall_percent": 16.0},
+            )
+            _snapshot_download_with_progress(
+                repo_id=model_repo,
+                allow_patterns=download_patterns,
+                ignore_patterns=["MTP/*", "mtp_patch/*", "*LoRA*", "*lora*"],
+                local_dir=repo_model_dir,
+                label=f"{model_repo} ({quant})",
+                overall_start=16.0,
+                overall_end=54.0,
+            )
+            shard1, shard2 = _resolve_gguf_shards(repo_model_dir, quant)
+            if not shard1 or not os.path.isfile(shard1):
+                return _fallback(f"未在 {repo_model_dir} 找到匹配的 GGUF 分片 (quant={quant})", cleanup=True)
+
+            # 预处理需额外写入 trunk40.gguf (~shard1 大小) + iq_pack (~1.8GB) + mtp-rt (~0.6GB)
+            try:
+                shard1_bytes = os.path.getsize(shard1)
+                need_bytes = shard1_bytes + 4 * (1024 ** 3)
+                free_bytes = shutil.disk_usage(WORK_DIR).free
+            except Exception:
+                need_bytes = 0
+                free_bytes = 1
+            if need_bytes > 0 and free_bytes < need_bytes:
+                return _fallback(
+                    f"节点剩余磁盘空间不足以执行 Strata GGUF 切片预处理（剩余 {free_bytes / (1024**3):.1f} GB，需约 {need_bytes / (1024**3):.1f} GB）",
+                    cleanup=True,
+                )
+            model_build = "GSQ-RCO-IQ2_S"
+            custom_label = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(model_alias or "qwen4-custom")).strip("-").lower()[:40] or "qwen4-custom"
+            prefer_substr = "custom-"
+
+        setup_cmd = _build_strata_setup_cmd(
+            bundled_py=bundled_py,
+            setup_py=setup_py,
+            strata_format=eff_format,
+            model_build=model_build,
+            shard1=shard1,
+            shard2=shard2,
+            custom_label=custom_label,
+            ctx_size=ctx_size,
+            kv_cache_type=kv_cache_type,
+            enable_vision=enable_vision,
+            mtp_draft_max=mtp_draft_max,
+            port=port,
+            api_key=api_key,
+            strata_data=strata_data,
+            cuda_mode=cuda_mode,
+        )
+
+        prep_desc = (
+            f"正在装配 Strata 原生引擎与配置（{strata_build} · {cuda_mode.upper()} · 拉取签名 CUDA 引擎）..."
+            if eff_format == "native_strata"
+            else f"正在执行 Strata GGUF 装配（拉取签名 CUDA 引擎 + 切分 40 层主干 + 构建专家包 + 提取内置 MTP · 约 1~3 分钟）..."
+        )
+        write_status(
+            "downloading_engine",
+            prep_desc,
+            engine="strata",
+            progress={"phase": "downloading_engine", "phase_label": "装配 Strata 引擎与权重", "percent": 15.0, "overall_percent": 60.0},
+        )
+        with open(strata_setup_log, "w", encoding="utf-8") as sfp:
+            setup_proc = subprocess.Popen(
+                setup_cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=sfp,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+        t_setup0 = time.monotonic()
+        last_setup_push = 0.0
+        setup_rc = None
+        while time.monotonic() - t_setup0 < 900.0:
+            setup_rc = setup_proc.poll()
+            if setup_rc is not None:
+                break
+            now_m = time.monotonic()
+            if now_m - last_setup_push >= 5.0:
+                last_setup_push = now_m
+                el_s = int(now_m - t_setup0)
+                tail_ln = ""
+                try:
+                    with open(strata_setup_log, "r", encoding="utf-8", errors="replace") as rf:
+                        lines = [ln.strip() for ln in rf.read()[-2000:].splitlines() if ln.strip()]
+                        if lines:
+                            tail_ln = lines[-1][:140]
                 except Exception:
                     pass
-                time.sleep(1.0)
-        except Exception as cf_exc:
-            tunnel_warn = str(cf_exc)
+                hint = f" · {tail_ln}" if tail_ln else ""
+                ov_pct = min(74.0, 60.0 + (el_s / 180.0) * 14.0)
+                write_status(
+                    "downloading_engine",
+                    f"Strata 引擎装配中（{strata_build} · 已耗时 {_format_eta(el_s)}）{hint}",
+                    engine="strata",
+                    progress={"phase": "downloading_engine", "phase_label": "装配 Strata 引擎", "percent": round(min(95.0, 15.0 + el_s * 0.5), 1), "overall_percent": round(ov_pct, 1)},
+                )
+            time.sleep(1.0)
 
-    transport = "tunnel" if tunnel_url else "kernel_relay"
-    write_status(
-        "ready",
-        f"{model_alias} [Strata Beta] 推理服务已就绪",
-        engine="strata",
-        llama_pid=strata_proc.pid,
-        strata_pid=strata_proc.pid,
-        tunnel_pid=tunnel_pid,
-        tunnel_url=tunnel_url,
-        transport=transport,
-        tunnel_warning=tunnel_warn,
-        ctx_size=ctx_size,
-        mtp_enabled=False,
-        mtp_mode="off",
-        n_parallel=1,
-        progress={"phase": "ready", "phase_label": "服务就绪", "percent": 100.0, "overall_percent": 100.0},
-    )
-    return 0
+        if setup_rc is None:
+            try:
+                setup_proc.terminate()
+            except Exception:
+                pass
+            return _fallback("Strata setup.py 装配超时 (>900s)", cleanup=True)
+        if setup_rc != 0:
+            tail = ""
+            try:
+                with open(strata_setup_log, "r", encoding="utf-8", errors="replace") as rf:
+                    lines = [ln.strip() for ln in rf.read()[-1500:].splitlines() if ln.strip()]
+                    tail = " | ".join(lines[-3:])[-400:]
+            except Exception:
+                pass
+            return _fallback(f"Strata setup.py 装配退出 (code={setup_rc}): {tail or '请检查 strata_setup.log'}", cleanup=True)
+
+        try:
+            strata_np = max(1, min(int(CFG.get("n_parallel") or 1), 4))
+        except (TypeError, ValueError):
+            strata_np = 1
+        run_cfg_path, run_cfg = _locate_and_patch_strata_run_config(
+            strata_home, model_alias, api_key, prefer_substr=prefer_substr, n_parallel=strata_np
+        )
+        if not run_cfg_path or not isinstance(run_cfg, dict):
+            return _fallback("Strata 装配完成但未生成合法运行配置 (缺少 exe/tokenizer/args)", cleanup=True)
+
+        serve_cmd = [
+            strata_bin, "serve", "--profile", run_cfg_path, "--port", str(port),
+            "--parallel", str(strata_np),
+        ]
+        write_status(
+            "loading_model",
+            f"正在启动 Strata (Beta · {strata_build} · {cuda_mode.upper()}) 服务（{model_alias} · ctx={ctx_size}）...",
+            engine="strata",
+            progress={"phase": "loading_model", "phase_label": "加载 Strata 引擎", "percent": 20.0, "overall_percent": 76.0},
+        )
+        _kill_stale_strata()
+        if not _free_listen_port(port):
+            return _fallback(f"端口 {port} 被旧服务占用且无法释放", cleanup=False)
+        with open(STRATA_LOG, "w", encoding="utf-8") as slog_fp:
+            strata_proc = subprocess.Popen(
+                serve_cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=slog_fp,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+        ready_ok = False
+        t_wait0 = time.monotonic()
+        last_log_push = 0.0
+        while time.monotonic() - t_wait0 < 480.0:
+            if strata_proc.poll() is not None:
+                tail = ""
+                try:
+                    with open(STRATA_LOG, "r", encoding="utf-8", errors="replace") as sf:
+                        lines = [ln.strip() for ln in sf.read()[-1500:].splitlines() if ln.strip()]
+                        tail = " | ".join(lines[-3:])[-400:]
+                except Exception:
+                    pass
+                return _fallback(f"Strata 服务进程提前退出 (code={strata_proc.returncode}): {tail or '请查看 strata.log'}", cleanup=True)
+            try:
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models", method="GET")
+                if api_key:
+                    req.add_header("Authorization", f"Bearer {api_key}")
+                with urllib.request.urlopen(req, timeout=2.5) as resp:
+                    if 200 <= int(getattr(resp, "status", 0) or 0) < 300:
+                        ready_ok = True
+                        break
+            except Exception:
+                pass
+            now_m = time.monotonic()
+            if now_m - last_log_push >= 8.0:
+                last_log_push = now_m
+                elapsed_s = int(now_m - t_wait0)
+                last_line = ""
+                try:
+                    with open(STRATA_LOG, "r", encoding="utf-8", errors="replace") as sf:
+                        lines = [ln.strip() for ln in sf.read()[-1500:].splitlines() if ln.strip()]
+                        if lines:
+                            last_line = lines[-1][:140]
+                except Exception:
+                    pass
+                live_st = _gpu_ram_stats()
+                vram_txt = f"VRAM {live_st.get('vram_used_mb', 0)}/{live_st.get('vram_total_mb', 0)} MiB"
+                hint = f" · {last_line}" if last_line else ""
+                pct = min(92.0, 20.0 + (elapsed_s / 240.0) * 70.0)
+                write_status(
+                    "loading_model",
+                    f"正在初始化 Strata ({strata_build} · {cuda_mode.upper()} · {vram_txt} · 已等待 {elapsed_s}秒){hint}",
+                    engine="strata",
+                    progress={"phase": "loading_model", "phase_label": "加载 Strata 引擎", "percent": round(pct, 1), "overall_percent": round(75.0 + pct * 0.22, 1)},
+                )
+            time.sleep(2.0)
+
+        if not ready_ok:
+            try:
+                strata_proc.terminate()
+            except Exception:
+                pass
+            return _fallback("Strata 服务在 480s 内未就绪", cleanup=True)
+
+        tunnel_url = ""
+        tunnel_pid = None
+        tunnel_warn = ""
+        if enable_tunnel:
+            cf_bin = os.path.join(WORK_DIR, "cloudflared")
+            try:
+                if not os.path.isfile(cf_bin) or os.path.getsize(cf_bin) == 0:
+                    run_step(["wget", "-q", "-O", cf_bin, "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"])
+                    os.chmod(cf_bin, 0o755)
+                pat = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+                with open(TUNNEL_LOG, "w", encoding="utf-8") as tlog_fp:
+                    tproc = subprocess.Popen(
+                        [cf_bin, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate", "--protocol", "http2"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=tlog_fp,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                tunnel_pid = tproc.pid
+                for _ in range(18):
+                    if tproc.poll() is not None:
+                        break
+                    try:
+                        with open(TUNNEL_LOG, "r", encoding="utf-8", errors="replace") as tf:
+                            txt = tf.read()
+                        m = pat.search(txt)
+                        if m:
+                            tunnel_url = m.group(0)
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(1.0)
+            except Exception as cf_exc:
+                tunnel_warn = str(cf_exc)
+
+        has_mtp = bool(run_cfg.get("qwen4_mtp"))
+        transport = "tunnel" if tunnel_url else "kernel_relay"
+        mode_tag = f"原生 {strata_build}" if eff_format == "native_strata" else "GGUF 装配"
+        write_status(
+            "ready",
+            f"{model_alias} [Strata Beta · {mode_tag}] 推理服务已就绪",
+            engine="strata",
+            strata_mode=eff_format,
+            strata_build=strata_build,
+            llama_pid=strata_proc.pid,
+            strata_pid=strata_proc.pid,
+            tunnel_pid=tunnel_pid,
+            tunnel_url=tunnel_url,
+            transport=transport,
+            tunnel_warning=tunnel_warn,
+            ctx_size=ctx_size,
+            mtp_enabled=has_mtp,
+            mtp_mode=("builtin" if has_mtp else "off"),
+            mtp_draft_max=(int(run_cfg.get("qwen4_mtp_spec") or 3) if has_mtp else 0),
+            n_parallel=strata_np,
+            progress={"phase": "ready", "phase_label": "服务就绪", "percent": 100.0, "overall_percent": 100.0},
+        )
+        return 0
+    except Exception as exc:
+        return _fallback(str(exc), cleanup=True)
 
 
 def main():
@@ -755,8 +1331,9 @@ def main():
         os.makedirs(repo_model_dir, exist_ok=True)
 
         engine_name = str(CFG.get("engine") or "llama.cpp").strip().lower()
+        strata_fallback_notes = []
         if engine_name == "strata":
-            return _run_strata_pro_beta(
+            strata_rc = _run_strata_pro_beta(
                 stats=stats,
                 model_repo=model_repo,
                 quant=quant,
@@ -768,7 +1345,14 @@ def main():
                 enable_tunnel=enable_tunnel,
                 model_alias=model_alias,
                 kv_cache_type=kv_cache_type,
+                enable_vision=enable_vision,
+                mtp_draft_max=mtp_draft_max,
+                strata_format=str(CFG.get("strata_format") or "auto"),
+                fallback_note_out=strata_fallback_notes,
             )
+            if strata_rc is not None:
+                return strata_rc
+        strata_fallback_warn = strata_fallback_notes[-1] if strata_fallback_notes else ""
 
         base_url = f"https://github.com/ggml-org/llama.cpp/releases/download/{llama_tag}"
         server_dir = f"{LLAMA_DIR}/llama-{llama_tag}"
@@ -847,30 +1431,7 @@ def main():
             f"正在准备下载 {model_repo} ({quant}){vision_note}...",
             progress={"phase": "downloading_model", "phase_label": "准备下载权重", "percent": 0.0, "overall_percent": 15.0},
         )
-        try:
-            import huggingface_hub as _hh  # noqa: F401
-            import hf_transfer as _ht  # noqa: F401
-        except Exception:
-            pip_stop = threading.Event()
-            pip_t0 = time.monotonic()
-
-            def _pip_mon():
-                while not pip_stop.wait(4.0):
-                    el = int(time.monotonic() - pip_t0)
-                    write_status(
-                        "downloading_model",
-                        f"正在安装高速下载依赖 huggingface_hub + hf_transfer（首次约需 15~25 秒，已耗时 {_format_eta(el)}）...",
-                        progress={"phase": "downloading_model", "phase_label": "安装下载组件", "elapsed_sec": el, "overall_percent": 16.0},
-                    )
-
-            pt = threading.Thread(target=_pip_mon, daemon=True)
-            pt.start()
-            try:
-                run_step([sys.executable, "-m", "pip", "install", "-q", "-U", "huggingface_hub", "hf_transfer"])
-            finally:
-                pip_stop.set()
-                pt.join(timeout=2.0)
-        os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+        _ensure_hf_transfer_deps()
 
         def _prune_old_caches_if_low_disk(min_free_gb=28.0):
             try:
@@ -1039,7 +1600,10 @@ def main():
         write_status("starting_server", f"正在启动 llama-server（{model_alias} · {offload_note}）...")
         subprocess.run(["pkill", "-x", "llama-server"], stderr=subprocess.DEVNULL)
         subprocess.run(["pkill", "-x", "cloudflared"], stderr=subprocess.DEVNULL)
+        _kill_stale_strata()
         time.sleep(1)
+        if not _free_listen_port(port):
+            raise RuntimeError(f"端口 {port} 仍被其他进程占用（{sorted(_listen_pids(port))}），无法启动 llama-server")
 
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = f"{server_dir}:{cudart_dir}:" + env.get("LD_LIBRARY_PATH", "")
@@ -1123,7 +1687,10 @@ def main():
                         req.add_header("Authorization", f"Bearer {api_key}")
                     with urllib.request.urlopen(req, timeout=2) as resp:
                         if resp.status == 200 and json.loads(resp.read().decode()).get("status") == "ok":
-                            return proc, 0, ""
+                            # make sure the listener is OUR llama-server, not a stale server on the same port
+                            owners = _listen_pids(port)
+                            if proc.poll() is None and (not owners or proc.pid in owners):
+                                return proc, 0, ""
                 except Exception:
                     pass
                 if sec % 5 == 0:
@@ -1440,6 +2007,7 @@ def main():
         write_status(
             "ready",
             f"{model_alias} 推理服务已就绪{suffix}",
+            engine="llama.cpp",
             llama_pid=llama_proc.pid,
             tunnel_pid=tunnel_pid,
             tunnel_url=tunnel_url,
@@ -1451,6 +2019,7 @@ def main():
             mtp_mode=mtp_mode,
             mtp_fallback_warning=mtp_fallback_warn,
             oom_fallback_warning=oom_fallback_warn,
+            strata_fallback_warning=strata_fallback_warn,
             moe_cache_enabled=(eff_moe_mib > 0),
             moe_cache_mib=eff_moe_mib,
             moe_cache_note=moe_cache_note,

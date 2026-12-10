@@ -274,6 +274,8 @@ def run_tray_main_loop(
             ).start()
 
         def on_exit(icon, _item):
+            with contextlib.suppress(Exception):
+                log_fn("收到托盘菜单「退出服务」，本地后台即将退出（Free 远端算力保留，Pro 远端自动止费）。")
             stop_event.set()
             on_shutdown()
             icon.stop()
@@ -361,6 +363,7 @@ def run_desktop_main(
                     p.unlink()
 
     runtime_state["cleanup_fn"] = cleanup_runtime_files
+    runtime_state["log_fn"] = log_line
 
     app = app_factory(cfg, runtime_state, log_line)
     log_line(f"{shell_cfg.app_title} 启动 (PID={os.getpid()}, URL={app_url})")

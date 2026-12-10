@@ -79,6 +79,36 @@ def _is_transient_ssl_error(exc_or_text: Any) -> bool:
     return any(tok in low for tok in _TRANSIENT_SSL_TOKENS)
 
 
+_DETERMINISTIC_REMOTE_ERR_TOKENS = (
+    "run config needs",
+    "nameerror",
+    "is not defined",
+    "syntaxerror",
+    "indentationerror",
+    "typeerror",
+    "attributeerror",
+    "code=2",
+    "exit 2",
+    "unrecognized arguments",
+    "invalid choice",
+    "未找到匹配的 gguf",
+    "不支持的",
+    "非法",
+)
+
+
+def _is_deterministic_remote_error(err_text: Any) -> bool:
+    """Identify deterministic config/script/CLI errors that should fail fast instead of burning all Free accounts."""
+    low = str(err_text or "").strip().lower()
+    if not low:
+        return False
+    if _is_transient_ssl_error(low):
+        return False
+    if any(tok in low for tok in ("deploy_timeout", "no_gpu", "connection", "timeout", "timed out", "quota", "429", "503", "502")):
+        return False
+    return any(tok in low for tok in _DETERMINISTIC_REMOTE_ERR_TOKENS)
+
+
 _STAGE_PLAIN_MAP = {
     "idle": "待机中（尚未连接推理引擎）",
     "provisioning": "正在向 Google Colab 申请 GPU 算力节点...",
@@ -183,6 +213,10 @@ class RuntimeManager:
             "n_parallel": int(cfg.get("default_n_parallel") or 1),
             "coding_mode": False,
             "engine": "llama.cpp",
+            "strata_format": "auto",
+            "strata_mode": "",
+            "strata_build": "",
+            "strata_fallback_warning": "",
             "enable_pro_ssh_tunnel": False,
             "transport": "",  # direct | tunnel | pro_ssh | kernel_relay
             "base_url": "",
@@ -577,7 +611,24 @@ class RuntimeManager:
         raw_engine = str(payload.get("engine") or "llama.cpp").strip().lower()
         if raw_engine not in {"llama.cpp", "strata"}:
             raise ValueError(f"不支持的推理引擎: {raw_engine}")
-        engine = raw_engine if mode == "pro" else "llama.cpp"
+        # Strata 官方仅支持 Qwen4 家族（不支持 Gemma 4）；Free T4 与 Pro 均按模型家族硬门禁放行
+        engine = "strata" if (raw_engine == "strata" and model_family == "qwen4") else "llama.cpp"
+        qwen4_variant = str(payload.get("qwen4_variant") or "").strip().lower()
+        raw_strata_format = str(payload.get("strata_format") or "auto").strip().lower()
+        if raw_strata_format not in {"auto", "native_strata", "gguf"}:
+            raise ValueError(f"不支持的 Strata 权重格式模式: {raw_strata_format}")
+        if engine == "strata":
+            if raw_strata_format in {"native_strata", "gguf"}:
+                strata_format = raw_strata_format
+            else:
+                is_official_qwen4 = (
+                    qwen4_variant == "official"
+                    or model_repo.lower() == DEFAULT_MODEL_REPO.lower()
+                )
+                strata_format = "native_strata" if (is_official_qwen4 and not lora_file) else "gguf"
+        else:
+            strata_format = "gguf"
+        strata_bf16_tc = bool(payload.get("strata_bf16_tc", False)) if engine == "strata" else False
         enable_pro_ssh_tunnel = bool(payload.get("enable_pro_ssh_tunnel", False)) if mode == "pro" else False
 
         session_name = str(payload.get("session_name") or self.cfg.get("default_session_name") or "qwen4-studio").strip()
@@ -612,7 +663,7 @@ class RuntimeManager:
             "model_family": model_family,
             "is_qwen4": is_qwen4,
             "scenario_id": scenario_id,
-            "qwen4_variant": str(payload.get("qwen4_variant") or "").strip().lower(),
+            "qwen4_variant": qwen4_variant,
             "ctx_size": ctx_size,
             "enable_vision": enable_vision,
             "enable_tunnel": bool(payload.get("enable_tunnel", self.cfg.get("default_enable_tunnel", False))),
@@ -633,6 +684,8 @@ class RuntimeManager:
             "n_parallel": n_parallel,
             "llama_tag": llama_tag,
             "engine": engine,
+            "strata_format": strata_format,
+            "strata_bf16_tc": strata_bf16_tc,
             "enable_pro_ssh_tunnel": enable_pro_ssh_tunnel,
             "reuse_existing": bool(payload.get("reuse_existing", True)),
             "session_name": session_name,
@@ -759,6 +812,10 @@ class RuntimeManager:
                 "enable_vision": plan["enable_vision"],
                 "enable_tunnel": plan["enable_tunnel"],
                 "engine": plan["engine"],
+                "strata_format": plan.get("strata_format") or "auto",
+                "strata_mode": "",
+                "strata_build": "",
+                "strata_fallback_warning": "",
                 "enable_pro_ssh_tunnel": plan["enable_pro_ssh_tunnel"],
                 "model_family": plan["model_family"],
                 "scenario_id": plan["scenario_id"],
@@ -984,6 +1041,8 @@ class RuntimeManager:
             "moe_cache_cpu_share": plan["moe_cache_cpu_share"],
             "n_parallel": plan["n_parallel"],
             "engine": plan["engine"],
+            "strata_format": str(plan.get("strata_format") or "auto"),
+            "strata_bf16_tc": bool(plan.get("strata_bf16_tc", False)),
             "api_key": session_secret,
             "model_alias": plan["model_alias"],
         }
@@ -1171,7 +1230,9 @@ class RuntimeManager:
                         "    except Exception:\n"
                         "        pass\n"
                         "subprocess.run(['pkill', '-x', 'llama-server'], stderr=subprocess.DEVNULL)\n"
-                        "subprocess.run(['pkill', '-f', 'strata serve'], stderr=subprocess.DEVNULL)\n"
+                        "subprocess.run(['pkill', '-f', 'strata(.py)? serve'], stderr=subprocess.DEVNULL)\n"
+                        "subprocess.run(['pkill', '-x', 'strata-q4-lite'], stderr=subprocess.DEVNULL)\n"
+                        "subprocess.run(['pkill', '-x', 'strata'], stderr=subprocess.DEVNULL)\n"
                         "subprocess.run(['pkill', '-x', 'cloudflared'], stderr=subprocess.DEVNULL)\n"
                         "if kill_pids or subprocess.run(['pgrep', '-x', 'llama-server'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:\n"
                         "    for _ in range(20):\n"
@@ -1239,6 +1300,7 @@ class RuntimeManager:
                 stage_entered_ts = time.monotonic()
                 last_boot_diag = ""
                 account_failed = False
+                deterministic_fail = False
                 while time.monotonic() < deadline and not self._is_deploy_cancelled(deploy_gen, cancel_ev):
                     st = self._poll_remote_status_once(
                         acc,
@@ -1324,6 +1386,10 @@ class RuntimeManager:
                                         "transport": transport,
                                         "base_url": tunnel_url,
                                         "engine": str(st.get("engine") or plan.get("engine") or "llama.cpp"),
+                                        "strata_format": str(plan.get("strata_format") or "auto"),
+                                        "strata_mode": str(st.get("strata_mode") or ""),
+                                        "strata_build": str(st.get("strata_build") or ""),
+                                        "strata_fallback_warning": str(st.get("strata_fallback_warning") or ""),
                                         "llama_tag": str(st.get("llama_tag") or plan.get("llama_tag") or "b13098"),
                                         "ctx_size": int(st.get("ctx_size") or plan.get("ctx_size") or 8192),
                                         "mtp_enabled": bool(st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0)),
@@ -1364,6 +1430,8 @@ class RuntimeManager:
                                 self.append_log(str(st["mtp_fallback_warning"]), level="warn")
                             if st.get("oom_fallback_warning"):
                                 self.append_log(str(st["oom_fallback_warning"]), level="warn")
+                            if st.get("strata_fallback_warning"):
+                                self.append_log(str(st["strata_fallback_warning"]), level="warn")
                             if st.get("moe_cache_note"):
                                 self.append_log(f"动态 MoE 专家缓存：{st['moe_cache_note']}", level="info")
                             if st.get("warmup_warning"):
@@ -1375,6 +1443,7 @@ class RuntimeManager:
                             self.append_log(f"账号 [{acc}] 远端部署失败：{last_err}", level="error")
                             self._safe_release_runtime(acc, plan["session_name"], f"远端部署失败，自动释放 [{acc}] 运行时以防资源泄漏...", owner_deploy_gen=deploy_gen)
                             account_failed = True
+                            deterministic_fail = _is_deterministic_remote_error(last_err)
                             break
                     cancel_ev.wait(poll_interval_sec)
 
@@ -1387,7 +1456,13 @@ class RuntimeManager:
                     last_err = "DEPLOY_TIMEOUT"
                     self._safe_release_runtime(acc, plan["session_name"], f"等待 [{acc}] 远端部署超时，自动释放运行时以止损...", owner_deploy_gen=deploy_gen)
 
-                if plan["mode"] == "free" and acc_idx < len(plan["accounts"]) - 1:
+                if deterministic_fail:
+                    self.append_log(
+                        "检测到确定性引擎/配置错误，已熔断停止切换其余 Free 账号（避免重复下载模型浪费额度）",
+                        f"FAIL_FAST deterministic remote error: {last_err}",
+                        level="warn",
+                    )
+                elif plan["mode"] == "free" and acc_idx < len(plan["accounts"]) - 1:
                     self.append_log("Free 池自动切换下一个候选账号重试...", level="warn")
                     continue
 

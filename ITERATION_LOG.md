@@ -1,5 +1,32 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.1.4 (2026-12-10) — Strata (Beta) 双路径完整接入（GGUF 自动装配 + 原生 `.strata` 零转换）与同卡无损回退
+- **Strata (Beta) 路径 A + 路径 B 双轨完整管线**（`src/core/remote_qwen4_worker.py`）：
+  - 根治 `strata: run config needs an args array of strings (code=2)` 与 `NameError: download_hf_with_progress`：移除臆造 `strata_profile.json`，改为定位 `install.sh` 解压的 `~/.local/share/strata/terminal/current` 自带 Python 与 `setup.py`（设置 `STRATA_CONTROL_INSTALL=1` + `STRATA_INSTALL_DIR` 隔离环境，自动拉取签名版 `component:strata-q4-lite` CUDA 引擎并生成含 `exe / tokenizer / args` 的标准 `strata-qwen4-35b-a3b-*.json`，自动补写 `aliases` 与 `api_key` 后由 `strata serve --profile` 前台托管）；
+  - **路径 A（自定义/去审查 GGUF：SC117 / OpenUncensored / AtomicChat 等）**：通过 `_resolve_gguf_shards()` 统一兼容双分片与单文件 GGUF，`hf_transfer` 高速拉取后执行磁盘余量前置检查（`>= shard1 + 4GB`），再调用 `setup.py --model GSQ-RCO-IQ2_S --gguf-file shard1=... --gguf-file shard2=...` 完成 `qwen4_split_gguf` + `iq_pack` + 内置 `blk.40` MTP 装配（流式播报进度）；
+  - **路径 B（官方原版 Qwen4 原生 `.strata`）**：按 VRAM 自动选 `Compact` (T4 10.7G) / `Balanced` (L4) / `Ultra` (A100+)，用 `hf_transfer` 预下载 `strata-engine/Qwen4-35B-A3B-Strata`（并将 `MTP-ptq-*.strata` 映射为 `Qwen4-35B-A3B-MTP.strata`），再交由 `setup.py --model Compact/Balanced/Ultra --ple q4` 零切片直连 `strata-q4-lite`（对 Free 12.7 GB 内存最友好）；
+  - **驱动体检与全阶段同节点无损回退**：保留驱动版本判定（`>=580.65` CUDA 13 / `575.51~580.64` `STRATA_CUDA=12` / `<575.51` 回退）与 `STRATA_SM75_PERF=1`；Strata 任意阶段失败/磁盘不足/超时均清理临时产物与残余进程并**同节点原地回退 `llama.cpp`**（复用已缓存 22.8 GB GGUF，0 秒重下）。
+- **后端自动路由、热重启清理与账号池熔断**（`src/core/runtime_manager.py`）：
+  - `validate_deploy_request()` 新增 `strata_format`（`auto -> official=native_strata / 其他=gguf`），仅对 `qwen4` 放开 Strata；
+  - 复用节点热重启 `launch_code` 补充清理 `strata-q4-lite` 与 `strata` 子进程防显存残留；
+  - 新增 `_is_deterministic_remote_error()`：Free 账号池遇到确定性配置/脚本错误（`run config needs` / `code=2` / `NameError` 等）立即熔断止损，不再连续切换多个账号重复下载模型。
+- **WebUI 所见即所行同步**（`src/static/index.html` / `src/static/app.js`）：
+  - 更新 `#qwen4-strata-toggle`、`#deploy-pro-engine` 文案、实时摘要栏（清晰区分原生 `.strata` 与 GGUF 自动装配路径）及右侧遥测卡（展示 `Strata Beta · 原生 .strata / GGUF 自动装配` 与真实 MTP 状态）。
+- 新增/升级 7 项红灯先验 TDD 测试（`StrataT4BetaTests`）并同步旧契约断言，全量回归 **125/125 全通过**（`compileall` & `node --check` 零告警）。
+- **实机 Free T4 回归修复（路径 B 端到端跑通后）**：
+  - **锁定 Strata 并发槽位**：实机引擎日志显示未指定时自动 `--parallel 12`（MTP 显存预留 `1000 -> 4530 MiB`、状态区 `1336.7 MiB`，专家仅 68.9% 驻留显存，实测解码 18~30 tok/s）；现于 run config 写入 `"parallel": n_parallel`（夹紧 1..4）并给 `strata serve` 显式传 `--parallel`；
+  - **会话密钥强制同步**：复用节点时 run config 残留上一轮 `api_key`，现每次部署无条件覆写为本轮会话密钥（叠加既有 `STRATA_API_KEY` 环境变量双保险）；
+  - **下载提速**：`_ensure_hf_transfer_deps()` 追加 `HF_XET_HIGH_PERFORMANCE=1`（新版 `huggingface_hub` 已弃用 `HF_HUB_ENABLE_HF_TRANSFER`）；
+  - **本地后台断连告警**：`pollRuntimeAndLogs()` 连续 3 次失败即标红顶栏徽章、遥测提示「本地后台服务已断开」并冻结部署计时，恢复后自动解除；
+  - **退出原因落盘**：托盘「退出服务」与 `/api/system/shutdown` 均写入 `app.log`，便于定位本地进程何时、因何退出。
+  - 新增 `StrataLiveT4FixesV014Tests`（4 项红灯先验），全量回归 **129/129 全通过**。
+- **复用节点残留旧 Strata 服务导致的连锁故障**（实机 Free T4：旧 `strata.py serve` PID 占住 8081 → 新 Strata 报 `port 8081 is already in use` → 回退 llama-server 绑定失败 → 就绪探针命中旧服务 `/health` 假阳性 → 预热/测速全部 `401`）：
+  - 清理规则 `pkill -f 'strata serve'` 匹配不到 `python3.12 .../strata.py serve`，改为 `strata(.py)? serve`（`runtime_manager.py` 热重启与 worker 双处，已在实机 `pgrep` 验证新规则命中、旧规则为空）；
+  - 新增 `_free_listen_port()`：启动 Strata / llama-server 前探测端口并按 `ss -ltnp` 定向释放残留监听者，无法释放则显式报错；
+  - llama-server `/health` 就绪判定追加「监听者 PID 必须是本进程」校验，杜绝旧服务假就绪；
+  - 官方 `.strata` 回退文案改为如实说明「与 GGUF 格式不通用，需下载对应 GGUF」，且磁盘余量 ≥30 GiB 时保留 23 GB `.strata` 缓存供下次 Strata 直接复用；
+  - 新增 2 项回归测试，全量 **131/131 全通过**。
+
 ## v0.1.3 (2026-12-10) — `/ponytail-review` + `/ponytail-audit` 全量审计缺陷闭环加固
 - **Pro Beta 隧道与 Strata 引擎契约修复**（`remote_qwen4_worker.py` / `pro_ssh_tunnel.py` / `runtime_manager.py`）：
   - 移除错误的 `pip install strata`，改为通过官方 `Niko1221/Strata` `install.sh` 安装预编译二进制，并在启动前探测 `strata serve --help` 生成 `strata_profile.json` 精准启动；重部署清理收窄为 `pkill -f 'strata serve'`；
