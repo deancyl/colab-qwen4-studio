@@ -5339,5 +5339,141 @@ class TestStreamReconnectAndDeployLogV008(unittest.TestCase):
             self.assertTrue(any("心跳轮询出现波动" in m for m in hb_logs), f"Expected heartbeat wording, got {hb_logs}")
 
 
+class TestCodexCatalogAndIncompleteV009(unittest.TestCase):
+    """Red-first TDD tests for v0.0.9 compact Codex catalog generator, endpoint & Responses incomplete status."""
+
+    def test_01_build_codex_model_catalog_is_compact_and_preserves_agent_contracts(self):
+        from core.model_catalog import build_codex_model_catalog
+
+        cat = build_codex_model_catalog()
+        models = cat.get("models")
+        self.assertIsInstance(models, list)
+        self.assertGreaterEqual(len(models), 6)
+        by_slug = {m["slug"]: m for m in models}
+        for slug in ("gemma4-26b-a4b", "gemma4-26b-a4b-qat", "gemma4-12b-qat", "qwen3.5-35b-a3b", "qwen4-35b-a3b-sc117"):
+            self.assertIn(slug, by_slug, f"Missing slug {slug}")
+
+        g26 = by_slug["gemma4-26b-a4b"]
+        self.assertEqual(g26["context_window"], 16384)
+        self.assertEqual(g26["auto_compact_token_limit"], 13800)
+        self.assertEqual(g26["max_output_tokens"], 6144)
+        self.assertLessEqual(g26["truncation_policy"]["limit"], 3500)
+        self.assertFalse(g26["include_plugin_usage_instructions"])
+        self.assertFalse(g26["include_apps_usage_instructions"])
+        self.assertLess(len(g26["base_instructions"]), 3200)
+        for kw in ("apply_patch", "rg", "简体中文", "150"):
+            self.assertIn(kw, g26["base_instructions"])
+
+        g12 = by_slug["gemma4-12b-qat"]
+        self.assertEqual(g12["context_window"], 32768)
+        self.assertEqual(g12["auto_compact_token_limit"], 26000)
+        self.assertEqual(g12["truncation_policy"]["limit"], 6000)
+        self.assertEqual(g12["max_output_tokens"], 8192)
+
+    def test_02_gateway_codex_catalog_endpoint_and_ui_export(self):
+        with tempfile.TemporaryDirectory() as td:
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=FakeUpstream(),
+                data_dir_override=Path(td),
+                config_file=Path(td) / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            r = client.get("/api/gateway/codex-catalog")
+            self.assertEqual(r.status_code, 200, r.text)
+            data = r.json()
+            self.assertIsInstance(data.get("models"), list)
+            self.assertTrue(any(m.get("slug") == "gemma4-26b-a4b" for m in data["models"]))
+
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("/api/gateway/codex-catalog", js_txt)
+
+    def test_03_responses_emits_incomplete_when_finish_reason_is_length(self):
+        from core.coding_gateway_adapter import chat_resp_to_responses_resp, stream_chat_to_responses_sse
+
+        resp = chat_resp_to_responses_resp(
+            {
+                "id": "chatcmpl-1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "partial"}, "finish_reason": "length"}],
+            },
+            req_model="gemma4-26b-a4b",
+        )
+        self.assertEqual(resp["status"], "incomplete")
+        self.assertEqual(resp["incomplete_details"], {"reason": "max_output_tokens"})
+
+        sse = "".join(
+            stream_chat_to_responses_sse(
+                iter([
+                    {"id": "c1", "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": None}]},
+                    {"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]},
+                ]),
+                req_model="gemma4-26b-a4b",
+            )
+        )
+        self.assertIn("event: response.incomplete", sse)
+        self.assertIn('"status": "incomplete"', sse)
+        self.assertIn('"reason": "max_output_tokens"', sse)
+
+    def test_04_wrap_openai_stream_emits_tool_name_early_for_responses_output_item_added(self):
+        from core.coding_gateway_adapter import wrap_openai_stream_with_tool_repair, stream_chat_to_responses_sse
+
+        # Feed chunks via a queue/generator so we can inspect SSE output BEFORE </tool_call> arrives!
+        stage_events: List[int] = []
+
+        def _chunked_stream():
+            pieces = [
+                "<tool_call>\n<function=apply_patch>\n<parameter=input>",
+                "*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch",
+                "</parameter>\n</function>\n</tool_call>",
+            ]
+            for i, p in enumerate(pieces):
+                stage_events.append(i)
+                yield {"id": "c1", "choices": [{"index": 0, "delta": {"content": p}, "finish_reason": None}]}
+            yield {"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+
+        repaired = wrap_openai_stream_with_tool_repair(_chunked_stream(), had_tools=True)
+        sse_gen = stream_chat_to_responses_sse(repaired, req_model="gemma4-26b-a4b", custom_tool_names={"apply_patch"})
+        early_events: List[str] = []
+        all_events: List[str] = []
+        for ev in sse_gen:
+            all_events.append(ev)
+            if max(stage_events or [-1]) < 2 and "response.output_item.added" in ev:
+                early_events.append(ev)
+
+        self.assertTrue(
+            any('"name": "apply_patch"' in e for e in early_events),
+            f"Expected early output_item.added before </tool_call>, got: {all_events}",
+        )
+        full_sse = "".join(all_events)
+        self.assertEqual(full_sse.count("event: response.output_item.added"), 1)
+        self.assertEqual(full_sse.count("event: response.output_item.done"), 1)
+        self.assertIn("*** Begin Patch", full_sse)
+
+    def test_05_sse_with_keepalive_emits_comment_frames_during_idle(self):
+        import asyncio as _asyncio
+        import time as _time
+        from routers.gateway_router import _sse_with_keepalive
+
+        class _FakeReq:
+            async def is_disconnected(self):
+                return False
+
+        def _slow_gen():
+            _time.sleep(0.14)
+            yield "data: hello\n\n"
+
+        async def _collect():
+            out: List[str] = []
+            async for item in _sse_with_keepalive(_FakeReq(), _slow_gen, keepalive_sec=0.04):
+                out.append(item)
+            return out
+
+        frames = _asyncio.run(_collect())
+        self.assertIn(": keepalive\n\n", frames)
+        self.assertIn("data: hello\n\n", frames)
+        self.assertLess(frames.index(": keepalive\n\n"), frames.index("data: hello\n\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

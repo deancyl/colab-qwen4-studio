@@ -442,6 +442,8 @@ def wrap_openai_stream_with_tool_repair(
     in_tag = False
     saw_native_tool = False
     next_tc_idx = 0
+    pre_emitted: Optional[Tuple[int, str, str]] = None
+    _early_name_rx = re.compile(r'(?:<function=([a-zA-Z_][a-zA-Z0-9_.-]{0,63})>|"name"\s*:\s*"([a-zA-Z_][a-zA-Z0-9_.-]{0,63})")')
     meta_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     meta_created = int(time.time())
     meta_model = "qwen4-35b-a3b"
@@ -455,10 +457,58 @@ def wrap_openai_stream_with_tool_repair(
             "choices": [{"index": 0, "delta": {"content": txt}, "finish_reason": None}],
         }
 
+    def _maybe_pre_emit_tool_name() -> Optional[Dict[str, Any]]:
+        nonlocal next_tc_idx, pre_emitted
+        if pre_emitted is not None or not tag_buf:
+            return None
+        m = _early_name_rx.search(tag_buf)
+        if not m:
+            return None
+        nm = str(m.group(1) or m.group(2) or "").strip()
+        if not nm:
+            return None
+        pre_idx = next_tc_idx
+        next_tc_idx += 1
+        pre_id = f"call_{uuid.uuid4().hex[:12]}"
+        pre_emitted = (pre_idx, pre_id, nm)
+        return {
+            "id": meta_id,
+            "object": "chat.completion.chunk",
+            "created": meta_created,
+            "model": meta_model,
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": pre_idx,
+                        "id": pre_id,
+                        "type": "function",
+                        "function": {"name": nm, "arguments": ""},
+                    }]
+                },
+                "finish_reason": None,
+            }],
+        }
+
     def _tool_chunk(extracted: List[Dict[str, Any]]) -> Dict[str, Any]:
-        nonlocal next_tc_idx
-        indexed = [{"index": next_tc_idx + i, **tc} for i, tc in enumerate(extracted)]
-        next_tc_idx += len(extracted)
+        nonlocal next_tc_idx, pre_emitted
+        indexed: List[Dict[str, Any]] = []
+        start_i = 0
+        if pre_emitted is not None and extracted:
+            pre_idx, pre_id, pre_name = pre_emitted
+            first_fn = extracted[0].get("function") if isinstance(extracted[0].get("function"), dict) else {}
+            if str(first_fn.get("name") or "").strip() == pre_name:
+                indexed.append({
+                    "index": pre_idx,
+                    "id": pre_id,
+                    "type": "function",
+                    "function": {"arguments": str(first_fn.get("arguments") or "{}")},
+                })
+                start_i = 1
+        pre_emitted = None
+        for tc in extracted[start_i:]:
+            indexed.append({"index": next_tc_idx, **tc})
+            next_tc_idx += 1
         return {
             "id": meta_id,
             "object": "chat.completion.chunk",
@@ -538,8 +588,13 @@ def wrap_openai_stream_with_tool_repair(
                             yield _text_chunk(clean_txt)
                         if extracted:
                             yield _tool_chunk(extracted)
+                        else:
+                            pre_emitted = None
                         work = rest
                         continue
+                    early_chunk = _maybe_pre_emit_tool_name()
+                    if early_chunk is not None:
+                        yield early_chunk
                     break
 
                 low_work = work.lower()
@@ -916,17 +971,19 @@ def chat_resp_to_responses_resp(
                 "arguments": args_json,
             })
 
+    finish_reason = str(choice.get("finish_reason") or "") if isinstance(choice, dict) else ""
+    is_incomplete = finish_reason == "length"
     return {
         "id": rid,
         "object": "response",
         "created_at": created,
-        "status": "completed",
+        "status": "incomplete" if is_incomplete else "completed",
         "model": req_model,
         "output": output_items,
         "output_text": text,
         "usage": _format_responses_usage(chat_resp.get("usage")),
         "error": None,
-        "incomplete_details": None,
+        "incomplete_details": {"reason": "max_output_tokens"} if is_incomplete else None,
     }
 
 
@@ -974,6 +1031,7 @@ def stream_chat_to_responses_sse(
     output_items: List[Dict[str, Any]] = []
     next_out_idx = 0
     usage_obj: Dict[str, Any] = {}
+    last_finish_reason = ""
 
     def _close_reason_if_open() -> Iterator[str]:
         nonlocal reason_started
@@ -1070,6 +1128,8 @@ def stream_chat_to_responses_sse(
         choices = chunk.get("choices")
         if not isinstance(choices, list) or not choices:
             continue
+        if isinstance(choices[0], dict) and choices[0].get("finish_reason"):
+            last_finish_reason = str(choices[0]["finish_reason"])
         delta = choices[0].get("delta") if isinstance(choices[0], dict) and isinstance(choices[0].get("delta"), dict) else {}
 
         reason = delta.get("reasoning_content") or delta.get("reasoning")
@@ -1250,19 +1310,20 @@ def stream_chat_to_responses_sse(
         }
         output_items.append(empty_item)
 
+    is_incomplete = last_finish_reason == "length"
     final_resp = {
         "id": rid,
         "object": "response",
         "created_at": created,
-        "status": "completed",
+        "status": "incomplete" if is_incomplete else "completed",
         "model": req_model,
         "output": output_items,
         "output_text": "".join(full_text_parts),
         "usage": _format_responses_usage(usage_obj),
         "error": None,
-        "incomplete_details": None,
+        "incomplete_details": {"reason": "max_output_tokens"} if is_incomplete else None,
     }
-    yield _emit("response.completed", {"response": final_resp})
+    yield _emit("response.incomplete" if is_incomplete else "response.completed", {"response": final_resp})
 
 
 # ========================= Anthropic Messages API (/v1/messages) =========================

@@ -1159,4 +1159,12 @@ def create_studio_router(
 
         return StreamingResponse(_sse(), media_type="text/event-stream")
 
+    @router.get("/api/gateway/codex-catalog")
+    def api_gateway_codex_catalog():
+        try:
+            from ..core.model_catalog import build_codex_model_catalog
+        except (ImportError, ValueError):
+            from core.model_catalog import build_codex_model_catalog
+        return build_codex_model_catalog()
+
     return router

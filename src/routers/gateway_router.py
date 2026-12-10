@@ -2,14 +2,63 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import datetime as _dt
 import json
+import threading
 import time
 import uuid
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+
+
+async def _sse_with_keepalive(
+    request: Request,
+    sync_iter_fn: Callable[[], Iterator[str]],
+    *,
+    keepalive_sec: float = 12.0,
+) -> AsyncIterator[str]:
+    """Bridge a sync SSE generator to async streaming with periodic SSE comment keepalives."""
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+    cancel_ev = threading.Event()
+
+    def _worker() -> None:
+        try:
+            for chunk in sync_iter_fn():
+                if cancel_ev.is_set():
+                    break
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(q.put_nowait, ("data", chunk))
+        except Exception as exc:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(q.put_nowait, ("err", exc))
+        finally:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(q.put_nowait, ("done", None))
+
+    worker = threading.Thread(target=_worker, name="qwen4-gw-sse", daemon=True)
+    worker.start()
+    try:
+        while True:
+            try:
+                kind, val = await asyncio.wait_for(q.get(), timeout=max(0.02, float(keepalive_sec)))
+            except asyncio.TimeoutError:
+                if await request.is_disconnected():
+                    cancel_ev.set()
+                    break
+                yield ": keepalive\n\n"
+                continue
+            if kind == "done":
+                break
+            if kind == "err":
+                raise val
+            yield val
+    finally:
+        cancel_ev.set()
 
 try:
     from ..core.coding_gateway_adapter import (
@@ -364,7 +413,7 @@ def create_gateway_router(
                     yield f"data: {json.dumps(err_obj, ensure_ascii=False)}\n\n"
                 yield "data: [DONE]\n\n"
 
-            return StreamingResponse(_openai_sse(), media_type="text/event-stream")
+            return StreamingResponse(_sse_with_keepalive(request, _openai_sse), media_type="text/event-stream")
         except UpstreamError as exc:
             return JSONResponse(status_code=exc.status_code, content={"error": {"message": str(exc), "type": "upstream_error"}})
 
@@ -434,7 +483,7 @@ def create_gateway_router(
                     err_ev = {"type": "error", "error": {"message": err_msg, "type": "server_error"}}
                     yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
 
-            return StreamingResponse(_responses_sse(), media_type="text/event-stream")
+            return StreamingResponse(_sse_with_keepalive(request, _responses_sse), media_type="text/event-stream")
         except UpstreamError as exc:
             return JSONResponse(status_code=exc.status_code, content={"error": {"message": str(exc), "type": "upstream_error"}})
 
@@ -465,7 +514,7 @@ def create_gateway_router(
                     err_ev = {"type": "error", "error": {"type": "api_error", "message": str(exc)}}
                     yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
 
-            return StreamingResponse(_anthropic_sse(), media_type="text/event-stream")
+            return StreamingResponse(_sse_with_keepalive(request, _anthropic_sse), media_type="text/event-stream")
         except UpstreamError as exc:
             return JSONResponse(
                 status_code=exc.status_code,

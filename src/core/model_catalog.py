@@ -814,3 +814,93 @@ def inspect_hf_model_repo(repo_input: str, *, http_proxy: str = "") -> Dict[str,
                 "请从下方推荐列表中一键切换至对应的 GGUF 量化仓库。"
             )
         return parsed
+
+
+_CODEX_COMPACT_INSTRUCTIONS = """You are Codex, an engineering coding agent sharing a workspace with the user until the goal is verified.
+
+# Core Rules
+- Use `commentary` for concise progress updates before tool chains; yield a self-contained `final` answer leading with outcomes.
+- Format local file links as `[name](/abs/path/name:line)` (wrap paths with spaces in `<>`; never put backticks inside links or links inside backticks).
+- Prefer `rg` / `rg --files` for search and `apply_patch` for local edits (do not rewrite files via `cat` or Python). Parallelize read-only tool calls when helpful.
+- Context & truncation guard: Keep file edits incremental. When creating or editing large files (>150 lines), split into focused `apply_patch` blocks or concise chunks so tool arguments never truncate.
+- Respect existing dirty worktree changes; never run destructive git/delete commands without explicit approval.
+- When a skill applies (`$SkillName` or clear match), read its `SKILL.md` completely before acting.
+
+# 语言规范
+除非用户明确要求其他语言，否则始终使用简体中文（Simplified Chinese）思考、回答与解释。
+"""
+
+
+def build_codex_model_catalog() -> Dict[str, Any]:
+    """Build a compact, zero-bloat Codex model-catalog JSON preserving full agent tool contracts."""
+    entries = [
+        ("gemma4-26b-a4b", "Gemma 4 26B-A4B (Colab Free/Pro)", "Google", 1000, 16384, ["text", "image"], "Colab Studio 主力推荐：Gemma 4 26B-A4B MoE（3.8B 激活 + MTP + 看图，Free T4 16K 紧凑配置）"),
+        ("gemma4-26b-a4b-qat", "Gemma 4 26B-A4B QAT (Colab Free/Pro)", "Google", 990, 16384, ["text", "image"], "Gemma 4 26B-A4B 官方 QAT 4-bit 无损版（Free T4 16K 紧凑配置）"),
+        ("gemma4-12b-qat", "Gemma 4 12B QAT (Colab 32K Long)", "Google", 980, 32768, ["text", "image"], "Gemma 4 12B QAT 长上下文专精（Free T4 原生 32K + 3.1× MTP）"),
+        ("qwen3.5-35b-a3b", "Qwen3.5-35B-A3B (Colab Free/Pro)", "Qwen", 970, 16384, ["text", "image"], "Qwen3.5-35B-A3B MoE（Free T4 16K 紧凑配置，编码与中文专精）"),
+        ("qwen4-35b-a3b", "Qwen4-35B-A3B (Colab Free/Pro)", "Qwen", 960, 16384, ["text", "image"], "Qwen4-35B-A3B 官方原版（Free T4 16K 紧凑配置）"),
+        ("qwen4-35b-a3b-sc117", "Qwen4-35B-A3B SC117 (无审查满速)", "Qwen", 955, 16384, ["text", "image"], "Qwen4-35B-A3B SC117 原位融合无审查版（Free T4 16K 紧凑配置）"),
+        ("qwen4-35b-a3b-openuncensored", "Qwen4-35B-A3B OpenUncensored (短剧)", "Qwen", 950, 16384, ["text", "image"], "Qwen4-35B-A3B OpenUncensored 原位融合版（Free T4 16K 紧凑配置）"),
+    ]
+    levels = [
+        {"effort": "low", "description": "快速响应"},
+        {"effort": "medium", "description": "均衡思考（16K 推荐）"},
+        {"effort": "high", "description": "深度推理"},
+        {"effort": "xhigh", "description": "极限深度推理"},
+    ]
+    models: List[Dict[str, Any]] = []
+    for slug, display_name, vendor, prio, ctx_win, modalities, desc in entries:
+        is_32k = ctx_win >= 32768
+        models.append({
+            "shell_type": "shell_command",
+            "visibility": "list",
+            "supported_in_api": True,
+            "priority": prio,
+            "additional_speed_tiers": [],
+            "availability_nux": None,
+            "upgrade": None,
+            "base_instructions": _CODEX_COMPACT_INSTRUCTIONS,
+            "model_messages": {"instructions_template": _CODEX_COMPACT_INSTRUCTIONS},
+            "supports_reasoning_summaries": True,
+            "default_reasoning_summary": "none",
+            "support_verbosity": True,
+            "default_verbosity": "low",
+            "apply_patch_tool_type": "freeform",
+            "web_search_tool_type": "text",
+            "truncation_policy": {"mode": "tokens", "limit": 6000 if is_32k else 3200},
+            "supports_parallel_tool_calls": True,
+            "supports_image_detail_original": False,
+            "context_window": ctx_win,
+            "max_context_window": ctx_win,
+            "effective_context_window_percent": 95,
+            "experimental_supported_tools": [],
+            "input_modalities": modalities,
+            "supports_search_tool": False,
+            "prefer_websockets": False,
+            "service_tiers": [],
+            "tool_mode": None,
+            "multi_agent_version": "v2",
+            "use_responses_lite": False,
+            "include_skills_usage_instructions": False,
+            "auto_compact_token_limit": 26000 if is_32k else 13800,
+            "comp_hash": "3000",
+            "reasoning_summary_format": "experimental",
+            "minimal_client_version": "0.144.0",
+            "slug": slug,
+            "display_name": display_name,
+            "description": desc,
+            "default_reasoning_level": "high" if is_32k else "medium",
+            "supported_reasoning_levels": levels,
+            "include_plugin_usage_instructions": False,
+            "include_apps_usage_instructions": False,
+            "node_repl_auto_review_required": False,
+            "node_repl_disabled": False,
+            "max_output_tokens": 8192 if is_32k else 6144,
+            "name": display_name,
+            "vendor": vendor,
+            "quota_tier": "free",
+            "foreign_proxy_required": False,
+            "is_official": True,
+            "source": "guest_free_only",
+        })
+    return {"models": models}

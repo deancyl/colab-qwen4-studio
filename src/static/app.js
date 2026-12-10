@@ -2507,6 +2507,16 @@
     }
 
     $("#btn-copy-oai-quick").addEventListener("click", () => copyText(state.config.openai_base_url, "已复制 OpenAI /v1 地址"));
+    $("#btn-copy-codex-catalog")?.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/gateway/codex-catalog");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        await copyText(JSON.stringify(data, null, 2), "已复制精简版 Codex Catalog（可直接保存至 ~/.codex/model-catalogs/colab-qwen4-catalog.json）");
+      } catch (e) {
+        toast(`获取精简 Codex Catalog 失败: ${e.message}`, "error");
+      }
+    });
     for (const btn of $$("[data-copy-target]")) {
       btn.addEventListener("click", () => {
         const el = document.getElementById(btn.dataset.copyTarget);

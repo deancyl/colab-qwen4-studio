@@ -1,5 +1,17 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.0.9 (2026-12-10) — Codex 16K 上下文减负、防截断响应透传与精简 Catalog 一键生成
+- **Codex 16K 紧凑 Catalog 生成器与网关一键复制**（`model_catalog.py` / `studio_router.py` / `index.html` / `app.js`）：
+  - 新增 `build_codex_model_catalog()` 与只读端点 `GET /api/gateway/codex-catalog`，并在「OpenAI / Ollama 网关」页提供 **「📦 复制精简 Codex Catalog (省 Token)」** 一键复制入口；
+  - 在 100% 保留 `apply_patch` / `rg` / 并行工具 / Skills 完整读取 / 非破坏性 Git 纪律与简体中文规范的前提下，将 `base_instructions` 从 `17,811` 字符（~5,100 tokens）精简至 `1,041` 字符（~300 tokens），关闭 `include_plugin_usage_instructions` 与 `include_apps_usage_instructions` 冗余说明注入（不禁用 MCP 工具）；
+  - 16K 模型默认收紧 `truncation_policy.limit = 3200`、`auto_compact_token_limit = 13800`、`default_reasoning_level = "medium"`、`max_output_tokens = 6144`，并加入「大文件（>150行）分块补丁防截断」约束；32K 模型（`gemma4-12b-qat`）保留 `32768 / 26000 / 6000 / 8192`。
+- **Responses API `finish_reason == "length"` → `incomplete` 状态透传**（`coding_gateway_adapter.py`）：
+  - `chat_resp_to_responses_resp()` 与 `stream_chat_to_responses_sse()` 同步追踪 `finish_reason`，当上游因输出上限截断（`"length"`）时正确返回 `status: "incomplete"`、`incomplete_details: {"reason": "max_output_tokens"}` 及 SSE `event: response.incomplete` 事件。
+- **SSE 12s 保活心跳与 `<tool_call>` 提前发射 `output_item.added`**（`gateway_router.py` / `coding_gateway_adapter.py`）：
+  - 新增共享异步包装器 `_sse_with_keepalive()` 统一接管 `/v1/responses`、`/v1/chat/completions` 与 `/v1/messages` SSE 流式出口，静默超 `12s` 自动下发标准 `: keepalive\n\n` 注释保活并在客户端断开时即时回收；
+  - `wrap_openai_stream_with_tool_repair()` 在缓冲 `<tool_call>` 期间一旦嗅探到工具名即提前下发占位 delta，使 `stream_chat_to_responses_sse()` 立刻发出 `response.output_item.added`，闭合时复用同一 `index` 补发参数。
+- 新增 5 项红灯先验 TDD 测试，全量回归升级至 **104/104 全通过**（`compileall` & `node --check` 零告警）。
+
 ## v0.0.8 (2026-12-10) — 流式中继首连 SSL EOF 自愈、Gemma 4 MTP 实机提速与全预设实证闭环
 - **内核流式中继首连瞬态 SSL EOF 自动重连自愈**（`bridge_adapter.py`）：
   - 修复 `exec_code_stream()` 将 `_ensure_stream_daemon_unlocked()` 置于 `try` 块外部导致新建/重连 HTTPS 握手遇 `[SSL: UNEXPECTED_EOF_WHILE_READING]` 时一次即中断对话的缺陷；
