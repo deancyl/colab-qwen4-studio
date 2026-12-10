@@ -1,5 +1,35 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.0.8 (2026-12-10) — 流式中继首连 SSL EOF 自愈、Gemma 4 MTP 实机提速与全预设实证闭环
+- **内核流式中继首连瞬态 SSL EOF 自动重连自愈**（`bridge_adapter.py`）：
+  - 修复 `exec_code_stream()` 将 `_ensure_stream_daemon_unlocked()` 置于 `try` 块外部导致新建/重连 HTTPS 握手遇 `[SSL: UNEXPECTED_EOF_WHILE_READING]` 时一次即中断对话的缺陷；
+  - 移入 `try` 保护内并对未吐字（`not yielded_any`）时的握手/瞬态 TLS/EOF 故障补充 3 次短退避重连（`0.8s / 1.8s / 3.0s`），已吐字或非瞬态业务错误（如认证失败/4xx/5xx）绝不重试。
+- **部署期与心跳期网络波动日志语义区分**（`runtime_manager.py`）：
+  - `_poll_remote_status_once()` 按 `check_liveness` 区分异常提示文案，部署追踪阶段（`check_liveness=False`）统一提示「部署进度查询遇瞬时网络波动（自动继续追踪）」，不再误打成「心跳轮询出现波动」。
+- **包含并汇总本轮已实机验证的全量稳定性与加速升级**：
+  - **Qwen4 无审查原位融合升级**（`SC117` / `OpenUncensored` 3 选 1 + `reasoning_effort` 思考双模透传，淘汰降速 ~80% 的动态 MoE LoRA）；
+  - **Gemma 4 26B-A4B 同仓 Q8_0 MTP 实机提速兑现**：Free T4 实测去掉 `--lazy-mode on` 与 `--swa-full` 后冷首轮从 `3.3 t/s` 跃升至 **`57.6 t/s`**，稳态代码 Decode **`57.6~57.9 tok/s`（+28%）**、MTP 接受率 **`63.2%~66.9%`**、显存反降至 **`14.2 GiB`**；
+  - **全仓 8 项隐患闭环 + Codex Responses 半截 JSON 修复与 `response.failed` SSE 事件**：`AtomicChat` 精确前缀锚定防双倍下载、跨架构外挂 MTP 双端护栏、中立采样收敛、以及全链路瞬态 SSL EOF 退避保卡；
+  - 新增红灯先验 TDD 测试，全量回归升级至 **99/99 全通过**（`compileall` & `node --check` 零告警）。
+
+## v0.0.7 (2026-12-10) — SC117 / OpenUncensored 原位融合满速无审查重构、Qwen4 思考透传与全链路 SSL EOF 自愈
+- **基于 7,566 次横评与 HuggingFace 实证重构 Qwen4 无审查选型**（`model_catalog.py` / `coding_gateway_adapter.py` / `index.html` / `styles.css` / `app.js` / `main.py` / `studio_router.py`）：
+  - **淘汰慢速动态 LoRA 坑**：依据 `SC117` 官方 README 实测（`llama.cpp` 3D MoE 动态 `--lora` 解码暴跌 **-80.4%**），彻底移除场景 4 默认动态挂 Heretic LoRA 开关，高级专家抽屉补充 `SC117 P3 Rank-2 LoRA (65.9 MiB)` 并诚实标红降速警告；
+  - **原位融合双主力满速无审查**：新增 **`sc117-qwen4-abliterated`**（`SC117/Qwen4-35B-A3B-abliterated-UD-GGUF`，Free T4 `UD-IQ2_XS` `12.06G+10.73G` 小表 / Pro `UD-Q3_K_XL`~`UD-Q4_K_XL`，内置 2026-12-07 官方 MTP 与 `mmproj-BF16.gguf`，零降智且评委总拒答 **9.7%** 最低）与 **`openuncensored-qwen4-bartowski`**（`bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF`，Free T4 `IQ2_XS` `21.97G` 单文件含内置 Q4_0 MTP 与 `mmproj-f16.gguf`，中文关思考拒答 **12%** 最低，短剧推荐）；
+  - 修正 `AtomicChat` 预设的 `source_base_repo` 与同仓 `mmproj-Qwen4-35B-A3B-F16.gguf` 归属；修正 `parse_gguf_siblings` 优先真 `f16` 而非 `bf16` 视觉投影（Tesla T4 友好）；
+  - 场景 4 下方采用遵循 `modern-web-guidance`（`forms` + `brand-consistent-forms`）的原生 `<fieldset>` + `<legend>` + 3 选 1 单选组（`🏆 SC117` / `🎬 OpenUncensored` / `🛡️ 官方原版`），并持久化 `default_qwen4_variant`；旧 Heretic-v2 迁移横幅一键切换升级为 SC117 / OpenUncensored；
+  - **Qwen4 `reasoning_effort` 思考开关双模透传**：`resolve_thinking_params()` 与 `map_reasoning_effort_to_llama()` 同步注入 `enable_thinking` 与 `reasoning_effort`（`"off"` / `"low"` / `"medium"` / `"high"`），确保聊天页「快速直答」真正关闭 Qwen4 思考（发挥 OpenUncensored 12% 最低拒答）、「深度推理」真正激活 SC117 `high` 精修。
+- **全链路瞬态 `SSL: UNEXPECTED_EOF_WHILE_READING` 退避重试与保卡自愈**（`bridge_worker_cli.py` / `bridge_adapter.py` / `runtime_manager.py` / `model_catalog.py` / `app.js`）：
+  - **Drive 探测重试 + 缓存主号保护**：`_urlopen_json_with_retry` / `_urlopen_bytes_with_retry` 遇瞬态 TLS EOF / 代理断流自动退避重试 3 次（0.8s/1.8s/3.2s）；若已配置缓存主号仅因瞬态 TLS 断流失败，禁止误弹其他小号的「创建免费 GCP 项目」引导；
+  - **Colab T4 抢卡后首连保卡重试**：`RuntimeManager._run_with_transient_retry` 包裹分配显卡后的目录初始化、`upload_file(worker.py)` 与 `launch_code`（退避 2s/4s/6s，支持随时取消），彻底杜绝因代理瞬断直接销毁刚抢到的 T4 显卡；
+  - `bridge_adapter.py` 将 `prepare_drive_docs` / `drive_list_docs` 纳入幂等列表并支持瞬态 SSL EOF 退避重试；`model_catalog.py` 为 HF 仓库探测增加退避重试；前端部署终态切换自动触发 `refreshAccounts(true)`，清除过期 `1 运行中` 徽章。
+- **全预设/全家族实证排查 8 项高危瓶颈一次闭环**（`model_catalog.py` / `remote_qwen4_worker.py` / `runtime_manager.py` / `bridge_adapter.py` / `bridge_worker_cli.py` / `app.js`）：
+  - **Gemma 4 26B 双仓同源 MTP 精准配对与显性告警**：非 QAT 开看图仓（`unsloth/gemma-4-26B-A4B-it-GGUF`）改用同仓原配 `MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf`（440.4 MiB，共享主模型 KV Cache），QAT 关看图仓用同仓 `Q4_0`（240.3 MiB），修正 `EXTERNAL_MTP_PRESETS` 仓库映射，前端同仓优先绑定，远端缺失外挂 MTP 时显性上报 `mtp_fallback_warning`；
+  - **按家族精准化 `--swa-full` / `--lazy-mode` / 采样参数**：`--swa-full` 与 `--lazy-mode on` 收敛为仅对 `qwen4` 开启（为 Gemma 4 释放 ~1 GB SWA 显存并消除 Gemma 4 / Qwen3.5 首句 `3.3 t/s` 懒加载冷颤）；`presence-penalty=1.5` 与 `preserve_thinking` 收敛为仅对 `qwen4`/`qwen3.5` 生效，`gemma4`/`generic` 保持中性 `0.0`；
+  - **消除社区仓重复/误拉文件**：`AtomicChat` 预设与 `parse_gguf_siblings` 根目录分片 pattern 锚定为无前导 `*` 精确前缀（`AD-IQ3_S` 由 57.9G 降至 28.95G、`AD-Q4_K_M` 由 71.9G 降至 35.93G）；`unsloth Q4_K_M` 锁定 `UD-Q4_K_M/*`，主权重 `snapshot_download` 默认加 `ignore_patterns=["MTP/*", "mtp_patch/*", "*LoRA*", "*lora*"]`；
+  - **跨架构外挂 MTP 双端护栏 + WebSocket 断流保卡**：高级抽屉切模型预设同步重置 MTP/LoRA，后端 `is_compatible_external_mtp()` 自动拦截跨家族/跨尺寸外挂 MTP；三层重试词表补齐 `Connection was lost.` / `Connection is already closed.`，并修复心跳恢复漏打正常日志的小缺陷。
+- 新增 11 项红灯先行 TDD 测试，全量回归升级至 **95/95 全通过**，实时 HF 全仓 9 仓/37 量化/16 场景复验 **`0` 问题**（`compileall` & `node --check` 零告警）。
+
 ## v0.0.6 (2026-12-09) — Free T4 多模型黄金引擎（Gemma 4 / Qwen3.5）、2 步傻瓜化部署台、动态模型标识与 5 项实锤 Debug 修复
 - **Free T4 多模型黄金引擎与通用家族化 MTP 加速**（`model_catalog.py` / `remote_qwen4_worker.py` / `runtime_manager.py`）：
   - 新增 `detect_model_family()`（精确区分 `qwen4` / `gemma4` / `qwen3.5` / `generic`）与 4 个经 HuggingFace 字节级实证核验的 Free T4 精选预设：**Gemma 4 26B-A4B**（`UD-Q3_K_XL` `12.02G` + `mmproj` `1.11G` + `235MB` 官方 MTP）、**Gemma 4 26B-A4B QAT 4-bit**（Google 官方量化感知 `13.27G` 近无损版）、**Gemma 4 12B QAT**（`6.26G` + `163MB` 统一视觉 + `433MB` MTP 3.1× 提速 + `32K` 长上下文）、**Qwen3.5-35B-A3B**（`UD-IQ3_XXS` `12.18G` 全显存 + 视觉，无 20B N-gram 爆内存表）；

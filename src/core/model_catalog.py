@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import re
+import time
 import urllib.parse
 from typing import Any, Dict, List, Optional
 
@@ -24,6 +25,9 @@ DEFAULT_MMPROJ_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 DEFAULT_MMPROJ_FILE = "mmproj-F16.gguf"
 DEFAULT_MTP_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 DEFAULT_LORA_REPO = "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF"
+DEFAULT_SC117_REPO = "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+DEFAULT_OPENUNCENSORED_GGUF_REPO = "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF"
+DEFAULT_QWEN4_VARIANT = "sc117"
 DEFAULT_SCENARIO_ID = "code_vision_pro"
 
 
@@ -39,6 +43,29 @@ def detect_model_family(repo_id: str) -> str:
     return "generic"
 
 
+def is_compatible_external_mtp(model_repo: str, model_family: str, mtp_file: str) -> bool:
+    """Guard against mounting a cross-family or cross-size external MTP drafter onto a different base model."""
+    mf = (mtp_file or "").strip().lower()
+    if not mf:
+        return True
+    fam = (model_family or detect_model_family(model_repo)).strip().lower()
+    repo_low = (model_repo or "").strip().lower()
+
+    if "gemma-4" in mf or "gemma4" in mf:
+        if fam != "gemma4":
+            return False
+        if "26b" in mf and "12b" in repo_low:
+            return False
+        if "12b" in mf and "26b" in repo_low:
+            return False
+        return True
+    if "qwen4" in mf or "qwen-4" in mf:
+        return fam == "qwen4"
+    if "qwen3.5" in mf or "qwen-3.5" in mf:
+        return fam == "qwen3.5"
+    return True
+
+
 EXTERNAL_MTP_PRESETS: List[Dict[str, str]] = [
     {
         "id": "",
@@ -48,15 +75,15 @@ EXTERNAL_MTP_PRESETS: List[Dict[str, str]] = [
     },
     {
         "id": "gemma4-26b-mtp-q4",
-        "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+        "repo": "unsloth/gemma-4-26B-A4B-it-qat-GGUF",
         "file": "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf",
-        "label": "Gemma 4 26B-A4B 官方 MTP Q4_0（235 MiB · Free T4 推荐 · +62% 提速）",
+        "label": "Gemma 4 26B-A4B QAT 官方 MTP Q4_0（240 MiB · QAT 版 Free T4 推荐 · 0.73 接受率）",
     },
     {
         "id": "gemma4-26b-mtp-q8",
         "repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
         "file": "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
-        "label": "Gemma 4 26B-A4B 官方 MTP Q8_0（430 MiB · Pro 推荐）",
+        "label": "Gemma 4 26B-A4B 官方 MTP Q8_0（440 MiB · 非 QAT 开看图 / Pro 推荐 · 0.72 接受率）",
     },
     {
         "id": "gemma4-12b-mtp-q8",
@@ -83,13 +110,19 @@ LORA_PRESETS: List[Dict[str, str]] = [
         "id": "",
         "repo": "",
         "file": "",
-        "label": "不加载 LoRA 补丁（保持底座原样）",
+        "label": "不加载 LoRA 补丁（推荐 · 零 MoE 掉速）",
+    },
+    {
+        "id": "sc117-p3-lora",
+        "repo": DEFAULT_SC117_REPO,
+        "file": "Qwen4-35B-A3B-abliterated-P3-LoRA-r2-F16.gguf",
+        "label": "SC117 P3 Rank-2 LoRA（65.9 MiB · ⚠️ 动态 MoE LoRA 降速 ~80%，日常全速请直选 SC117 融合仓）",
     },
     {
         "id": "heretic-v2-lora",
         "repo": DEFAULT_LORA_REPO,
         "file": "lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf",
-        "label": "Heretic-v2 无审查 LoRA（199 MiB · 强推叠加官方 UD-IQ2_XXS，免下 21GB 巨表！）",
+        "label": "Heretic-v2 无审查 LoRA（199 MiB · ⚠️ 动态 MoE LoRA 降速 ~80%，仅作兼容保留）",
     },
 ]
 
@@ -118,7 +151,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
             {"id": "UD-Q2_K_XL", "label": "UD-Q2_K_XL", "patterns": ["UD-Q2_K_XL/*"]},
             {"id": "UD-Q3_K_XL", "label": "UD-Q3_K_XL", "patterns": ["UD-Q3_K_XL/*"]},
             {"id": "UD-Q4_K_XL", "label": "UD-Q4_K_XL (~23GB · Pro L4 动态 MoE 缓存 / A100 推荐)", "patterns": ["UD-Q4_K_XL/*"]},
-            {"id": "Q4_K_M", "label": "Q4_K_M (A100/H100 推荐)", "patterns": ["*Q4_K_M*"]},
+            {"id": "Q4_K_M", "label": "UD-Q4_K_M (A100/H100 推荐)", "patterns": ["UD-Q4_K_M/*"]},
         ],
         "mmproj_repo": "unsloth/Qwen4-35B-A3B-GGUF",
         "mmproj_file": "mmproj-F16.gguf",
@@ -126,57 +159,101 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "notes": "官方原版 Qwen4-35B-A3B，自带多模态 mmproj-F16.gguf。",
     },
     {
-        "id": "atomicchat-qwen4-uncensored",
-        "label": "Qwen4-35B-A3B-Uncensored (OpenUncensored · AtomicChat GGUF)",
-        "repo_id": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "id": "sc117-qwen4-abliterated",
+        "label": "Qwen4-35B-A3B 无审查 · SC117 综合推荐 (原位融合 UD-GGUF · 9.7% 最低拒答)",
+        "repo_id": DEFAULT_SC117_REPO,
+        "source_base_repo": "Qwen/Qwen4-35B-A3B",
+        "model_alias": "qwen4-35b-a3b-sc117",
+        "family": "qwen4",
+        "default_quant_free": "UD-IQ2_XS",
+        "default_quant_pro": "UD-Q3_K_XL",
+        "quants": [
+            {"id": "UD-IQ2_XS", "label": "UD-IQ2_XS (12.06G+10.73G 小表 · Free T4 首选 · 内置 MTP)", "patterns": ["UD-IQ2_XS/*"]},
+            {"id": "UD-Q2_K_XL", "label": "UD-Q2_K_XL (15.05G+10.73G · T4/L4)", "patterns": ["UD-Q2_K_XL/*"]},
+            {"id": "UD-Q3_K_XL", "label": "UD-Q3_K_XL (18.03G+10.73G · Pro L4 24GB 推荐)", "patterns": ["UD-Q3_K_XL/*"]},
+            {"id": "UD-IQ4_XS", "label": "UD-IQ4_XS (19.11G+10.73G · Pro L4 高精度)", "patterns": ["UD-IQ4_XS/*"]},
+            {"id": "UD-Q4_K_M", "label": "UD-Q4_K_M (22.04G+10.73G · Pro/A100)", "patterns": ["UD-Q4_K_M/*"]},
+            {"id": "UD-Q4_K_XL", "label": "UD-Q4_K_XL (23.02G+10.73G · A100/H100 满血)", "patterns": ["UD-Q4_K_XL/*"]},
+        ],
+        "mmproj_repo": DEFAULT_SC117_REPO,
+        "mmproj_file": "mmproj-BF16.gguf",
+        "is_qwen4": True,
+        "notes": "7,566 次横评综合第一：MMLU 74.7% / HumanEval 93.3% 零降智，总拒答率 9.7% 全场最低；原位静态融合无 LoRA 掉速，10.73G 小表不爆 Free 内存，Shard 1 内置最新官方 MTP。",
+    },
+    {
+        "id": "openuncensored-qwen4-bartowski",
+        "label": "Qwen4-35B-A3B 无审查 · OpenUncensored 短剧推荐 (bartowski GGUF · 中文关思考 12%)",
+        "repo_id": DEFAULT_OPENUNCENSORED_GGUF_REPO,
         "source_base_repo": "OpenUncensored/Qwen4-35B-A3B-Uncensored",
-        "model_alias": "qwen4-35b-a3b-uncensored",
+        "model_alias": "qwen4-35b-a3b-openuncensored",
+        "family": "qwen4",
+        "default_quant_free": "IQ2_XS",
+        "default_quant_pro": "IQ3_XXS",
+        "quants": [
+            {"id": "IQ2_XS", "label": "IQ2_XS (21.97G 单文件 · Free T4 首选 · 内置 Q4_0 MTP)", "patterns": ["OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ2_XS.gguf"]},
+            {"id": "IQ2_S", "label": "IQ2_S (22.86G 单文件 · T4 均衡)", "patterns": ["OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ2_S.gguf"]},
+            {"id": "IQ3_XXS", "label": "IQ3_XXS (26.00G · Pro L4 推荐)", "patterns": ["OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ3_XXS.gguf"]},
+            {"id": "IQ4_XS", "label": "IQ4_XS (30.01G · Pro L4/A100)", "patterns": ["OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ4_XS.gguf"]},
+            {"id": "Q4_K_M", "label": "Q4_K_M (34.75G · A100/H100 推荐)", "patterns": ["OpenUncensored_Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"]},
+        ],
+        "mmproj_repo": DEFAULT_OPENUNCENSORED_GGUF_REPO,
+        "mmproj_file": "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
+        "is_qwen4": True,
+        "notes": "基于官方 OpenUncensored/Qwen4-35B-A3B-Uncensored 的全档位 imatrix 量化：中文关闭思考拒答仅 12%（关键词 1.3%）全场最放得开，内置 Q4_0 MTP 且无 LoRA 掉速，短剧批量写作首选。",
+    },
+    {
+        "id": "atomicchat-qwen4-uncensored",
+        "label": "Qwen4-35B-A3B-Uncensored (AtomicChat 独立消融 · 中文 C-Eval 85.3% / 数学 98%)",
+        "repo_id": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "source_base_repo": "Qwen/Qwen4-35B-A3B",
+        "model_alias": "qwen4-35b-a3b-atomicchat",
+        "family": "qwen4",
         "default_quant_free": "AD-IQ2_XXS",
         "default_quant_pro": "AD-IQ3_S",
         "quants": [
             {
                 "id": "AD-IQ2_XXS",
-                "label": "AD-IQ2_XXS (Free T4 16GB 首选)",
-                "patterns": ["*AD-IQ2_XXS*.gguf"],
+                "label": "AD-IQ2_XXS (10.82G+10.73G · Free T4 16GB)",
+                "patterns": ["Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-*.gguf"],
             },
             {
                 "id": "AD-IQ2_XS",
-                "label": "AD-IQ2_XS (T4/L4 均衡)",
-                "patterns": ["*AD-IQ2_XS*.gguf"],
+                "label": "AD-IQ2_XS (11.84G+10.73G · T4/L4 均衡)",
+                "patterns": ["Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-*.gguf"],
             },
             {
                 "id": "AD-IQ3_S",
-                "label": "AD-IQ3_S (Pro L4 24GB 推荐)",
-                "patterns": ["*AD-IQ3_S*.gguf"],
+                "label": "AD-IQ3_S (18.22G+10.73G · Pro L4 24GB)",
+                "patterns": ["Qwen4-35B-A3B-Uncensored-AD-IQ3_S-*.gguf"],
             },
             {
                 "id": "AD-IQ4_XS",
                 "label": "AD-IQ4_XS (高显存推荐)",
-                "patterns": ["*AD-IQ4_XS*.gguf"],
+                "patterns": ["Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-*.gguf"],
             },
             {
                 "id": "AD-Q4_K_M",
                 "label": "AD-Q4_K_M (A100/H100 推荐)",
-                "patterns": ["*AD-Q4_K_M*.gguf"],
+                "patterns": ["Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-*.gguf"],
             },
         ],
-        "mmproj_repo": "unsloth/Qwen4-35B-A3B-GGUF",
-        "mmproj_file": "mmproj-F16.gguf",
+        "mmproj_repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "mmproj_file": "mmproj-Qwen4-35B-A3B-F16.gguf",
         "is_qwen4": True,
-        "notes": "源自 OpenUncensored/Qwen4-35B-A3B-Uncensored 的 GGUF 量化版，自动复用官方 mmproj-F16.gguf 支持视觉。",
+        "notes": "AtomicChat 独立消融 GGUF：C-Eval 85.3%、GSM8K 98.0% 略高于原版，但总拒答率 17.7% 高于 SC117 (9.7%) 与 OpenUncensored (12%)。",
     },
     {
         "id": "heretic-qwen4-uncensored",
-        "label": "Qwen4-35B-A3B-Uncensored Heretic v2 (OS-Software GGUF)",
+        "label": "Qwen4-35B-A3B-Uncensored Heretic v2 (旧版兼容 · 20.3G 大表不推荐 T4)",
         "repo_id": "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
-        "source_base_repo": "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+        "source_base_repo": "Qwen/Qwen4-35B-A3B",
         "model_alias": "qwen4-35b-a3b-heretic",
         "default_quant_free": "GSQ-RCO-IQ2_S",
         "default_quant_pro": "GSQ-RCO-IQ3_XXS",
         "quants": [
             {
                 "id": "GSQ-RCO-IQ2_S",
-                "label": "GSQ-RCO-IQ2_S (Free T4 推荐)",
+                "label": "GSQ-RCO-IQ2_S (含 20.3G 大表 · T4 易换页掉速)",
                 "patterns": ["*GSQ-RCO-IQ2_S*.gguf"],
             },
             {
@@ -204,7 +281,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "mmproj_file": "mmproj-F16.gguf",
         "is_qwen4": True,
         "family": "qwen4",
-        "notes": "Heretic v2 去审查版本 GGUF，注意其 20.3 GiB Q8 N-gram 表超出 Free 12.7 GB 内存，T4 强烈建议改用官方 UD-IQ2_XXS 叠加 199 MiB Heretic LoRA。",
+        "notes": "旧版 Heretic v2 独立仓含 20.3 GiB Q8 N-gram 表，Free T4 仅 12.7 GB 内存会严重掉速；强烈推荐直接选用 SC117 或 OpenUncensored 原位融合满速仓。",
     },
     {
         "id": "gemma4-26b-a4b",
@@ -216,7 +293,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "default_quant_free": "UD-Q3_K_XL",
         "default_quant_pro": "UD-Q4_K_XL",
         "default_mtp_draft_max": 4,
-        "default_mtp_file_free": "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf",
+        "default_mtp_file_free": "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
         "default_mtp_file_pro": "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
         "quants": [
             {"id": "UD-Q3_K_XL", "label": "UD-Q3_K_XL (12.02 GiB · Free T4 全显存+视觉首选)", "patterns": ["*UD-Q3_K_XL*.gguf"]},
@@ -327,15 +404,16 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
     },
     {
         "id": "qwen4_fast_uncensored",
-        "badge": "支持无审查",
+        "badge": "SC117 / 短剧",
         "icon": "🔓",
         "title": "Qwen4 极速 / 无审查模式",
-        "subtitle": "Qwen4 官方 UD-IQ2_XXS + 可选 199MB LoRA",
-        "speed_hint": "75–110 tok/s · 避开 32GB 大表坑",
-        "desc": "锁定官方小表底座与内置 MTP；勾选「解除内容审查」自动挂载 199MB Heretic-v2 LoRA。",
+        "subtitle": "SC117 / OpenUncensored 原位融合 · 内置 MTP 零掉速",
+        "speed_hint": "75–110 tok/s · 拒答低至 9.7% / 12%",
+        "desc": "综合最稳/开思考精修选 SC117（零降智、总拒答 9.7%）；中文短剧/关思考选 OpenUncensored（中文拒答 12%），均已静态融合无 LoRA 掉速。",
         "default_vision": False,
         "supports_vision": True,
         "supports_uncensored": True,
+        "default_qwen4_variant": DEFAULT_QWEN4_VARIANT,
     },
 ]
 
@@ -345,7 +423,8 @@ def resolve_scenario_deploy_config(
     *,
     mode: str = "free",
     enable_vision: Optional[bool] = None,
-    uncensored: bool = False,
+    uncensored: Optional[bool] = None,
+    qwen4_variant: str = "",
 ) -> Dict[str, Any]:
     """Resolve a user-facing 1-click scenario card into an exact, validated deploy parameter dict."""
     sid = (scenario_id or DEFAULT_SCENARIO_ID).strip().lower()
@@ -405,15 +484,43 @@ def resolve_scenario_deploy_config(
 
     if sid == "qwen4_fast_uncensored":
         vis = (is_pro if enable_vision is None else bool(enable_vision))
+        var_clean = str(qwen4_variant or "").strip().lower()
+        if var_clean not in {"sc117", "openuncensored", "official"}:
+            if uncensored is False:
+                var_clean = "official"
+            else:
+                var_clean = DEFAULT_QWEN4_VARIANT
+
+        if var_clean == "openuncensored":
+            q_repo = DEFAULT_OPENUNCENSORED_GGUF_REPO
+            q_alias = "qwen4-35b-a3b-openuncensored"
+            q_quant = "IQ3_XXS" if is_pro else "IQ2_XS"
+            q_mm_repo = DEFAULT_OPENUNCENSORED_GGUF_REPO
+            q_mm_file = "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf"
+        elif var_clean == "official":
+            q_repo = DEFAULT_MODEL_REPO
+            q_alias = "qwen4-35b-a3b"
+            q_quant = "UD-IQ3_XXS" if is_pro else "UD-IQ2_XXS"
+            q_mm_repo = DEFAULT_MMPROJ_REPO
+            q_mm_file = DEFAULT_MMPROJ_FILE
+        else:
+            var_clean = "sc117"
+            q_repo = DEFAULT_SC117_REPO
+            q_alias = "qwen4-35b-a3b-sc117"
+            q_quant = "UD-Q3_K_XL" if is_pro else "UD-IQ2_XS"
+            q_mm_repo = DEFAULT_SC117_REPO
+            q_mm_file = "mmproj-BF16.gguf"
+
         return {
             "scenario_id": "qwen4_fast_uncensored",
-            "model_repo": DEFAULT_MODEL_REPO,
-            "model_alias": "qwen4-35b-a3b",
-            "quant": "UD-IQ3_XXS" if is_pro else "UD-IQ2_XXS",
+            "qwen4_variant": var_clean,
+            "model_repo": q_repo,
+            "model_alias": q_alias,
+            "quant": q_quant,
             "ctx_size": 32768 if is_pro else 16384,
             "enable_vision": vis,
-            "mmproj_repo": DEFAULT_MMPROJ_REPO,
-            "mmproj_file": DEFAULT_MMPROJ_FILE,
+            "mmproj_repo": q_mm_repo,
+            "mmproj_file": q_mm_file,
             "mtp_draft_max": 3,
             "mtp_model_repo": "",
             "mtp_model_file": "",
@@ -424,8 +531,8 @@ def resolve_scenario_deploy_config(
             "moe_cache_mib": 0,
             "moe_cache_cpu_share": 0.0,
             "n_parallel": 1,
-            "lora_repo": DEFAULT_LORA_REPO if uncensored else "",
-            "lora_file": "lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf" if uncensored else "",
+            "lora_repo": "",
+            "lora_file": "",
             "enable_tunnel": False,
         }
 
@@ -433,6 +540,11 @@ def resolve_scenario_deploy_config(
     vis = True if enable_vision is None else bool(enable_vision)
     use_qat = bool(is_pro or (not vis))
     repo = "unsloth/gemma-4-26B-A4B-it-qat-GGUF" if use_qat else "unsloth/gemma-4-26B-A4B-it-GGUF"
+    mtp_file = (
+        ("MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf" if is_pro else "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf")
+        if use_qat
+        else "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf"
+    )
     return {
         "scenario_id": "code_vision_pro",
         "model_repo": repo,
@@ -444,7 +556,7 @@ def resolve_scenario_deploy_config(
         "mmproj_file": "mmproj-F16.gguf",
         "mtp_draft_max": 4,
         "mtp_model_repo": repo,
-        "mtp_model_file": "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf" if is_pro else "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf",
+        "mtp_model_file": mtp_file,
         "kv_cache_type": "q8_0" if is_pro else "q4_0",
         "sampling_profile": "coding",
         "cache_reuse": 256,
@@ -562,11 +674,11 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
             if parent_dir:
                 quant_key = f"{parent_dir}/{q_name}"
                 display_label = f"{q_name} [{parent_dir}]"
-                pattern = f"{parent_dir}/*{q_name}*.gguf" if _SHARD_RE.search(base) else norm_fn
+                pattern = f"{parent_dir}/{stem}-*.gguf" if _SHARD_RE.search(base) else norm_fn
             else:
                 quant_key = q_name
                 display_label = q_name
-                pattern = f"*{q_name}*.gguf" if _SHARD_RE.search(base) else norm_fn
+                pattern = f"{stem}-*.gguf" if _SHARD_RE.search(base) else norm_fn
 
         slot = grouped.setdefault(
             quant_key,
@@ -586,7 +698,12 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
             "files": files,
         })
 
-    mmproj_files.sort(key=lambda x: (0 if "f16" in x.lower() else 1, x))
+    mmproj_files.sort(
+        key=lambda x: (
+            0 if ("f16" in x.lower() and "bf16" not in x.lower()) else (1 if "bf16" in x.lower() else 2),
+            x,
+        )
+    )
     mtp_files.sort()
     lora_files.sort()
     chosen_mmproj = mmproj_files[0] if mmproj_files else ""
@@ -612,11 +729,40 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
     }
 
 
+def _httpx_get_with_retry(cli: Any, url: str, *, params: Optional[Dict[str, Any]] = None, delays: tuple[float, ...] = (0.8, 1.8, 3.0)) -> Any:
+    """Retry transient TLS EOF / proxy drop errors on HuggingFace Hub API probes."""
+    last_exc: Optional[BaseException] = None
+    for attempt in range(len(delays) + 1):
+        try:
+            return cli.get(url, params=params)
+        except Exception as exc:
+            low = f"{type(exc).__name__}: {exc}".lower()
+            is_transient = any(
+                tok in low
+                for tok in (
+                    "unexpected_eof_while_reading",
+                    "eof occurred in violation of protocol",
+                    "ssleoferror",
+                    "sslerror",
+                    "readerror",
+                    "connecterror",
+                    "remoteprotocolerror",
+                    "connection reset",
+                    "timed out",
+                )
+            )
+            last_exc = exc
+            if (not is_transient) or attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
+    raise last_exc or RuntimeError(f"GET {url} failed")
+
+
 def inspect_hf_model_repo(repo_input: str, *, http_proxy: str = "") -> Dict[str, Any]:
     """Inspect a HuggingFace repo via Hub API; suggest GGUF repos if user passed a Safetensors base repo."""
     repo_id = normalize_hf_repo_id(repo_input)
     with create_safe_httpx_client(http_proxy=http_proxy, timeout=20.0, follow_redirects=True) as cli:
-        r = cli.get(f"https://huggingface.co/api/models/{repo_id}")
+        r = _httpx_get_with_retry(cli, f"https://huggingface.co/api/models/{repo_id}")
         if r.status_code == 404:
             raise ValueError(f"HuggingFace 未找到仓库: {repo_id}")
         if r.status_code == 401 or r.status_code == 403:
@@ -643,7 +789,8 @@ def inspect_hf_model_repo(repo_input: str, *, http_proxy: str = "") -> Dict[str,
                     })
             seen = {s["repo_id"].lower() for s in suggestions}
             try:
-                sr = cli.get(
+                sr = _httpx_get_with_retry(
+                    cli,
                     "https://huggingface.co/api/models",
                     params={"search": model_tail, "limit": 12},
                 )

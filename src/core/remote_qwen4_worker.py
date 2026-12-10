@@ -134,7 +134,7 @@ def _assemble_llama_cmd(
         "--load-mode", "mmap",
         "--fit", "off",
     ]
-    if (not help_text) or ("--lazy-mode" in help_text):
+    if is_q4 and ((not help_text) or ("--lazy-mode" in help_text)):
         c.extend(["--lazy-mode", "on"])
     if (not help_text) or ("--no-warmup" in help_text):
         c.append("--no-warmup")
@@ -157,7 +157,8 @@ def _assemble_llama_cmd(
         cpu_share = max(0.0, min(float(moe_cache_cpu_share or 0.0), 1.0))
         if cpu_share > 0.0 and ((not help_text) or ("--moe-cache-cpu-share" in help_text)):
             c.extend(["--moe-cache-cpu-share", f"{cpu_share:.2f}"])
-    if fam == "gemma4":
+    is_qwen_fam = bool(is_q4 or fam == "qwen3.5")
+    if not is_qwen_fam:
         if sampling_profile == "coding":
             c.extend([
                 "--temp", "0.4",
@@ -192,9 +193,9 @@ def _assemble_llama_cmd(
         c.extend(["--cache-ram", str(int(cache_ram_mb))])
     if (not help_text) or ("--checkpoint-min-step" in help_text):
         c.extend(["--checkpoint-min-step", "4096"])
-    if (not help_text) or ("--swa-full" in help_text):
-        c.append("--swa-full")
     has_vision_active = bool(enable_vision and mmproj_file)
+    if is_q4 and ((not help_text) or ("--swa-full" in help_text)):
+        c.append("--swa-full")
     if int(cache_reuse or 0) > 0 and (not has_vision_active) and ((not help_text) or ("--cache-reuse" in help_text)):
         c.extend(["--cache-reuse", str(int(cache_reuse))])
     mtp_capable = bool(is_q4 or external_mtp_path)
@@ -336,6 +337,7 @@ def _snapshot_download_with_progress(
     local_dir,
     label,
     *,
+    ignore_patterns=None,
     overall_start=15.0,
     overall_end=60.0,
 ):
@@ -350,6 +352,8 @@ def _snapshot_download_with_progress(
             if not rfn:
                 continue
             if allow_patterns and not any(fnmatch.fnmatch(rfn, pat) for pat in allow_patterns):
+                continue
+            if ignore_patterns and any(fnmatch.fnmatch(rfn, pat) for pat in ignore_patterns):
                 continue
             sz = int(getattr(sib, "size", 0) or 0)
             if sz <= 0:
@@ -382,7 +386,12 @@ def _snapshot_download_with_progress(
                 "overall_percent": round(overall_end, 1),
             },
         )
-        snapshot_download(repo_id=repo_id, allow_patterns=allow_patterns, local_dir=local_dir)
+        snapshot_download(
+            repo_id=repo_id,
+            allow_patterns=allow_patterns,
+            ignore_patterns=ignore_patterns,
+            local_dir=local_dir,
+        )
         return
 
     pre_dir_bytes = _dir_bytes(local_dir)
@@ -447,7 +456,12 @@ def _snapshot_download_with_progress(
     mon = threading.Thread(target=_monitor, name="hf-dl-progress", daemon=True)
     mon.start()
     try:
-        snapshot_download(repo_id=repo_id, allow_patterns=allow_patterns, local_dir=local_dir)
+        snapshot_download(
+            repo_id=repo_id,
+            allow_patterns=allow_patterns,
+            ignore_patterns=ignore_patterns,
+            local_dir=local_dir,
+        )
     finally:
         stop_ev.set()
         mon.join(timeout=2.0)
@@ -667,6 +681,7 @@ def main():
         _snapshot_download_with_progress(
             repo_id=model_repo,
             allow_patterns=patterns,
+            ignore_patterns=["MTP/*", "mtp_patch/*", "*LoRA*", "*lora*"],
             local_dir=repo_model_dir,
             label=f"{model_repo} ({quant}){vision_note}",
             overall_start=16.0,
@@ -695,6 +710,7 @@ def main():
                     mmproj_file = cand
 
         external_mtp_path = ""
+        mtp_missing_warn = ""
         if mtp_draft_max > 0 and mtp_model_file and ".." not in mtp_model_file and not mtp_model_file.startswith("/"):
             mtp_repo_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", mtp_model_repo).strip("_") or "default"
             mtp_dir = f"{MODEL_DIR}/_mtp/{mtp_repo_slug}"
@@ -710,6 +726,14 @@ def main():
             cand_mtp = os.path.realpath(os.path.join(mtp_dir, mtp_model_file))
             if cand_mtp.startswith(os.path.realpath(mtp_dir) + os.sep) and os.path.isfile(cand_mtp):
                 external_mtp_path = cand_mtp
+            else:
+                mtp_missing_warn = f"未在 {mtp_model_repo} 找到指定外挂 MTP 文件 ({mtp_model_file})，已降级为标准解码"
+                write_status(
+                    "downloading_model",
+                    f"⚠️ {mtp_missing_warn}",
+                    mtp_enabled=False,
+                    mtp_fallback_warning=mtp_missing_warn,
+                )
 
         lora_path = ""
         if lora_file and ".." not in lora_file and not lora_file.startswith("/"):
@@ -895,7 +919,7 @@ def main():
         want_mtp = bool(mtp_draft_max > 0 and (is_qwen4 or bool(external_mtp_path)))
         mtp_enabled = want_mtp
         use_ext_mtp = bool(want_mtp and external_mtp_path)
-        mtp_fallback_warn = ""
+        mtp_fallback_warn = mtp_missing_warn
         oom_fallback_warn = ""
         eff_ctx = ctx_size
         eff_np = n_parallel

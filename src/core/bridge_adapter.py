@@ -18,12 +18,15 @@ except (ImportError, ValueError):
     from core.storage_utils import CREATE_NO_WINDOW, safe_decode  # type: ignore
 
 _WIN_ACCESS_RETRY_DELAYS: tuple[float, ...] = (0.15, 0.35, 0.75)
+_SSL_RETRY_DELAYS: tuple[float, ...] = (1.5, 3.0, 5.0)
 _IDEMPOTENT_ACTIONS = frozenset({
     "list_accounts",
     "list_runtimes",
     "stop_runtime",
     "upload_file",
     "download_file",
+    "prepare_drive_docs",
+    "drive_list_docs",
 })
 
 
@@ -47,6 +50,29 @@ def _venv_python(root: Path) -> Optional[Path]:
 def _is_transient_win_lock(text: str) -> bool:
     low = (text or "").lower()
     return any(tok in low for tok in ("winerror 5", "winerror 32", "permissionerror", "拒绝访问"))
+
+
+def _is_transient_network_ssl(text: str) -> bool:
+    low = (text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "unexpected_eof_while_reading",
+            "eof occurred in violation of protocol",
+            "ssleoferror",
+            "sslerror",
+            "ssl handshake",
+            "remotedisconnected",
+            "connectionreseterror",
+            "connection aborted",
+            "connection broken",
+            "connection was lost",
+            "connection is already closed",
+            "max retries exceeded",
+            "winerror 10054",
+            "timed out",
+        )
+    )
 
 
 class ColabBridgeAdapter:
@@ -129,9 +155,10 @@ class ColabBridgeAdapter:
             kwargs["creationflags"] = CREATE_NO_WINDOW
             kwargs["startupinfo"] = si
 
-        retry_delays = _WIN_ACCESS_RETRY_DELAYS if action in _IDEMPOTENT_ACTIONS else ()
+        can_retry = action in _IDEMPOTENT_ACTIONS
+        max_retries = max(len(_WIN_ACCESS_RETRY_DELAYS), len(_SSL_RETRY_DELAYS)) if can_retry else 0
         last_err: Optional[BridgeAdapterError] = None
-        for attempt in range(len(retry_delays) + 1):
+        for attempt in range(max_retries + 1):
             try:
                 proc = subprocess.run(cmd, **kwargs)
             except subprocess.TimeoutExpired as exc:
@@ -164,8 +191,11 @@ class ColabBridgeAdapter:
             code = str(parsed.get("code") or "BRIDGE_ERROR") if isinstance(parsed, dict) else "BRIDGE_ERROR"
             details = parsed.get("details") if isinstance(parsed, dict) else None
             last_err = BridgeAdapterError(msg, code=code, details=details)
-            if attempt < len(retry_delays) and _is_transient_win_lock(msg):
-                time.sleep(retry_delays[attempt])
+            if can_retry and attempt < len(_WIN_ACCESS_RETRY_DELAYS) and _is_transient_win_lock(msg):
+                time.sleep(_WIN_ACCESS_RETRY_DELAYS[attempt])
+                continue
+            if can_retry and attempt < len(_SSL_RETRY_DELAYS) and _is_transient_network_ssl(msg):
+                time.sleep(_SSL_RETRY_DELAYS[attempt])
                 continue
             raise last_err
 
@@ -386,9 +416,9 @@ class ColabBridgeAdapter:
         timeout_sec: float = 260.0,
     ) -> Iterator[str]:
         """Execute Python on Colab and yield stdout fragments in real time via a persistent iopub WebSocket hot-line."""
+        stream_retry_delays = (0.8, 1.8, 3.0)
         with self._stream_lock:
-            for attempt in range(2):
-                proc = self._ensure_stream_daemon_unlocked(account, session_name)
+            for attempt in range(len(stream_retry_delays) + 1):
                 req_id = uuid.uuid4().hex[:10]
                 req_bytes = (
                     json.dumps(
@@ -400,6 +430,7 @@ class ColabBridgeAdapter:
                 yielded_any = False
                 completed_cleanly = False
                 try:
+                    proc = self._ensure_stream_daemon_unlocked(account, session_name)
                     assert proc.stdin is not None and proc.stdout is not None
                     proc.stdin.write(req_bytes)
                     proc.stdin.flush()
@@ -434,14 +465,24 @@ class ColabBridgeAdapter:
                         elif etype == "done":
                             completed_cleanly = True
                             return
-                except BridgeAdapterError:
-                    if attempt == 0 and not yielded_any:
+                except BridgeAdapterError as exc:
+                    retryable = (
+                        not yielded_any
+                        and attempt < len(stream_retry_delays)
+                        and (
+                            exc.code in {"BRIDGE_STREAM_EOF", "BRIDGE_STREAM_INIT_ERROR"}
+                            or _is_transient_network_ssl(str(exc))
+                        )
+                    )
+                    if retryable:
                         self._close_stream_daemon_unlocked()
+                        time.sleep(stream_retry_delays[attempt])
                         continue
                     raise
                 except OSError as exc:
                     self._close_stream_daemon_unlocked()
-                    if attempt == 0 and not yielded_any:
+                    if not yielded_any and attempt < len(stream_retry_delays):
+                        time.sleep(stream_retry_delays[attempt])
                         continue
                     raise BridgeAdapterError(f"Colab 长驻流式管道异常: {exc}", code="BRIDGE_STREAM_IO") from exc
                 finally:

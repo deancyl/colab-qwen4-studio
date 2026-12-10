@@ -1596,10 +1596,10 @@ class TestModelsDriveAndDocEngine(unittest.TestCase):
         self.assertFalse(base["has_gguf"])
         self.assertEqual(base["safetensors_count"], 2)
 
-        # Quant patterns cover custom & preset repos
+        # Quant patterns cover custom & preset repos (anchored root prefix prevents duplicate subdir pulls)
         self.assertEqual(
             resolve_quant_patterns("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "AD-IQ2_XXS"),
-            ["*AD-IQ2_XXS*.gguf"],
+            ["Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-*.gguf"],
         )
 
     def test_uncensored_deploy_validation_and_remote_worker_warmup_http2(self):
@@ -1619,8 +1619,8 @@ class TestModelsDriveAndDocEngine(unittest.TestCase):
             )
             self.assertEqual(plan["model_repo"], "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF")
             self.assertEqual(plan["quant"], "AD-IQ2_XXS")
-            self.assertEqual(plan["mmproj_repo"], "unsloth/Qwen4-35B-A3B-GGUF")
-            self.assertEqual(plan["mmproj_file"], "mmproj-F16.gguf")
+            self.assertEqual(plan["mmproj_repo"], "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF")
+            self.assertEqual(plan["mmproj_file"], "mmproj-Qwen4-35B-A3B-F16.gguf")
             self.assertTrue(plan["is_qwen4"])
 
             script = build_remote_worker_script({**plan, "llama_tag": "b13075", "llama_port": 8081, "api_key": "k"})
@@ -4419,15 +4419,21 @@ class TestMultiModelAndGemma4MtpV005(unittest.TestCase):
         self.assertEqual(s3["quant"], "UD-IQ3_XXS")
         self.assertEqual(s3["mtp_draft_max"], 0)
 
-        # Scenario 4: qwen4_fast_uncensored -> official UD-IQ2_XXS + optional 199MB Heretic LoRA (never 32GB Heretic repo)
+        # Scenario 4: qwen4_fast_uncensored -> fused SC117 (default) / OpenUncensored / official, zero LoRA slowdown
+        s4_default = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", enable_vision=False)
+        self.assertEqual(s4_default["model_repo"], "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF")
+        self.assertEqual(s4_default["quant"], "UD-IQ2_XS")
+        self.assertEqual(s4_default["lora_file"], "")
+        self.assertEqual(s4_default["mtp_draft_max"], 3)
+
         s4_clean = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", enable_vision=False, uncensored=False)
         self.assertEqual(s4_clean["model_repo"], "unsloth/Qwen4-35B-A3B-GGUF")
         self.assertEqual(s4_clean["quant"], "UD-IQ2_XXS")
         self.assertEqual(s4_clean["lora_file"], "")
 
         s4_un = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", enable_vision=False, uncensored=True)
-        self.assertEqual(s4_un["model_repo"], "unsloth/Qwen4-35B-A3B-GGUF")
-        self.assertIn("Heretic-v2-LoRA.gguf", s4_un["lora_file"])
+        self.assertEqual(s4_un["model_repo"], "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF")
+        self.assertEqual(s4_un["lora_file"], "")
 
     def test_02_runtime_manager_auto_wires_gemma4_mtp_and_scenario_persistence(self):
         with tempfile.TemporaryDirectory() as td:
@@ -4684,7 +4690,8 @@ class TestSimpleDeployUiContractV005(unittest.TestCase):
         html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
         self.assertIn('id="scenario-card-grid"', html_txt)
         self.assertIn('id="simple-vision-toggle"', html_txt)
-        self.assertIn('id="simple-uncensored-toggle"', html_txt)
+        self.assertIn('id="wrap-qwen4-variant"', html_txt)
+        self.assertIn('name="qwen4-variant"', html_txt)
         self.assertIn('id="scenario-live-summary"', html_txt)
         for drawer_id in ("drawer-accounts", "drawer-drive", "drawer-advanced"):
             self.assertIn(f'id="{drawer_id}"', html_txt)
@@ -4697,9 +4704,9 @@ class TestSimpleDeployUiContractV005(unittest.TestCase):
         self.assertIn("scenario_presets", js_txt)
         self.assertIn("applyScenarioCard", js_txt)
         self.assertIn("simple-vision-toggle", js_txt)
-        self.assertIn("simple-uncensored-toggle", js_txt)
+        self.assertIn("qwen4-variant", js_txt)
         self.assertIn("scenario-live-summary", js_txt)
-        self.assertIn("Heretic-v2", js_txt)
+        self.assertIn("SC117", js_txt)
 
     def test_03_runtime_col_prevents_flex_shrink_clipping_and_defers_account_drawer_auto_open(self):
         css_txt = (TOOL_ROOT / "src" / "static" / "styles.css").read_text(encoding="utf-8")
@@ -4722,6 +4729,614 @@ class TestSimpleDeployUiContractV005(unittest.TestCase):
         self.assertNotIn('"🤖 Qwen4-35B-A3B"', js_txt)
         self.assertNotIn("Qwen4-35B-A3B 多模态对话", html_txt)
         self.assertNotIn("Qwen4-35B-A3B 推理服务已就绪", worker_txt)
+
+
+class TestV007Sc117OpenUncensoredAndSslRetry(unittest.TestCase):
+    """Red-first TDD tests for v0.0.7: SC117/OpenUncensored fused Qwen4, reasoning_effort passthrough, and SSL EOF retries."""
+
+    def test_01_sc117_openuncensored_catalog_presets_scenarios_and_zero_lora_penalty(self):
+        from core.model_catalog import (
+            LORA_PRESETS,
+            MODEL_PRESETS,
+            parse_gguf_siblings,
+            resolve_scenario_deploy_config,
+        )
+
+        by_id = {p["id"]: p for p in MODEL_PRESETS}
+        self.assertIn("sc117-qwen4-abliterated", by_id)
+        self.assertIn("openuncensored-qwen4-bartowski", by_id)
+        self.assertEqual(by_id["sc117-qwen4-abliterated"]["repo_id"], "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF")
+        self.assertEqual(by_id["sc117-qwen4-abliterated"]["default_quant_free"], "UD-IQ2_XS")
+        self.assertEqual(by_id["sc117-qwen4-abliterated"]["mmproj_file"], "mmproj-BF16.gguf")
+        self.assertEqual(
+            by_id["openuncensored-qwen4-bartowski"]["repo_id"],
+            "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF",
+        )
+        self.assertEqual(
+            by_id["openuncensored-qwen4-bartowski"]["source_base_repo"],
+            "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+        )
+        self.assertEqual(by_id["openuncensored-qwen4-bartowski"]["default_quant_free"], "IQ2_XS")
+        # AtomicChat is an independent abliteration from Qwen/Qwen4-35B-A3B (not OpenUncensored)
+        self.assertNotEqual(
+            by_id["atomicchat-qwen4-uncensored"].get("source_base_repo"),
+            "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+        )
+        # SC117 rank-2 LoRA added in expert dropdown with honest slowdown note
+        self.assertTrue(any("P3-LoRA-r2-F16.gguf" in str(x.get("file") or "") for x in LORA_PRESETS))
+
+        # Scenario 4 variants: all fused, zero dynamic LoRA slowdown
+        sc_cfg = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", qwen4_variant="sc117")
+        self.assertEqual(sc_cfg["model_repo"], "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF")
+        self.assertEqual(sc_cfg["quant"], "UD-IQ2_XS")
+        self.assertEqual(sc_cfg["lora_file"], "")
+        self.assertEqual(sc_cfg["mtp_draft_max"], 3)
+        self.assertEqual(sc_cfg["qwen4_variant"], "sc117")
+
+        ou_cfg = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", qwen4_variant="openuncensored")
+        self.assertEqual(ou_cfg["model_repo"], "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF")
+        self.assertEqual(ou_cfg["quant"], "IQ2_XS")
+        self.assertEqual(ou_cfg["mmproj_file"], "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf")
+        self.assertEqual(ou_cfg["lora_file"], "")
+        self.assertEqual(ou_cfg["mtp_draft_max"], 3)
+        self.assertEqual(ou_cfg["qwen4_variant"], "openuncensored")
+
+        ou_pro = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="pro", qwen4_variant="openuncensored")
+        self.assertEqual(ou_pro["quant"], "IQ3_XXS")
+
+        sc_pro = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="pro", qwen4_variant="sc117")
+        self.assertEqual(sc_pro["quant"], "UD-Q3_K_XL")
+
+        off_cfg = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", qwen4_variant="official")
+        self.assertEqual(off_cfg["model_repo"], "unsloth/Qwen4-35B-A3B-GGUF")
+        self.assertEqual(off_cfg["quant"], "UD-IQ2_XXS")
+        self.assertEqual(off_cfg["lora_file"], "")
+
+        # Verify parse_gguf_siblings classifies SC117 & bartowski files cleanly
+        parsed_sc = parse_gguf_siblings(
+            "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+            [
+                "UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00001-of-00002.gguf",
+                "UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00002-of-00002.gguf",
+                "Qwen4-35B-A3B-abliterated-P3-LoRA-r2-F16.gguf",
+                "mmproj-BF16.gguf",
+            ],
+        )
+        self.assertEqual([q["id"] for q in parsed_sc["quants"]], ["UD-IQ2_XS"])
+        self.assertEqual(parsed_sc["mmproj_file"], "mmproj-BF16.gguf")
+        self.assertEqual(parsed_sc["lora_files"], ["Qwen4-35B-A3B-abliterated-P3-LoRA-r2-F16.gguf"])
+
+        parsed_ou = parse_gguf_siblings(
+            "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF",
+            [
+                "OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ2_XS.gguf",
+                "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf",
+                "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-bf16.gguf",
+            ],
+        )
+        self.assertEqual([q["id"] for q in parsed_ou["quants"]], ["IQ2_XS"])
+        self.assertEqual(parsed_ou["mmproj_file"], "mmproj-OpenUncensored_Qwen4-35B-A3B-Uncensored-f16.gguf")
+
+    def test_02_qwen4_reasoning_effort_thinking_passthrough(self):
+        from core.coding_gateway_adapter import map_reasoning_effort_to_llama, resolve_thinking_params
+
+        fast_p = resolve_thinking_params("fast", "写一段短剧台词")
+        self.assertFalse(fast_p["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(fast_p["chat_template_kwargs"]["reasoning_effort"], "off")
+
+        deep_p = resolve_thinking_params("deep", "你好")
+        self.assertTrue(deep_p["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(deep_p["chat_template_kwargs"]["reasoning_effort"], "high")
+
+        off_m = map_reasoning_effort_to_llama("off")
+        self.assertEqual(off_m["chat_template_kwargs"]["reasoning_effort"], "off")
+        low_m = map_reasoning_effort_to_llama("low")
+        self.assertEqual(low_m["chat_template_kwargs"]["reasoning_effort"], "low")
+        med_m = map_reasoning_effort_to_llama("medium")
+        self.assertEqual(med_m["chat_template_kwargs"]["reasoning_effort"], "medium")
+        high_m = map_reasoning_effort_to_llama("high")
+        self.assertEqual(high_m["chat_template_kwargs"]["reasoning_effort"], "high")
+
+    def test_03_runtime_manager_ssl_retry_preserves_allocated_t4_gpu(self):
+        import threading
+        from core.runtime_manager import _is_transient_ssl_error
+
+        self.assertTrue(
+            _is_transient_ssl_error(
+                "HTTPSConnectionPool(host='8080-gpu-t4.prod.r.colab.dev', port=443): "
+                "Max retries exceeded with url: /api/kernels "
+                "(Caused by SSLError(SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING]')))"
+            )
+        )
+        self.assertFalse(_is_transient_ssl_error("HTTP 403 Forbidden: invalid API key"))
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            try:
+                attempts = {"n": 0}
+                cancel_ev = threading.Event()
+
+                def flaky_call():
+                    attempts["n"] += 1
+                    if attempts["n"] < 3:
+                        raise RuntimeError(
+                            "HTTPSConnectionPool: Max retries exceeded with url: /api/kernels "
+                            "(Caused by SSLError(SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING]')))"
+                        )
+                    return {"ok": True}
+
+                res = rt._run_with_transient_retry(
+                    acc="free-1",
+                    label="连接新节点初始化目录",
+                    fn=flaky_call,
+                    cancel_ev=cancel_ev,
+                    delays=(0.01, 0.01, 0.01),
+                )
+                self.assertEqual(res, {"ok": True})
+                self.assertEqual(attempts["n"], 3)
+            finally:
+                rt.shutdown()
+
+    def test_04_bridge_worker_drive_ssl_retry_and_cached_account_guard(self):
+        import ssl as _ssl
+        import urllib.error as _uerr
+        from unittest import mock
+        from core import bridge_worker_cli as bw
+
+        self.assertTrue(bw._is_transient_ssl_or_net_exc(_ssl.SSLEOFError(8, "EOF occurred in violation of protocol")))
+        self.assertTrue(bw._is_transient_ssl_or_net_exc(_uerr.URLError(_ssl.SSLEOFError(8, "UNEXPECTED_EOF_WHILE_READING"))))
+        self.assertFalse(bw._is_transient_ssl_or_net_exc(ValueError("bad json")))
+
+        # Test _urlopen_with_retry recovers on 3rd attempt after 2 SSL EOF drops
+        calls = {"n": 0}
+
+        class _FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"ok": true}'
+
+        def fake_urlopen(req, timeout=25.0):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise _uerr.URLError(_ssl.SSLEOFError(8, "[SSL: UNEXPECTED_EOF_WHILE_READING]"))
+            return _FakeResp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            status, data = bw._urlopen_json_with_retry(
+                "https://www.googleapis.com/drive/v3/about",
+                {"Authorization": "Bearer test"},
+                delays=(0.005, 0.005, 0.005),
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {"ok": True})
+        self.assertEqual(calls["n"], 3)
+
+        # Verify cached-primary-account SSL error guard prevents misleading CREATE_GCP_PROJECT on secondary account
+        res_fail = bw._build_drive_failure_result(
+            req_acc="auto",
+            pref_acc="",
+            cached_qp={"primary-acct": "proj-1"},
+            reasons=["primary-acct: [SSL: UNEXPECTED_EOF_WHILE_READING]", "alt: 该账号暂无 ACTIVE GCP 项目"],
+            action_by_acc={"alt": {"code": "CREATE_GCP_PROJECT", "account": "alt"}},
+            net_err_accounts={"primary-acct"},
+            quota_updates={},
+        )
+        self.assertFalse(res_fail["enabled"])
+        self.assertNotIn("action_required", res_fail)
+        self.assertIn("代理", res_fail["reason"])
+
+    def test_05_bridge_adapter_idempotent_ssl_eof_retry(self):
+        from core.bridge_adapter import _IDEMPOTENT_ACTIONS, _is_transient_network_ssl
+
+        self.assertIn("prepare_drive_docs", _IDEMPOTENT_ACTIONS)
+        self.assertIn("drive_list_docs", _IDEMPOTENT_ACTIONS)
+        self.assertTrue(_is_transient_network_ssl("SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING]')"))
+        self.assertTrue(_is_transient_network_ssl("RemoteDisconnected: Remote end closed connection"))
+        self.assertFalse(_is_transient_network_ssl("Session 'qwen4-studio' already exists"))
+
+    def test_06_v007_accessible_qwen4_radio_group_and_terminal_account_refresh(self):
+        import re as _re
+
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        css_txt = (TOOL_ROOT / "src" / "static" / "styles.css").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+
+        # modern-web-guidance forms + brand-consistent-forms: fieldset + legend + 3 visible native radios + accent-color fallback
+        m_fs = _re.search(r'<fieldset\b[^>]*id="wrap-qwen4-variant"[^>]*>(.*?)</fieldset>', html_txt, flags=_re.S | _re.I)
+        self.assertIsNotNone(m_fs, "Expected accessible <fieldset id='wrap-qwen4-variant'>")
+        fs_body = m_fs.group(1)
+        self.assertIn("<legend", fs_body)
+        for val in ("sc117", "openuncensored", "official"):
+            self.assertIn(f'value="{val}"', fs_body)
+        self.assertIn("accent-color", css_txt)
+        self.assertIn("@supports not (accent-color", css_txt)
+
+        # Terminal stage transition refreshes accounts to clear stale '1 运行中' badge
+        self.assertIn("_prevRuntimeStage", js_txt)
+        self.assertIn("refreshAccounts(true)", js_txt)
+
+
+class TestFullAuditFixesV007Patch1(unittest.TestCase):
+    """Red-first TDD tests for the 8 empirical audit findings across presets, worker flags, cross-family MTP, and WS retries."""
+
+    def test_01_same_repo_gemma4_mtp_and_zero_overmatch_quant_patterns(self):
+        import fnmatch
+        from core.model_catalog import (
+            EXTERNAL_MTP_PRESETS,
+            MODEL_PRESETS,
+            is_compatible_external_mtp,
+            parse_gguf_siblings,
+            resolve_quant_patterns,
+            resolve_scenario_deploy_config,
+        )
+
+        # #1: Gemma 4 26B non-QAT uses same-repo Q8_0 (no Q4_0 in non-QAT repo); QAT uses same-repo Q4_0 on Free
+        mtp_by_id = {m["id"]: m for m in EXTERNAL_MTP_PRESETS}
+        self.assertEqual(mtp_by_id["gemma4-26b-mtp-q4"]["repo"], "unsloth/gemma-4-26B-A4B-it-qat-GGUF")
+
+        p_by_id = {p["id"]: p for p in MODEL_PRESETS}
+        self.assertEqual(p_by_id["gemma4-26b-a4b"]["default_mtp_file_free"], "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf")
+
+        s1_vis = resolve_scenario_deploy_config("code_vision_pro", mode="free", enable_vision=True)
+        self.assertEqual(s1_vis["model_repo"], "unsloth/gemma-4-26B-A4B-it-GGUF")
+        self.assertEqual(s1_vis["mtp_model_repo"], "unsloth/gemma-4-26B-A4B-it-GGUF")
+        self.assertEqual(s1_vis["mtp_model_file"], "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf")
+
+        s1_novis = resolve_scenario_deploy_config("code_vision_pro", mode="free", enable_vision=False)
+        self.assertEqual(s1_novis["model_repo"], "unsloth/gemma-4-26B-A4B-it-qat-GGUF")
+        self.assertEqual(s1_novis["mtp_model_repo"], "unsloth/gemma-4-26B-A4B-it-qat-GGUF")
+        self.assertEqual(s1_novis["mtp_model_file"], "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf")
+
+        # #5: AtomicChat root AD-IQ3_S / AD-Q4_K_M MUST NOT match recompute-20261205/gguf/ duplicates
+        ac_files = [
+            "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00002-of-00002.gguf",
+            "recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf",
+            "recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00002-of-00002.gguf",
+            "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf",
+            "recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf",
+        ]
+        pats_iq3 = resolve_quant_patterns("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "AD-IQ3_S")
+        matched_iq3 = [f for f in ac_files if any(fnmatch.fnmatch(f, p) for p in pats_iq3)]
+        self.assertEqual(len(matched_iq3), 2)
+        self.assertTrue(all("/" not in f for f in matched_iq3))
+
+        pats_q4 = resolve_quant_patterns("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "AD-Q4_K_M")
+        matched_q4 = [f for f in ac_files if any(fnmatch.fnmatch(f, p) for p in pats_q4)]
+        self.assertEqual(len(matched_q4), 2)
+        self.assertTrue(all("/" not in f for f in matched_q4))
+
+        # parse_gguf_siblings also anchors root shard patterns so inspected repos never double-download subdirs
+        parsed_ac = parse_gguf_siblings("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", ac_files)
+        root_iq3 = [q for q in parsed_ac["quants"] if q["id"] == "AD-IQ3_S"][0]
+        self.assertFalse(root_iq3["patterns"][0].startswith("*"))
+        self.assertEqual(
+            [f for f in ac_files if any(fnmatch.fnmatch(f, p) for p in root_iq3["patterns"])],
+            [
+                "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf",
+                "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00002-of-00002.gguf",
+            ],
+        )
+
+        # #6: unsloth Q4_K_M pattern MUST NOT match MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf
+        unsloth_files = [
+            "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+            "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+        ]
+        pats_uq4 = resolve_quant_patterns("unsloth/Qwen4-35B-A3B-GGUF", "Q4_K_M")
+        matched_uq4 = [f for f in unsloth_files if any(fnmatch.fnmatch(f, p) for p in pats_uq4)]
+        self.assertEqual(len(matched_uq4), 2)
+        self.assertTrue(all(not f.startswith("MTP/") for f in matched_uq4))
+
+        # #7: Cross-family / cross-size external MTP compatibility guard
+        self.assertTrue(is_compatible_external_mtp("unsloth/gemma-4-26B-A4B-it-GGUF", "gemma4", "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf"))
+        self.assertFalse(is_compatible_external_mtp("unsloth/gemma-4-12B-it-qat-GGUF", "gemma4", "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf"))
+        self.assertFalse(is_compatible_external_mtp("SC117/Qwen4-35B-A3B-abliterated-UD-GGUF", "qwen4", "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf"))
+        self.assertFalse(is_compatible_external_mtp("unsloth/Qwen3.5-35B-A3B-GGUF", "qwen3.5", "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf"))
+        self.assertFalse(is_compatible_external_mtp("unsloth/gemma-4-26B-A4B-it-GGUF", "gemma4", "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf"))
+        self.assertTrue(is_compatible_external_mtp("SC117/Qwen4-35B-A3B-abliterated-UD-GGUF", "qwen4", "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf"))
+
+    def test_02_worker_family_flags_no_swa_or_lazy_on_gemma4_qwen35_generic_and_loud_missing_mtp(self):
+        script = build_remote_worker_script({
+            "llama_tag": "b13098",
+            "model_repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+            "model_family": "gemma4",
+            "is_qwen4": False,
+            "quant": "UD-Q3_K_XL",
+            "mtp_draft_max": 4,
+            "mtp_model_repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+            "mtp_model_file": "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
+        })
+        ast.parse(script)
+        # Main model download must ignore MTP/ and LoRA files
+        self.assertIn("ignore_patterns", script)
+        # Missing external MTP file must emit explicit warning rather than silently falling back
+        self.assertIn("未在", script)
+
+        ns: Dict[str, Any] = {}
+        exec(compile(script, "<remote_worker_v007_p1>", "exec"), ns)
+        help_full = (
+            "--lazy-mode --no-warmup --swa-full --spec-type --spec-draft-p-min "
+            "--cache-type-k-draft --cache-type-v-draft --cache-reuse -md --gpu-layers-draft --chat-template-kwargs"
+        )
+        base_kw = dict(
+            server_dir="/content/llama/llama-b13098",
+            model_file="/content/models/m.gguf",
+            model_alias="m",
+            use_ctx=16384,
+            ubatch=512,
+            kv_cache_type="q4_0",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=False,
+            mtp_draft_max=0,
+            external_mtp_path="",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text=help_full,
+        )
+
+        # #2 & #3: Gemma 4 MUST NOT receive --swa-full or --lazy-mode
+        cmd_g4 = ns["_assemble_llama_cmd"](**base_kw, is_qwen4=False, model_family="gemma4", sampling_profile="coding")
+        self.assertNotIn("--swa-full", cmd_g4)
+        self.assertNotIn("--lazy-mode", cmd_g4)
+        self.assertEqual(cmd_g4[cmd_g4.index("--presence-penalty") + 1], "0.0")
+
+        # Qwen3.5 MUST NOT receive --swa-full or --lazy-mode, but keeps Qwen chat presence-penalty=1.5
+        cmd_q35_chat = ns["_assemble_llama_cmd"](**base_kw, is_qwen4=False, model_family="qwen3.5", sampling_profile="chat")
+        self.assertNotIn("--swa-full", cmd_q35_chat)
+        self.assertNotIn("--lazy-mode", cmd_q35_chat)
+        self.assertEqual(cmd_q35_chat[cmd_q35_chat.index("--presence-penalty") + 1], "1.5")
+
+        # #8: Generic third-party GGUF MUST NOT receive Qwen-only --swa-full, --lazy-mode, presence-penalty=1.5, or preserve_thinking
+        cmd_gen_chat = ns["_assemble_llama_cmd"](**base_kw, is_qwen4=False, model_family="generic", sampling_profile="chat")
+        self.assertNotIn("--swa-full", cmd_gen_chat)
+        self.assertNotIn("--lazy-mode", cmd_gen_chat)
+        self.assertEqual(cmd_gen_chat[cmd_gen_chat.index("--presence-penalty") + 1], "0.0")
+        cmd_gen_code = ns["_assemble_llama_cmd"](**base_kw, is_qwen4=False, model_family="generic", sampling_profile="coding")
+        self.assertNotIn("--chat-template-kwargs", cmd_gen_code)
+
+        # Qwen4 MUST keep both --swa-full and --lazy-mode on
+        cmd_q4 = ns["_assemble_llama_cmd"](**base_kw, is_qwen4=True, model_family="qwen4", sampling_profile="chat")
+        self.assertIn("--swa-full", cmd_q4)
+        self.assertIn("--lazy-mode", cmd_q4)
+        self.assertEqual(cmd_q4[cmd_q4.index("--presence-penalty") + 1], "1.5")
+
+    def test_03_runtime_manager_cross_family_mtp_guard_and_ws_retry_tokens(self):
+        from core.bridge_adapter import _is_transient_network_ssl
+        from core.bridge_worker_cli import _is_transient_ssl_or_net_exc
+        from core.runtime_manager import _is_transient_ssl_error
+
+        # #4: WebSocket disconnect messages recognized across all 3 retry layers
+        for msg in ("Connection was lost.", "Connection is already closed."):
+            self.assertTrue(_is_transient_ssl_error(msg), msg)
+            self.assertTrue(_is_transient_network_ssl(msg), msg)
+            self.assertTrue(_is_transient_ssl_or_net_exc(RuntimeError(msg)), msg)
+
+        # #7: Cross-family / cross-size external MTP rejected/cleaned safely in validate_deploy_request
+        with tempfile.TemporaryDirectory() as td:
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            try:
+                # Stale Gemma 4 26B MTP accidentally passed when deploying SC117 Qwen4 -> stripped cleanly
+                p_q4 = rt.validate_deploy_request(
+                    {
+                        "mode": "free",
+                        "accounts": ["free-1"],
+                        "model_repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                        "quant": "UD-IQ2_XS",
+                        "mtp_draft_max": 3,
+                        "mtp_model_repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+                        "mtp_model_file": "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
+                    },
+                    accounts=[{"account": "free-1", "tier": "free"}],
+                )
+                self.assertEqual(p_q4["mtp_model_file"], "")
+                self.assertEqual(p_q4["mtp_model_repo"], "")
+
+                # Stale Gemma 4 26B MTP accidentally passed when deploying Gemma 4 12B -> auto-corrected to 12B MTP
+                p_12b = rt.validate_deploy_request(
+                    {
+                        "mode": "free",
+                        "accounts": ["free-1"],
+                        "model_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
+                        "quant": "UD-Q4_K_XL",
+                        "mtp_draft_max": 4,
+                        "mtp_model_repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+                        "mtp_model_file": "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
+                    },
+                    accounts=[{"account": "free-1", "tier": "free"}],
+                )
+                self.assertEqual(p_12b["mtp_model_repo"], "unsloth/gemma-4-12B-it-qat-GGUF")
+                self.assertEqual(p_12b["mtp_model_file"], "MTP/mtp-gemma-4-12B-it-Q8_0.gguf")
+            finally:
+                rt.shutdown()
+
+    def test_04_heartbeat_recovery_logs_restored_message(self):
+        class _RecoveryAdapter(FakeAdapter):
+            def exec_code(self, **kwargs):
+                return {"stdout": '__Q4_ST__{"stage":"ready","llama_alive":true,"vram_used_mb":13500,"vram_total_mb":15360,"ram_used_gb":2.4,"ram_total_gb":12.67}'}
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = RuntimeManager(adapter=_RecoveryAdapter(), data_dir=Path(td), cfg={})
+            try:
+                with rt._lock:
+                    rt._state.update({"stage": "ready", "ready": True, "mode": "free", "account": "free-1", "session_name": "qwen4-studio"})
+                    rt._hb_consecutive_failures = 2
+                rt._poll_remote_status_once("free-1", "qwen4-studio", check_liveness=True)
+                logs = rt.get_logs(since_seq=0)["logs"]
+                self.assertTrue(any("心跳已恢复正常" in item["plain"] for item in logs))
+                self.assertEqual(rt._hb_consecutive_failures, 0)
+            finally:
+                rt.shutdown()
+
+    def test_05_app_js_same_repo_mtp_priority_and_preset_change_resets_mtp_lora(self):
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        # code_vision_pro non-QAT uses Q8_0 (not missing Q4_0)
+        self.assertIn("useQat ? (isPro ? \"MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf\" : \"MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf\") : \"MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf\"", js_txt)
+        # Advanced preset dropdown change syncs MTP/LoRA so Gemma4 MTP cannot leak onto Qwen4/Qwen3.5
+        preset_block_idx = js_txt.find('$("#deploy-model-preset")?.addEventListener("change"')
+        self.assertGreater(preset_block_idx, 0)
+        preset_block = js_txt[preset_block_idx : preset_block_idx + 1200]
+        self.assertIn("populateExternalMtpOptions", preset_block)
+        self.assertIn("populateLoraOptions", preset_block)
+
+
+class TestCodexResponsesHardeningV007Patch2(unittest.TestCase):
+    """Red-first TDD tests for Codex apply_patch partial-JSON recovery and Responses SSE response.failed."""
+
+    def test_01_extract_custom_input_str_recovers_truncated_json_wrapper(self):
+        from core.coding_gateway_adapter import _extract_custom_input_str
+
+        # Exact real-world failure from Codex rollout L55: truncated JSON string inside {"input":"..."}
+        truncated = (
+            '{"input":"*** Begin Patch\\n*** Add File: D:\\\\Codex\\\\colab\\\\minecraft_web.html\\n'
+            '+<!DOCTYPE html>\\n+<html lang=\\"zh-CN\\">\\n+const x = 1;'
+        )
+        out = _extract_custom_input_str(truncated)
+        self.assertTrue(out.startswith("*** Begin Patch\n"), f"Unexpected head: {out[:80]!r}")
+        self.assertIn("*** Add File: D:\\Codex\\colab\\minecraft_web.html", out)
+        self.assertIn('<html lang="zh-CN">', out)
+
+        # Unescaped quote inside HTML body wrapped in {"input":"..."}
+        unescaped = '{"input":"*** Begin Patch\\n*** Add File: a.html\\n+<div class="box">hi</div>\\n*** End Patch"}'
+        out2 = _extract_custom_input_str(unescaped)
+        self.assertTrue(out2.startswith("*** Begin Patch\n"), out2[:80])
+        self.assertIn('<div class="box">hi</div>', out2)
+
+        # Alternative key & markdown fence stripping
+        fenced = '{"patch":"```diff\\n*** Begin Patch\\n*** Add File: b.txt\\n+ok\\n*** End Patch\\n```"}'
+        out3 = _extract_custom_input_str(fenced)
+        self.assertTrue(out3.startswith("*** Begin Patch\n"), out3[:80])
+
+    def test_02_responses_sse_emits_response_failed_on_upstream_error(self):
+        from core.upstream_client import UpstreamError
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+
+            def _fail_stream(payload: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
+                raise UpstreamError("Exceeds context size 16384", status_code=400)
+                yield {}  # pragma: no cover
+
+            fake_up.stream_chat_completion = _fail_stream  # type: ignore[method-assign]
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            r = client.post(
+                "/v1/responses",
+                json={"model": "gemma4-26b-a4b", "input": "continue", "stream": True},
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertIn("event: response.failed", r.text)
+            self.assertIn('"status": "failed"', r.text)
+            self.assertIn("Exceeds context size 16384", r.text)
+
+
+class TestStreamReconnectAndDeployLogV008(unittest.TestCase):
+    """Red-first TDD tests for v0.0.8 kernel stream handshake SSL retry & deploy vs heartbeat log wording."""
+
+    def test_01_exec_code_stream_retries_handshake_ssl_eof_and_guards_yielded_or_fatal(self):
+        import io as _io
+        from unittest import mock as _mock
+        from core.bridge_adapter import ColabBridgeAdapter, BridgeAdapterError
+
+        ad = ColabBridgeAdapter(base_dir=TOOL_ROOT)
+        sleep_calls: List[float] = []
+
+        class _FakeProc:
+            def __init__(self, lines: List[bytes]):
+                self.stdin = _io.BytesIO()
+                self.stdout = _io.BytesIO(b"".join(lines))
+                self.stderr = _io.BytesIO()
+
+            def poll(self):
+                return None
+
+        # Case A: Handshake fails twice with SSLEOFError, succeeds on 3rd attempt
+        attempts_a = {"n": 0}
+
+        def _ensure_a(account: str, session_name: Optional[str]):
+            attempts_a["n"] += 1
+            if attempts_a["n"] <= 2:
+                raise BridgeAdapterError(
+                    "SSLError(SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred'))",
+                    code="BRIDGE_STREAM_INIT_ERROR",
+                )
+            # Note: req_id is random in exec_code_stream, so emit stdout/done without req_id filter
+            return _FakeProc([
+                (json.dumps({"event": "stdout", "text": "ok-token"}) + "\n").encode("utf-8"),
+                (json.dumps({"event": "done"}) + "\n").encode("utf-8"),
+            ])
+
+        ad._ensure_stream_daemon_unlocked = _ensure_a  # type: ignore[method-assign]
+        ad._close_stream_daemon_unlocked = lambda: None  # type: ignore[method-assign]
+        with _mock.patch("core.bridge_adapter.time.sleep", side_effect=lambda d: sleep_calls.append(d)):
+            chunks = list(ad.exec_code_stream(code="print('hi')", account="acc1", session_name="qwen4-studio"))
+        self.assertEqual(chunks, ["ok-token"])
+        self.assertEqual(attempts_a["n"], 3)
+        self.assertEqual(len(sleep_calls), 2)
+
+        # Case B: Once any fragment was yielded, EOF mid-stream MUST NOT retry
+        attempts_b = {"n": 0}
+
+        def _ensure_b(account: str, session_name: Optional[str]):
+            attempts_b["n"] += 1
+            return _FakeProc([
+                (json.dumps({"event": "stdout", "text": "partial"}) + "\n").encode("utf-8"),
+                # EOF immediately after partial without done
+            ])
+
+        ad._ensure_stream_daemon_unlocked = _ensure_b  # type: ignore[method-assign]
+        got_b: List[str] = []
+        with self.assertRaises(BridgeAdapterError):
+            for frag in ad.exec_code_stream(code="print('hi')", account="acc1", session_name="qwen4-studio"):
+                got_b.append(frag)
+        self.assertEqual(got_b, ["partial"])
+        self.assertEqual(attempts_b["n"], 1)
+
+        # Case C: Non-transient error MUST NOT retry
+        attempts_c = {"n": 0}
+
+        def _ensure_c(account: str, session_name: Optional[str]):
+            attempts_c["n"] += 1
+            raise BridgeAdapterError("Invalid OAuth token", code="BRIDGE_AUTH_ERROR")
+
+        ad._ensure_stream_daemon_unlocked = _ensure_c  # type: ignore[method-assign]
+        with self.assertRaises(BridgeAdapterError):
+            list(ad.exec_code_stream(code="print('hi')", account="acc1", session_name="qwen4-studio"))
+        self.assertEqual(attempts_c["n"], 1)
+
+    def test_02_poll_remote_status_once_distinguishes_deploy_vs_heartbeat_logs(self):
+        from core.runtime_manager import RuntimeManager
+
+        class _SslFailAdapter(FakeAdapter):
+            def exec_code(self, **kwargs):
+                raise RuntimeError("[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred")
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = RuntimeManager(adapter=_SslFailAdapter(), data_dir=Path(td), cfg={"session_name": "qwen4-studio"})
+            rt._poll_remote_status_once("acc1", "qwen4-studio", check_liveness=False)
+            deploy_logs = [e["plain"] for e in rt.get_logs()["logs"]]
+            self.assertTrue(any("部署进度" in m for m in deploy_logs), f"Expected deploy wording, got {deploy_logs}")
+            self.assertFalse(any("心跳轮询出现波动" in m for m in deploy_logs), f"Must not say heartbeat during deploy: {deploy_logs}")
+
+            rt._poll_remote_status_once("acc1", "qwen4-studio", check_liveness=True)
+            hb_logs = [e["plain"] for e in rt.get_logs()["logs"]]
+            self.assertTrue(any("心跳轮询出现波动" in m for m in hb_logs), f"Expected heartbeat wording, got {hb_logs}")
 
 
 if __name__ == "__main__":

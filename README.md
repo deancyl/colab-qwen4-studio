@@ -1,6 +1,6 @@
 # Colab Qwen4 Studio
 
-[![Release](https://img.shields.io/badge/release-v0.0.6-blue)](#)
+[![Release](https://img.shields.io/badge/release-v0.0.8-blue)](#)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB)](#)
 [![Platform](https://img.shields.io/badge/Windows-Desktop%20WebUI-0078D6)](#)
 
@@ -23,7 +23,7 @@
   - **🥇 写代码 + 看图全能（默认推荐 · Gemma 4 26B-A4B）**：`25.2B MoE / 3.8B 激活`，无 20B N-gram 爆内存表；开看图用 `UD-Q3_K_XL`（`12.02G` + `1.11G` 视觉），关看图自动升 **Google 官方 QAT 4-bit 无损版**（`13.27G`）+ 自动拉取 `235MB` 官方 MTP（`+62%` 提速）。
   - **⚡ 超长工程 / 读图文档最稳（Gemma 4 12B QAT）**：权重仅 `6.26G` + `163MB` 统一视觉 + `433MB` 官方 MTP（`3.1×` 提速），Free T4 轻松开 **`32K` 上下文**。
   - **🛠️ 中文 / Codex & Claude Code 专精（Qwen3.5-35B-A3B）**：`UD-IQ3_XXS`（`12.18G` 全显存）+ 原生视觉，无 Qwen4 大表内存瓶颈，SWE-bench `69.2%`。
-  - **🔓 Qwen4 极速 / 无审查模式**：锁定官方 `UD-IQ2_XXS`（`11.06G` + `10.73G` 轻表）+ 内置 MTP，勾选无审查自动挂载 **199 MiB Heretic-v2 LoRA**。
+  - **🔓 Qwen4 极速 / 无审查模式（SC117 / OpenUncensored 原位融合）**：内置 3 选 1 极速切换——综合最稳/开思考精修默认选 **SC117**（`UD-IQ2_XS` `12.06G+10.73G` 小表 + 内置 MTP，总拒答 **9.7%** 最低、零降智），中文短剧批量写剧本一键切 **OpenUncensored**（`bartowski IQ2_XS` `21.97G` + 内置 Q4_0 MTP，中文关思考拒答仅 **12%**），或随时切回官方原版 `UD-IQ2_XXS`；全部原位静态融合，零动态 LoRA 掉速。
 - 展开「⚙️ 高级专家参数」依然支持粘贴任意 HuggingFace 链接或 `owner/repo` 自动在线解析量化分片、独立 `MTP`、轻量 `LoRA` 与多模态投影文件（Safetensors 原仓自动推荐社区 GGUF 仓一键切换）。
 
 ### 3. Colab 端零显存文档解析 + Google Drive 文档库
@@ -88,7 +88,7 @@ wscript.exe .\run-gui.vbs
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前版本包含 **84 项端到端与单元测试**（覆盖 Gemma 4 26B-A4B / 12B QAT / Qwen3.5-35B-A3B 多模型家族与通用 MTP、2 步场景卡片与无障碍折叠抽屉、Flex 滚屏防裁切与全链路动态模型名、心跳 SSL 退避自愈、Cloudflared 429 早停、Windows WinError 10054 静音、聊天图片外置落盘与按需水合，以及 OpenAI `/v1/responses` + `/v1/chat/completions` + Anthropic `/v1/messages` + Ollama 多协议网关、单句级代码/数学自适应思考、动态 MoE 缓存、Heretic-v2 轻量 LoRA、在线算力卡沿用、长驻 WebSocket 真流式中继、一键 Benchmark 与多文档解析）。
+当前版本包含 **95 项端到端与单元测试**（覆盖 SC117 / OpenUncensored 原位融合无审查与 Qwen4 `reasoning_effort` 透传、全预设 9 仓零误差量化与同源 MTP 配对、按家族精准化 `--swa-full`/`--lazy-mode`/采样参数、跨架构 MTP 护栏、Drive 与 T4 首连全链路 SSL/WebSocket 断流退避自愈、Gemma 4 26B-A4B / 12B QAT / Qwen3.5-35B-A3B 多模型家族与通用 MTP、2 步场景卡片与无障碍控件、Flex 滚屏防裁切与全链路动态模型名、心跳 SSL 退避自愈、Cloudflared 429 早停、Windows WinError 10054 静音、聊天图片外置落盘与按需水合，以及 OpenAI `/v1/responses` + `/v1/chat/completions` + Anthropic `/v1/messages` + Ollama 多协议网关、单句级代码/数学自适应思考、动态 MoE 缓存、在线算力卡沿用、长驻 WebSocket 真流式中继、一键 Benchmark 与多文档解析）。
 
 ---
 

@@ -22,6 +22,7 @@ try:
         derive_model_alias,
         detect_model_family,
         get_preset_by_repo,
+        is_compatible_external_mtp,
         normalize_hf_repo_id,
         resolve_quant_patterns,
     )
@@ -38,6 +39,7 @@ except (ImportError, ValueError):
         derive_model_alias,
         detect_model_family,
         get_preset_by_repo,
+        is_compatible_external_mtp,
         normalize_hf_repo_id,
         resolve_quant_patterns,
     )
@@ -50,11 +52,35 @@ FREE_ALLOWED_GPUS = ("T4",)
 ALLOWED_QUANTS = ("UD-IQ2_XXS", "UD-IQ3_XXS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q4_K_XL", "Q4_K_M")
 _LLAMA_TAG_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 _MTP_FILE_RE = re.compile(r"^[A-Za-z0-9._/-]{1,180}\.gguf$", re.IGNORECASE)
+_TRANSIENT_SSL_TOKENS = (
+    "unexpected_eof_while_reading",
+    "eof occurred in violation of protocol",
+    "ssleoferror",
+    "sslerror",
+    "ssl handshake",
+    "remotedisconnected",
+    "connectionreseterror",
+    "connection aborted",
+    "connection broken",
+    "connection was lost",
+    "connection is already closed",
+    "max retries exceeded",
+    "winerror 10054",
+    "read timed out",
+    "connect timed out",
+)
+
+
+def _is_transient_ssl_error(exc_or_text: Any) -> bool:
+    """Detect transient TLS EOF / proxy drop / socket reset errors safe to retry on an allocated GPU."""
+    low = f"{type(exc_or_text).__name__}: {exc_or_text}".lower() if isinstance(exc_or_text, BaseException) else str(exc_or_text or "").lower()
+    return any(tok in low for tok in _TRANSIENT_SSL_TOKENS)
+
 
 _STAGE_PLAIN_MAP = {
     "idle": "待机中（尚未连接推理引擎）",
     "provisioning": "正在向 Google Colab 申请 GPU 算力节点...",
-    "uploading": "正在上传 Qwen4 远端启动器到云端容器...",
+    "uploading": "正在上传远端部署器到云端容器...",
     "booting": "正在启动远端部署器...",
     "downloading_engine": "正在下载免编译 llama.cpp (CUDA 12.8) 推理引擎...",
     "downloading_model": "正在拉取量化模型权重（首次约需 2~5 分钟）...",
@@ -483,6 +509,7 @@ class RuntimeManager:
         mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp), 4))
 
         raw_mtp_file = payload.get("mtp_model_file")
+        mtp_auto_corrected = False
         if raw_mtp_file is None or (isinstance(raw_mtp_file, str) and not raw_mtp_file.strip()):
             auto_mtp_file = ""
             if mtp_draft_max > 0 and preset and (not is_qwen4):
@@ -492,15 +519,29 @@ class RuntimeManager:
             mtp_model_file = auto_mtp_file
         else:
             mtp_model_file = str(raw_mtp_file).strip().replace("\\", "/")
+            if mtp_model_file and not is_compatible_external_mtp(model_repo, model_family, mtp_model_file):
+                if mtp_draft_max > 0 and preset and (not is_qwen4):
+                    mtp_model_file = str(
+                        preset.get("default_mtp_file_pro" if mode == "pro" else "default_mtp_file_free") or ""
+                    ).strip()
+                    mtp_auto_corrected = True
+                else:
+                    mtp_model_file = ""
         mtp_model_repo = ""
         if mtp_model_file:
             if ".." in mtp_model_file or mtp_model_file.startswith("/") or not _MTP_FILE_RE.fullmatch(mtp_model_file):
                 raise ValueError(f"非法的外挂 MTP 模型文件路径: {mtp_model_file}")
             default_mtp_repo_for_model = model_repo if (not is_qwen4) else DEFAULT_MTP_REPO
-            raw_mtp_repo = str(payload.get("mtp_model_repo") or default_mtp_repo_for_model).strip()
+            raw_mtp_repo = (
+                default_mtp_repo_for_model
+                if mtp_auto_corrected
+                else str(payload.get("mtp_model_repo") or default_mtp_repo_for_model).strip()
+            )
             mtp_model_repo = normalize_hf_repo_id(raw_mtp_repo)
 
         lora_file = str(payload.get("lora_file") or "").strip().replace("\\", "/")
+        if lora_file and (not is_qwen4) and ("qwen4" in lora_file.lower() or "heretic" in lora_file.lower()):
+            lora_file = ""
         lora_repo = ""
         lora_scale = max(0.1, min(_opt_float(payload.get("lora_scale"), 1.0), 2.0))
         if lora_file:
@@ -557,6 +598,7 @@ class RuntimeManager:
             "model_family": model_family,
             "is_qwen4": is_qwen4,
             "scenario_id": scenario_id,
+            "qwen4_variant": str(payload.get("qwen4_variant") or "").strip().lower(),
             "ctx_size": ctx_size,
             "enable_vision": enable_vision,
             "enable_tunnel": bool(payload.get("enable_tunnel", self.cfg.get("default_enable_tunnel", False))),
@@ -702,6 +744,7 @@ class RuntimeManager:
                 "enable_tunnel": plan["enable_tunnel"],
                 "model_family": plan["model_family"],
                 "scenario_id": plan["scenario_id"],
+                "qwen4_variant": plan.get("qwen4_variant") or "",
                 "llama_tag": plan["llama_tag"],
                 "mtp_enabled": bool(plan["mtp_draft_max"] > 0 and (plan["is_qwen4"] or bool(plan["mtp_model_file"]))),
                 "mtp_mode": ("external" if plan["mtp_model_file"] else "builtin") if (plan["mtp_draft_max"] > 0 and (plan["is_qwen4"] or bool(plan["mtp_model_file"]))) else "off",
@@ -758,6 +801,33 @@ class RuntimeManager:
             return True
         with self._lock:
             return self._deploy_gen != deploy_gen
+
+    def _run_with_transient_retry(
+        self,
+        *,
+        acc: str,
+        label: str,
+        fn: Callable[[], Any],
+        cancel_ev: threading.Event,
+        delays: tuple[float, ...] = (2.0, 4.0, 6.0),
+    ) -> Any:
+        """Retry transient TLS EOF / proxy glitches on a newly allocated GPU before ever releasing it."""
+        total = len(delays)
+        for attempt in range(total + 1):
+            try:
+                return fn()
+            except Exception as exc:
+                if (not _is_transient_ssl_error(exc)) or attempt >= total:
+                    raise
+                delay = float(delays[attempt])
+                self.append_log(
+                    f"账号 [{acc}] {label}遇到代理/TLS 瞬断，{delay:.0f} 秒后第 {attempt + 1}/{total} 次自动重试（保留当前已分配算力卡）...",
+                    f"Transient SSL retry {attempt + 1}/{total} on {acc} ({label}): {exc}",
+                    level="warn",
+                )
+                if cancel_ev.wait(delay) or self._stop_event.is_set():
+                    raise RuntimeError("部署已取消") from exc
+        return fn()
 
     def _safe_release_runtime(
         self,
@@ -1015,17 +1085,27 @@ class RuntimeManager:
                         tf.write(script_text)
                         local_tmp = Path(tf.name)
                     try:
-                        self.adapter.exec_code(
-                            code="import os; os.makedirs('/content/qwen4_studio', exist_ok=True)",
-                            account=acc,
-                            session_name=plan["session_name"],
-                            timeout_sec=30.0,
+                        self._run_with_transient_retry(
+                            acc=acc,
+                            label="连接新节点初始化目录",
+                            fn=lambda: self.adapter.exec_code(
+                                code="import os; os.makedirs('/content/qwen4_studio', exist_ok=True)",
+                                account=acc,
+                                session_name=plan["session_name"],
+                                timeout_sec=30.0,
+                            ),
+                            cancel_ev=cancel_ev,
                         )
-                        self.adapter.upload_file(
-                            local_path=str(local_tmp),
-                            remote_path="content/qwen4_studio/worker.py",
-                            account=acc,
-                            session_name=plan["session_name"],
+                        self._run_with_transient_retry(
+                            acc=acc,
+                            label="上传远端部署脚本",
+                            fn=lambda: self.adapter.upload_file(
+                                local_path=str(local_tmp),
+                                remote_path="content/qwen4_studio/worker.py",
+                                account=acc,
+                                session_name=plan["session_name"],
+                            ),
+                            cancel_ev=cancel_ev,
                         )
                     finally:
                         with contextlib.suppress(OSError):
@@ -1101,11 +1181,16 @@ class RuntimeManager:
                         "    pf.write(str(p.pid))\n"
                         "print('WORKER_PID=' + str(p.pid))\n"
                     )
-                    self.adapter.exec_code(
-                        code=launch_code,
-                        account=acc,
-                        session_name=plan["session_name"],
-                        timeout_sec=35.0,
+                    self._run_with_transient_retry(
+                        acc=acc,
+                        label="启动远端部署器",
+                        fn=lambda: self.adapter.exec_code(
+                            code=launch_code,
+                            account=acc,
+                            session_name=plan["session_name"],
+                            timeout_sec=35.0,
+                        ),
+                        cancel_ev=cancel_ev,
                     )
                     self.append_log(
                         "远端部署器已在后台启动，正在实时追踪下载与显存装载进度...",
@@ -1367,8 +1452,8 @@ class RuntimeManager:
                                 return None
                             if self._state["stage"] in {"idle", "stopping"}:
                                 return None
-                            self._hb_consecutive_failures = 0
                             if check_liveness and parsed.get("llama_alive") is False:
+                                self._hb_consecutive_failures = 0
                                 self._state.update({
                                     "stage": "failed",
                                     "ready": False,
@@ -1410,7 +1495,10 @@ class RuntimeManager:
                             self.append_log(liveness_log[1], level=liveness_log[0])
                         return parsed
         except Exception as exc:
-            self.append_log(f"心跳轮询出现波动：{exc}", level="warn")
+            if check_liveness:
+                self.append_log(f"心跳轮询出现波动：{exc}", level="warn")
+            else:
+                self.append_log(f"部署进度查询遇瞬时网络波动（自动继续追踪）：{exc}", level="warn")
             if check_liveness:
                 lost_now = False
                 sync_alive_note = ""

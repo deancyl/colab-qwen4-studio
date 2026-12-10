@@ -6,6 +6,7 @@
   "gateway_api_key": "",
   "preferred_mode": "free",
   "active_scenario": "code_vision_pro",
+  "default_qwen4_variant": "sc117",
   "default_quant_free": "UD-IQ2_XXS",
   "default_quant_pro": "UD-IQ3_XXS",
   "default_ctx_free": 8192,

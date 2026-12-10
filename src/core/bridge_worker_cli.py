@@ -5,12 +5,155 @@ Works identically with sibling `tools/colab-bridge` without modifying it.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import ssl
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+
+_TRANSIENT_NET_TOKENS = (
+    "unexpected_eof_while_reading",
+    "eof occurred in violation of protocol",
+    "ssleoferror",
+    "ssl handshake",
+    "remotedisconnected",
+    "connectionreseterror",
+    "connection aborted",
+    "connection broken",
+    "connection was lost",
+    "connection is already closed",
+    "broken pipe",
+    "winerror 10054",
+    "timed out",
+    "timeout",
+)
+
+
+def _is_transient_ssl_or_net_exc(exc: BaseException) -> bool:
+    """Return True for transient TLS EOF / proxy drop / socket reset errors (never HTTP 4xx/5xx)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if isinstance(
+        exc,
+        (
+            ssl.SSLEOFError,
+            ssl.SSLError,
+            http.client.RemoteDisconnected,
+            http.client.IncompleteRead,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            BrokenPipeError,
+            TimeoutError,
+        ),
+    ):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, BaseException) and reason is not exc and _is_transient_ssl_or_net_exc(reason):
+        return True
+    low = f"{type(exc).__name__}: {exc}".lower()
+    return any(tok in low for tok in _TRANSIENT_NET_TOKENS)
+
+
+def _urlopen_json_with_retry(
+    url: str,
+    headers: Dict[str, str],
+    *,
+    data: Optional[bytes] = None,
+    method: str = "GET",
+    timeout: float = 25.0,
+    delays: Tuple[float, ...] = (0.8, 1.8, 3.2),
+) -> Tuple[int, Any]:
+    """Perform an HTTPS JSON request with backoff retries on transient TLS/proxy EOF errors."""
+    last_exc: Optional[BaseException] = None
+    for attempt in range(len(delays) + 1):
+        req = urllib.request.Request(url, data=data, headers=dict(headers), method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return resp.status, (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as he:
+            raw = he.read().decode("utf-8", errors="replace")
+            try:
+                return he.code, json.loads(raw)
+            except Exception:
+                return he.code, {"error": raw[:300]}
+        except Exception as exc:
+            last_exc = exc
+            if (not _is_transient_ssl_or_net_exc(exc)) or attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
+    raise last_exc or RuntimeError(f"HTTP request failed: {url}")
+
+
+def _urlopen_bytes_with_retry(
+    url: str,
+    headers: Dict[str, str],
+    *,
+    data: Optional[bytes] = None,
+    method: str = "POST",
+    timeout: float = 180.0,
+    delays: Tuple[float, ...] = (0.8, 1.8, 3.2),
+) -> bytes:
+    """Perform an HTTPS binary request with backoff retries on transient TLS/proxy EOF errors."""
+    last_exc: Optional[BaseException] = None
+    for attempt in range(len(delays) + 1):
+        req = urllib.request.Request(url, data=data, headers=dict(headers), method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if (not _is_transient_ssl_or_net_exc(exc)) or attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
+    raise last_exc or RuntimeError(f"HTTP binary request failed: {url}")
+
+
+def _build_drive_failure_result(
+    *,
+    req_acc: str,
+    pref_acc: str,
+    cached_qp: Dict[str, Any],
+    reasons: List[str],
+    action_by_acc: Dict[str, Dict[str, Any]],
+    net_err_accounts: Set[str],
+    quota_updates: Dict[str, str],
+) -> Dict[str, Any]:
+    """Build prepare_drive_docs failure payload without misleadingly prompting secondary GCP setup on primary SSL glitch."""
+    cached_net_hit = sorted(
+        a for a in net_err_accounts
+        if (cached_qp.get(a) or (pref_acc and a == pref_acc))
+    )
+    if req_acc.lower() == "auto" and cached_net_hit:
+        detail = "；".join(reasons[:4])
+        return {
+            "ok": True,
+            "enabled": False,
+            "transient_network_error": True,
+            "reason": (
+                f"主网盘账号（{', '.join(cached_net_hit)}）连接 Google API 时遇本机代理/TLS 瞬断，"
+                f"请待代理稳定后点「检测 / 启用 Drive」重试（无需给其他小号新建 GCP 项目）。明细：{detail}"
+            ),
+            "quota_map_updates": quota_updates,
+        }
+    first_action = action_by_acc.get(req_acc) or action_by_acc.get(pref_acc) or next(iter(action_by_acc.values()), None)
+    fail_res: Dict[str, Any] = {
+        "ok": True,
+        "enabled": False,
+        "reason": "；".join(reasons[:4]) or "未找到已启用 Drive API 的账号",
+        "quota_map_updates": quota_updates,
+    }
+    if first_action:
+        fail_res["action_required"] = first_action
+    return fail_res
 
 
 def _setup_sys_path() -> Path:
@@ -244,17 +387,7 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
             if payload is not None:
                 data_b = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 hdrs["Content-Type"] = "application/json; charset=UTF-8"
-            req = _ureq.Request(url, data=data_b, headers=hdrs, method=method)
-            try:
-                with _ureq.urlopen(req, timeout=timeout) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace")
-                    return resp.status, (json.loads(raw) if raw else {})
-            except _uerr.HTTPError as he:
-                raw = he.read().decode("utf-8", errors="replace")
-                try:
-                    return he.code, json.loads(raw)
-                except Exception:
-                    return he.code, {"error": raw[:300]}
+            return _urlopen_json_with_retry(url, hdrs, data=data_b, method=method, timeout=timeout)
 
         def _ensure_folder(token: str, qp: str, name: str, parent_id: str = "") -> str:
             esc = name.replace("\\", "\\\\").replace("'", "\\'")
@@ -378,6 +511,7 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
             quota_updates: Dict[str, str] = {}
             reasons: List[str] = []
             action_by_acc: Dict[str, Dict[str, Any]] = {}
+            net_err_accounts: Set[str] = set()
             passes = [False, True] if (req_acc.lower() == "auto" and auto_enable) else [auto_enable]
             for allow_en in passes:
                 for acc_rec in cand_accts:
@@ -443,19 +577,20 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
                             out_res["access_token"] = tok
                         return out_res
                     except Exception as exc:
+                        if _is_transient_ssl_or_net_exc(exc):
+                            net_err_accounts.add(aname)
                         reasons.append(f"{aname}: {exc}")
                         continue
 
-            first_action = action_by_acc.get(req_acc) or action_by_acc.get(pref_acc) or next(iter(action_by_acc.values()), None)
-            fail_res: Dict[str, Any] = {
-                "ok": True,
-                "enabled": False,
-                "reason": "；".join(reasons[:4]) or "未找到已启用 Drive API 的账号",
-                "quota_map_updates": quota_updates,
-            }
-            if first_action:
-                fail_res["action_required"] = first_action
-            return fail_res
+            return _build_drive_failure_result(
+                req_acc=req_acc,
+                pref_acc=pref_acc,
+                cached_qp=cached_qp,
+                reasons=reasons,
+                action_by_acc=action_by_acc,
+                net_err_accounts=net_err_accounts,
+                quota_updates=quota_updates,
+            )
 
         if action == "drive_list_docs":
             aname = str(params["account"]).strip()
@@ -534,14 +669,14 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
             }
             if qp:
                 hdrs["X-Goog-User-Project"] = qp
-            req = _ureq.Request(
+            raw_resp = _urlopen_bytes_with_retry(
                 "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size,modifiedTime,md5Checksum",
+                hdrs,
                 data=body,
-                headers=hdrs,
                 method="POST",
+                timeout=180.0,
             )
-            with _ureq.urlopen(req, timeout=180.0) as resp:
-                created = json.loads(resp.read().decode("utf-8", errors="replace"))
+            created = json.loads(raw_resp.decode("utf-8", errors="replace"))
             return {"ok": True, "file": created}
 
         if action == "drive_delete_doc":

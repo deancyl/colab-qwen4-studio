@@ -254,24 +254,48 @@
             <div id="scenario-card-grid" class="scenario-grid" role="group" aria-label="一键场景方案"></div>
 
             <div class="simple-switch-bar">
-              <label class="simple-toggle-chip">
+              <label class="simple-toggle-chip" for="simple-vision-toggle">
                 <input id="simple-vision-toggle" type="checkbox" checked>
                 <span>🖼️ 支持看图 / 读截图</span>
                 <small id="simple-vision-note" class="muted-text"></small>
               </label>
-              <label id="wrap-simple-uncensored" class="simple-toggle-chip" hidden>
-                <input id="simple-uncensored-toggle" type="checkbox">
-                <span>🔓 解除内容审查（挂载 199MB LoRA，免下 20GB 大表）</span>
-              </label>
             </div>
+
+            <fieldset id="wrap-qwen4-variant" class="qwen4-variant-group" hidden>
+              <legend>Qwen4 版本（原位融合 · 内置 MTP · 零动态 LoRA 掉速）</legend>
+              <div class="qwen4-variant-options">
+                <label class="variant-radio-chip" for="qwen4-var-sc117">
+                  <input id="qwen4-var-sc117" type="radio" name="qwen4-variant" value="sc117" checked>
+                  <span class="variant-radio-copy">
+                    <strong>🏆 SC117 无审查（默认 · 综合最稳）</strong>
+                    <small>总拒答最低 9.7% · 零降智 · 开思考精修首选</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="qwen4-var-openuncensored">
+                  <input id="qwen4-var-openuncensored" type="radio" name="qwen4-variant" value="openuncensored">
+                  <span class="variant-radio-copy">
+                    <strong>🎬 OpenUncensored（短剧推荐）</strong>
+                    <small>中文关思考拒答仅 12% · 适合批量写剧本</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="qwen4-var-official">
+                  <input id="qwen4-var-official" type="radio" name="qwen4-variant" value="official">
+                  <span class="variant-radio-copy">
+                    <strong>🛡️ 官方原版 Qwen4</strong>
+                    <small>Unsloth 原版 UD-IQ2_XXS · 标准安全对齐</small>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
 
             <div id="scenario-live-summary" class="scenario-summary-bar"></div>
 
             <div id="heretic-bigtable-banner" class="notice-box notice-warn" hidden>
-              <div id="heretic-bigtable-text">检测到当前底座为 Heretic-v2 独立仓（含 20.3 GB 大表，超出 Free T4 的 12.7 GB 内存，速度会被磁盘换页拖慢至 26–40 tok/s）。</div>
+              <div id="heretic-bigtable-text">检测到当前底座为旧版 Heretic-v2 独立仓（含 20.3 GB 大表，超出 Free T4 的 12.7 GB 内存会触发换页掉速，且动态 LoRA 在 MoE 上掉速 -80%）。</div>
               <div class="btn-row" style="margin-top:6px">
-                <button type="button" id="btn-switch-heretic-lora" class="btn btn-primary btn-xs">⚡ 一键切到官方 UD-IQ2_XXS + 199MB LoRA（更快更省内存）</button>
-                <button type="button" id="btn-switch-gemma4-rec" class="btn btn-ghost btn-xs">🥇 改用推荐的 Gemma 4 26B-A4B</button>
+                <button type="button" id="btn-switch-sc117-fast" class="btn btn-primary btn-xs">🏆 一键切到 SC117 满速无审查（推荐 · 9.7% 拒答）</button>
+                <button type="button" id="btn-switch-openuncensored-fast" class="btn btn-ghost btn-xs">🎬 切到 OpenUncensored（中文短剧推荐）</button>
+                <button type="button" id="btn-switch-gemma4-rec" class="btn btn-ghost btn-xs">🥇 改用 Gemma 4 26B-A4B</button>
               </div>
             </div>
 

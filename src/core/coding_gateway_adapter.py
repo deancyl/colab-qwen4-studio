@@ -198,12 +198,22 @@ def resolve_thinking_params(
     *,
     has_attachments: bool = False,
 ) -> Dict[str, Any]:
-    """Resolve per-request llama-server thinking controls without ever degrading coding/math quality."""
+    """Resolve per-request llama-server thinking controls without ever degrading coding/math quality.
+
+    Passes both `enable_thinking` (Gemma 4 / Qwen3.5) and `reasoning_effort` (Qwen4) so every model
+    family honors per-request fast/deep thinking toggles reliably.
+    """
     m = str(mode or "auto").strip().lower()
     if m in {"deep", "high", "on", "thinking"}:
-        return {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget_tokens": -1}
+        return {
+            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"},
+            "reasoning_budget_tokens": -1,
+        }
     if m in {"fast", "off", "none", "direct"}:
-        return {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_budget_tokens": 0}
+        return {
+            "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
+            "reasoning_budget_tokens": 0,
+        }
     # Auto mode: strictly bias toward FULL unlimited thinking for coding, math, attachments, multi-line, or substantive queries
     cleaned = str(text or "").strip()
     if (
@@ -212,21 +222,39 @@ def resolve_thinking_params(
         or "\n" in cleaned
         or bool(_DEEP_CODE_MATH_RE.search(cleaned))
     ):
-        return {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget_tokens": -1}
-    return {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_budget_tokens": 0}
+        return {
+            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"},
+            "reasoning_budget_tokens": -1,
+        }
+    return {
+        "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
+        "reasoning_budget_tokens": 0,
+    }
 
 
 def map_reasoning_effort_to_llama(effort: str) -> Dict[str, Any]:
     """Map OpenAI/Codex reasoning.effort levels to llama-server per-request thinking & budget."""
     e = str(effort or "").strip().lower()
     if e in {"none", "off", "disabled"}:
-        return {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_budget_tokens": 0}
+        return {
+            "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
+            "reasoning_budget_tokens": 0,
+        }
     if e in {"minimal", "low"}:
-        return {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget_tokens": 512}
+        return {
+            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"},
+            "reasoning_budget_tokens": 512,
+        }
     if e == "medium":
-        return {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget_tokens": 2048}
+        return {
+            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "medium"},
+            "reasoning_budget_tokens": 2048,
+        }
     if e in {"high", "xhigh", "max"}:
-        return {"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget_tokens": -1}
+        return {
+            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"},
+            "reasoning_budget_tokens": -1,
+        }
     return {}
 
 
@@ -751,14 +779,80 @@ def _format_responses_usage(raw_usage: Any) -> Dict[str, Any]:
     }
 
 
-def _extract_custom_input_str(raw_args: Any) -> str:
+_CUSTOM_WRAPPER_RE = re.compile(r'^\s*\{\s*"(?:input|patch|diff|content)"\s*:\s*"([\s\S]*)$', re.IGNORECASE)
+_JSON_SIMPLE_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+def _unescape_partial_json_str(raw: str) -> str:
+    """Decode JSON string escapes char-by-char even when truncated or containing bare quotes."""
+    out: List[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in _JSON_SIMPLE_ESCAPES:
+                out.append(_JSON_SIMPLE_ESCAPES[nxt])
+                i += 2
+                continue
+            if nxt == "u" and i + 6 <= n:
+                hex_part = raw[i + 2 : i + 6]
+                try:
+                    out.append(chr(int(hex_part, 16)))
+                    i += 6
+                    continue
+                except ValueError:
+                    pass
+            out.append(nxt)
+            i += 2
+            continue
+        if ch == "\\" and i + 1 == n:
+            break
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_patch_fences(txt: str) -> str:
+    s = str(txt or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[A-Za-z0-9_-]*\s*\r?\n?", "", s)
+        s = re.sub(r"\r?\n?```\s*$", "", s).strip()
+    if not s.startswith("*** Begin Patch"):
+        marker = s.find("*** Begin Patch")
+        if marker > 0 and (marker == 0 or s[marker - 1] in ("\n", "\r", " ", "\t")):
+            s = s[marker:]
+    return s
+
+
+def _extract_custom_input_str(raw_args: Any, _depth: int = 0) -> str:
     parsed, args_json = repair_json_args(raw_args)
-    if isinstance(parsed, dict) and "input" in parsed:
-        val = parsed["input"]
-        return val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
-    if isinstance(parsed, dict) and "raw" in parsed and len(parsed) == 1:
-        return str(parsed["raw"])
-    return args_json
+    if isinstance(parsed, dict):
+        for k in ("input", "patch", "diff", "content"):
+            if k in parsed:
+                val = parsed[k]
+                val_str = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+                if _depth < 2 and _CUSTOM_WRAPPER_RE.match(val_str):
+                    return _extract_custom_input_str(val_str, _depth=_depth + 1)
+                return _strip_patch_fences(val_str)
+        if "raw" in parsed and len(parsed) == 1:
+            raw_txt = str(parsed["raw"])
+            m = _CUSTOM_WRAPPER_RE.match(raw_txt)
+            if m:
+                inner = re.sub(r'"\s*\}\s*$', "", m.group(1))
+                return _strip_patch_fences(_unescape_partial_json_str(inner))
+            return _strip_patch_fences(raw_txt)
+    return _strip_patch_fences(args_json)
 
 
 def chat_resp_to_responses_resp(

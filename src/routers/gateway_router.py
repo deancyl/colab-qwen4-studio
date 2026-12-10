@@ -393,6 +393,7 @@ def create_gateway_router(
                 )
 
             def _responses_sse() -> Iterator[str]:
+                created_ts = int(time.time())
                 try:
                     raw_iter = upstream.stream_chat_completion(chat_req)
                     repaired_iter = wrap_openai_stream_with_tool_repair(raw_iter, had_tools=caller_had_tools)
@@ -403,7 +404,34 @@ def create_gateway_router(
                         custom_tool_names=custom_tool_names,
                     )
                 except UpstreamError as exc:
-                    err_ev = {"type": "error", "error": {"message": str(exc), "type": "upstream_error"}}
+                    err_msg = str(exc)
+                    failed_resp = {
+                        "id": resp_id,
+                        "object": "response",
+                        "created_at": created_ts,
+                        "status": "failed",
+                        "model": req_model,
+                        "output": [],
+                        "error": {"code": "upstream_error", "message": err_msg},
+                        "incomplete_details": None,
+                    }
+                    yield f"event: response.failed\ndata: {json.dumps({'type': 'response.failed', 'response': failed_resp}, ensure_ascii=False)}\n\n"
+                    err_ev = {"type": "error", "error": {"message": err_msg, "type": "upstream_error"}}
+                    yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
+                except Exception as exc:
+                    err_msg = f"Responses stream internal error: {exc}"
+                    failed_resp = {
+                        "id": resp_id,
+                        "object": "response",
+                        "created_at": created_ts,
+                        "status": "failed",
+                        "model": req_model,
+                        "output": [],
+                        "error": {"code": "server_error", "message": err_msg},
+                        "incomplete_details": None,
+                    }
+                    yield f"event: response.failed\ndata: {json.dumps({'type': 'response.failed', 'response': failed_resp}, ensure_ascii=False)}\n\n"
+                    err_ev = {"type": "error", "error": {"message": err_msg, "type": "server_error"}}
                     yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
 
             return StreamingResponse(_responses_sse(), media_type="text/event-stream")

@@ -24,6 +24,7 @@
     modelPresets: [],
     scenarioPresets: [],
     activeScenario: "",
+    qwen4Variant: "sc117",
     externalMtpPresets: [],
     loraPresets: [],
     benchmarks: [],
@@ -51,6 +52,9 @@
     "gemma4-12b-qat": "Gemma 4 12B QAT",
     "qwen3.5-35b-a3b": "Qwen3.5-35B-A3B",
     "qwen4-35b-a3b": "Qwen4-35B-A3B",
+    "qwen4-35b-a3b-sc117": "Qwen4-35B-A3B (SC117 无审查)",
+    "qwen4-35b-a3b-openuncensored": "Qwen4-35B-A3B (OpenUncensored)",
+    "qwen4-35b-a3b-atomicchat": "Qwen4-35B-A3B (AtomicChat)",
     "qwen4-35b-a3b-uncensored": "Qwen4-35B-A3B-Uncensored",
     "qwen4-35b-a3b-heretic": "Qwen4-35B-A3B-Heretic",
   };
@@ -506,6 +510,28 @@
     const baseList = Array.isArray(state.externalMtpPresets) && state.externalMtpPresets.length > 0
       ? state.externalMtpPresets
       : [{ id: "", repo: "", file: "", label: "模型内置 MTP 层（默认 · 免额外下载）" }];
+    // Always keep empty/default first option at top
+    const firstEmpty = baseList.find((item) => !String(item.file || ""));
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = firstEmpty?.label || "自动匹配 / 模型内置 MTP 层（默认）";
+    defOpt.dataset.repo = "";
+    sel.appendChild(defOpt);
+    seen.add("");
+    // Prefer same-repo MTP entries FIRST so dataset.repo strictly binds to the active model repo
+    if (Array.isArray(repoMtpFiles) && repoId) {
+      for (const rf of repoMtpFiles) {
+        const f = String(rf || "");
+        if (!f || seen.has(f)) continue;
+        seen.add(f);
+        const presetLabel = baseList.find((x) => String(x.file || "") === f && String(x.repo || "").toLowerCase() === repoId.toLowerCase())?.label;
+        const opt = document.createElement("option");
+        opt.value = f;
+        opt.textContent = presetLabel || `当前仓库外挂 MTP：${f}`;
+        opt.dataset.repo = repoId;
+        sel.appendChild(opt);
+      }
+    }
     for (const item of baseList) {
       const f = String(item.file || "");
       if (seen.has(f)) continue;
@@ -515,18 +541,6 @@
       opt.textContent = item.label || f;
       opt.dataset.repo = String(item.repo || "");
       sel.appendChild(opt);
-    }
-    if (Array.isArray(repoMtpFiles) && repoId) {
-      for (const rf of repoMtpFiles) {
-        const f = String(rf || "");
-        if (!f || seen.has(f)) continue;
-        seen.add(f);
-        const opt = document.createElement("option");
-        opt.value = f;
-        opt.textContent = `当前仓库外挂 MTP：${f}`;
-        opt.dataset.repo = repoId;
-        sel.appendChild(opt);
-      }
     }
     if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
       sel.value = prevVal;
@@ -609,13 +623,10 @@
     const loraHint = $("#lora-hint");
     if (loraHint) {
       const loraVal = ($("#deploy-lora")?.value || "").trim();
-      const repoVal = ($("#deploy-model-repo")?.value || "").trim().toLowerCase();
-      if (loraVal && loraVal.toLowerCase().includes("heretic") && repoVal.includes("heretic")) {
-        loraHint.textContent = "💡 你当前底座已是 Heretic 仓；建议将底座切回「Qwen4-35B-A3B 官方原版 (UD-IQ2_XXS)」+ 本 199MB LoRA，免下 21GB 巨表且速度快一倍！";
-      } else if (loraVal) {
-        loraHint.textContent = "✅ 已开启 LoRA 轻量叠加：仅额外下载 ~200MB 补丁，保留官方底座 10.7GB 轻量词典与满速推理。";
+      if (loraVal) {
+        loraHint.textContent = "⚠️ 实测警告：llama.cpp 3D MoE 动态挂 --lora 会使解码降速约 80%（96 → 19 tok/s），仅建议用于临时调强试水；日常全速无审查请直接选择 SC117 或 OpenUncensored 融合仓。";
       } else {
-        loraHint.textContent = "可选：官方 UD-IQ2_XXS 叠加 199MB Heretic-v2 LoRA = 无审查 + T4 最快速度。";
+        loraHint.textContent = "推荐保持不加载 LoRA（零掉速）；需要无审查请直接选场景 4 的 SC117 或 OpenUncensored 原位融合满速版。";
       }
     }
     const repoLow = ($("#deploy-model-repo")?.value || "").trim().toLowerCase();
@@ -632,9 +643,13 @@
     if ($("#simple-vision-toggle")) {
       $("#simple-vision-toggle").checked = visOn;
     }
-    if ($("#simple-uncensored-toggle")) {
-      const loraVal = ($("#deploy-lora")?.value || "").toLowerCase();
-      $("#simple-uncensored-toggle").checked = loraVal.includes("heretic");
+    const wrapQ4 = $("#wrap-qwen4-variant");
+    if (wrapQ4) {
+      wrapQ4.hidden = state.activeScenario !== "qwen4_fast_uncensored";
+    }
+    const activeQ4Var = getSelectedQwen4Variant();
+    for (const radio of $$('input[name="qwen4-variant"]')) {
+      radio.checked = radio.value === activeQ4Var;
     }
     const visNote = $("#simple-vision-note");
     if (visNote) {
@@ -665,6 +680,9 @@
     const tunnelOn = Boolean($("#deploy-tunnel")?.checked);
     const kv = $("#deploy-kv-cache")?.value || "q4_0";
     const gpu = isPro ? ($("#deploy-gpu")?.value || "L4") : "Free T4 16GB";
+    const q4Hint = state.activeScenario === "qwen4_fast_uncensored" && state.qwen4Variant === "openuncensored"
+      ? "短剧批量写作建议在聊天栏选「⚡ 思考：快速直答」(中文拒答 12%)"
+      : "";
     const parts = [
       `当前生效：${gpu}`,
       `模型 ${modelName}`,
@@ -672,7 +690,8 @@
       visOn ? "视觉开" : "纯文本",
       mtpN > 0 ? (extMtp ? `MTP n=${mtpN} (外挂加速)` : `MTP n=${mtpN}`) : "标准解码",
       `上下文 ${Math.round(ctx / 1024)}K · KV=${kv}`,
-      loraVal ? "已挂 Heretic LoRA (199MB)" : "",
+      loraVal ? "⚠️ 动态 LoRA（会降速 ~80%）" : "",
+      q4Hint,
       tunnelOn ? "Cloudflared 隧道" : "WebSocket 实时流式热通道",
     ].filter(Boolean);
     bar.textContent = parts.join(" · ");
@@ -719,6 +738,22 @@
     }
   }
 
+  function getSelectedQwen4Variant() {
+    const checked = $('input[name="qwen4-variant"]:checked');
+    const v = String(checked?.value || state.qwen4Variant || "sc117").trim().toLowerCase();
+    return ["sc117", "openuncensored", "official"].includes(v) ? v : "sc117";
+  }
+
+  function setSelectedQwen4Variant(variant) {
+    const v = ["sc117", "openuncensored", "official"].includes(String(variant || "").toLowerCase())
+      ? String(variant).toLowerCase()
+      : "sc117";
+    state.qwen4Variant = v;
+    for (const radio of $$('input[name="qwen4-variant"]')) {
+      radio.checked = radio.value === v;
+    }
+  }
+
   function applyScenarioCard(scenarioId, opts = {}) {
     const { userClicked = false, silent = false, preserveSwitches = false } = opts;
     const sc = (state.scenarioPresets || []).find((x) => x.id === scenarioId);
@@ -727,20 +762,20 @@
     const isPro = state.runtimeMode === "pro";
 
     const visToggle = $("#simple-vision-toggle");
-    const uncToggle = $("#simple-uncensored-toggle");
-    const wrapUnc = $("#wrap-simple-uncensored");
-    if (wrapUnc) wrapUnc.hidden = !sc.supports_uncensored;
+    const wrapQ4 = $("#wrap-qwen4-variant");
+    if (wrapQ4) wrapQ4.hidden = !sc.supports_uncensored;
 
     let visOn = preserveSwitches && visToggle ? Boolean(visToggle.checked) : Boolean(sc.default_vision);
     if (isPro && !preserveSwitches && sc.supports_vision) visOn = true;
     if (visToggle) visToggle.checked = visOn;
-    const uncOn = Boolean(sc.supports_uncensored && uncToggle && uncToggle.checked);
+    const q4Var = getSelectedQwen4Variant();
+    state.qwen4Variant = q4Var;
 
     let targetRepo = "unsloth/gemma-4-26B-A4B-it-GGUF";
     let targetQuant = "UD-Q3_K_XL";
     let targetCtx = 16384;
     let targetMtp = 4;
-    let targetMtpFile = "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf";
+    let targetMtpFile = "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf";
     let targetKv = "q4_0";
     let targetSampling = "coding";
     let targetLora = "";
@@ -751,7 +786,7 @@
       targetQuant = useQat ? "UD-Q4_K_XL" : "UD-Q3_K_XL";
       targetCtx = isPro ? 32768 : 16384;
       targetMtp = 4;
-      targetMtpFile = isPro ? "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf" : "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf";
+      targetMtpFile = useQat ? (isPro ? "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf" : "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf") : "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf";
       targetKv = isPro ? "q8_0" : "q4_0";
       targetSampling = "coding";
     } else if (sc.id === "long_code_doc") {
@@ -771,14 +806,22 @@
       targetKv = isPro ? "q8_0" : "q4_0";
       targetSampling = "coding";
     } else if (sc.id === "qwen4_fast_uncensored") {
-      targetRepo = "unsloth/Qwen4-35B-A3B-GGUF";
-      targetQuant = isPro ? "UD-IQ3_XXS" : "UD-IQ2_XXS";
+      if (q4Var === "openuncensored") {
+        targetRepo = "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF";
+        targetQuant = isPro ? "IQ3_XXS" : "IQ2_XS";
+      } else if (q4Var === "official") {
+        targetRepo = "unsloth/Qwen4-35B-A3B-GGUF";
+        targetQuant = isPro ? "UD-IQ3_XXS" : "UD-IQ2_XXS";
+      } else {
+        targetRepo = "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF";
+        targetQuant = isPro ? "UD-Q3_K_XL" : "UD-IQ2_XS";
+      }
       targetCtx = isPro ? 32768 : 16384;
       targetMtp = 3;
       targetMtpFile = "";
       targetKv = isPro ? "q8_0" : "q4_0";
       targetSampling = "chat";
-      targetLora = uncOn ? "lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf" : "";
+      targetLora = "";
     }
 
     const preset = state.modelPresets.find((p) => p.repo_id.toLowerCase() === targetRepo.toLowerCase());
@@ -1519,11 +1562,24 @@
     }
   }
 
+  let _prevRuntimeStage = "";
+
   function updateRuntimeUI(rt) {
     if (!rt) return;
+    const prevStage = _prevRuntimeStage;
+    const nextStage = String(rt.stage || "idle");
+    _prevRuntimeStage = nextStage;
     state.runtime = rt;
     _lastDeployPollTs = Date.now();
     syncDynamicModelLabels();
+    if (
+      prevStage
+      && prevStage !== nextStage
+      && (_DEPLOY_STAGES.has(prevStage) || prevStage === "ready" || prevStage === "stopping")
+      && (nextStage === "failed" || nextStage === "idle" || nextStage === "ready")
+    ) {
+      refreshAccounts(true);
+    }
     const badge = $("#status-badge");
     const hwBadge = $("#hw-badge");
     const stageBadge = $("#telemetry-stage");
@@ -2570,9 +2626,22 @@
       if (box) box.hidden = true;
       state.inspectedRepo = null;
       if (preset) {
+        const isPro = state.runtimeMode === "pro";
         $("#deploy-model-repo").value = preset.repo_id;
-        const defQ = state.runtimeMode === "pro" ? preset.default_quant_pro : preset.default_quant_free;
+        const defQ = isPro ? preset.default_quant_pro : preset.default_quant_free;
         populateQuantOptions(preset.quants || [], defQ);
+        const defMtpN = preset.default_mtp_draft_max !== undefined
+          ? Number(preset.default_mtp_draft_max)
+          : (preset.is_qwen4 ? 3 : 0);
+        if ($("#deploy-mtp")) $("#deploy-mtp").value = String(defMtpN);
+        const defMtpFile = isPro
+          ? String(preset.default_mtp_file_pro || "")
+          : String(preset.default_mtp_file_free || "");
+        populateExternalMtpOptions(defMtpFile ? [defMtpFile] : [], preset.repo_id, defMtpFile);
+        if (!preset.is_qwen4) {
+          populateLoraOptions([], "", "");
+        }
+        syncV004ControlsUI();
       } else {
         $("#deploy-model-repo").focus();
       }
@@ -2784,6 +2853,7 @@
         const deployBody = {
           mode: state.runtimeMode,
           scenario_id: state.activeScenario || "",
+          qwen4_variant: state.activeScenario === "qwen4_fast_uncensored" ? getSelectedQwen4Variant() : "",
           accounts: selected,
           gpu: $("#deploy-gpu").value,
           model_repo: repoVal || undefined,
@@ -2861,21 +2931,22 @@
         syncV004ControlsUI();
       }
     });
-    $("#simple-uncensored-toggle")?.addEventListener("change", () => {
-      const uncOn = Boolean($("#simple-uncensored-toggle").checked);
-      if (state.activeScenario === "qwen4_fast_uncensored") {
+    for (const radio of $$('input[name="qwen4-variant"]')) {
+      radio.addEventListener("change", () => {
+        if (!radio.checked) return;
+        setSelectedQwen4Variant(radio.value);
         applyScenarioCard("qwen4_fast_uncensored", { silent: true, preserveSwitches: true });
-      } else {
-        populateLoraOptions([], "", uncOn ? "lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf" : "");
-        syncV004ControlsUI();
-      }
-    });
-    $("#btn-switch-heretic-lora")?.addEventListener("click", () => {
-      if ($("#simple-uncensored-toggle")) $("#simple-uncensored-toggle").checked = true;
+      });
+    }
+    $("#btn-switch-sc117-fast")?.addEventListener("click", () => {
+      setSelectedQwen4Variant("sc117");
       applyScenarioCard("qwen4_fast_uncensored", { userClicked: true, preserveSwitches: false });
-      if ($("#simple-uncensored-toggle")) $("#simple-uncensored-toggle").checked = true;
-      applyScenarioCard("qwen4_fast_uncensored", { silent: true, preserveSwitches: true });
-      toast("已切换为官方 UD-IQ2_XXS + 199MB Heretic-v2 LoRA，告别 20GB 大表换页！");
+      toast("已切换为 SC117 原位融合满速无审查（总拒答最低 9.7%，零 LoRA 掉速）！");
+    });
+    $("#btn-switch-openuncensored-fast")?.addEventListener("click", () => {
+      setSelectedQwen4Variant("openuncensored");
+      applyScenarioCard("qwen4_fast_uncensored", { userClicked: true, preserveSwitches: false });
+      toast("已切换为 OpenUncensored 满速无审查（中文关思考拒答仅 12%，短剧推荐）！");
     });
     $("#btn-switch-gemma4-rec")?.addEventListener("click", () => {
       applyScenarioCard("code_vision_pro", { userClicked: true });
@@ -3217,12 +3288,20 @@
     const savedRepoLow = String(state.config.default_model_repo || "").toLowerCase();
     const isLegacyHeretic = savedRepoLow.includes("heretic-v2-gguf");
     const savedSc = String(state.config.active_scenario || "");
+    const inferredQ4Var = savedRepoLow.includes("openuncensored")
+      ? "openuncensored"
+      : (savedRepoLow.includes("sc117")
+        ? "sc117"
+        : (savedRepoLow === "unsloth/qwen4-35b-a3b-gguf" ? "official" : (state.config.default_qwen4_variant || "sc117")));
+    setSelectedQwen4Variant(inferredQ4Var);
     const knownScenarioRepos = new Set([
       "unsloth/gemma-4-26b-a4b-it-gguf",
       "unsloth/gemma-4-26b-a4b-it-qat-gguf",
       "unsloth/gemma-4-12b-it-qat-gguf",
       "unsloth/qwen3.5-35b-a3b-gguf",
       "unsloth/qwen4-35b-a3b-gguf",
+      "sc117/qwen4-35b-a3b-abliterated-ud-gguf",
+      "bartowski/openuncensored_qwen4-35b-a3b-uncensored-gguf",
     ]);
     if (!isLegacyHeretic && savedSc && (state.scenarioPresets || []).some((x) => x.id === savedSc) && (!savedRepoLow || knownScenarioRepos.has(savedRepoLow))) {
       state.activeScenario = savedSc;
@@ -3233,7 +3312,6 @@
         ? (state.config.default_enable_vision_pro !== undefined ? Boolean(state.config.default_enable_vision_pro) : Boolean(scMatch?.default_vision))
         : (state.config.default_enable_vision_free !== undefined ? Boolean(state.config.default_enable_vision_free) : Boolean(scMatch?.default_vision));
       if ($("#simple-vision-toggle")) $("#simple-vision-toggle").checked = initVis;
-      if ($("#simple-uncensored-toggle")) $("#simple-uncensored-toggle").checked = String(state.config.default_lora_file || "").toLowerCase().includes("heretic");
       applyScenarioCard(savedSc, { silent: true, preserveSwitches: true });
     } else {
       state.activeScenario = "";

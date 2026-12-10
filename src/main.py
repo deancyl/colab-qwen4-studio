@@ -101,6 +101,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "gateway_api_key": "",
     "preferred_mode": "free",
     "active_scenario": DEFAULT_SCENARIO_ID,
+    "default_qwen4_variant": "sc117",
     "default_model_repo": DEFAULT_MODEL_REPO,
     "default_quant_free": "UD-IQ2_XXS",
     "default_quant_pro": "UD-IQ3_XXS",
