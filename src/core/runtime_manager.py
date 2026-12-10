@@ -214,6 +214,9 @@ class RuntimeManager:
             "coding_mode": False,
             "engine": "llama.cpp",
             "strata_format": "auto",
+            "strata_ple_mode": "mmap",
+            "strata_drafting": "mtp",
+            "strata_mtp_spec": 2,
             "strata_mode": "",
             "strata_build": "",
             "strata_fallback_warning": "",
@@ -628,7 +631,28 @@ class RuntimeManager:
                 strata_format = "native_strata" if (is_official_qwen4 and not lora_file) else "gguf"
         else:
             strata_format = "gguf"
-        strata_bf16_tc = bool(payload.get("strata_bf16_tc", False)) if engine == "strata" else False
+        raw_strata_drafting = str(
+            payload.get("strata_drafting") or self.cfg.get("default_strata_drafting") or "mtp"
+        ).strip().lower()
+        if raw_strata_drafting not in {"dflash2", "mtp", "off"}:
+            raise ValueError(f"不支持的 Strata 草稿器模式: {raw_strata_drafting}")
+        strata_drafting = raw_strata_drafting if engine == "strata" else ""
+        raw_strata_spec = payload.get("strata_mtp_spec")
+        if raw_strata_spec is None or str(raw_strata_spec).strip() == "":
+            strata_mtp_spec = int(self.cfg.get("default_strata_mtp_spec") or 2)
+        else:
+            try:
+                strata_mtp_spec = int(raw_strata_spec)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"非法的 Strata MTP 步长: {raw_strata_spec}") from exc
+        if strata_mtp_spec < 2 or strata_mtp_spec > 5:
+            raise ValueError(f"Strata MTP 步长仅支持 2~5，当前值: {strata_mtp_spec}")
+        raw_strata_ple = str(
+            payload.get("strata_ple_mode") or self.cfg.get("default_strata_ple_mode") or "mmap"
+        ).strip().lower()
+        if raw_strata_ple not in {"mmap", "ram", "auto"}:
+            raise ValueError(f"不支持的 Strata N-gram (PLE) 内存策略: {raw_strata_ple}")
+        strata_ple_mode = raw_strata_ple if engine == "strata" else "auto"
         enable_pro_ssh_tunnel = bool(payload.get("enable_pro_ssh_tunnel", False)) if mode == "pro" else False
 
         session_name = str(payload.get("session_name") or self.cfg.get("default_session_name") or "qwen4-studio").strip()
@@ -685,7 +709,9 @@ class RuntimeManager:
             "llama_tag": llama_tag,
             "engine": engine,
             "strata_format": strata_format,
-            "strata_bf16_tc": strata_bf16_tc,
+            "strata_ple_mode": strata_ple_mode,
+            "strata_drafting": strata_drafting,
+            "strata_mtp_spec": strata_mtp_spec,
             "enable_pro_ssh_tunnel": enable_pro_ssh_tunnel,
             "reuse_existing": bool(payload.get("reuse_existing", True)),
             "session_name": session_name,
@@ -813,6 +839,9 @@ class RuntimeManager:
                 "enable_tunnel": plan["enable_tunnel"],
                 "engine": plan["engine"],
                 "strata_format": plan.get("strata_format") or "auto",
+                "strata_ple_mode": plan.get("strata_ple_mode") or "mmap",
+                "strata_drafting": plan.get("strata_drafting") or "",
+                "strata_mtp_spec": int(plan.get("strata_mtp_spec") or 2),
                 "strata_mode": "",
                 "strata_build": "",
                 "strata_fallback_warning": "",
@@ -1042,13 +1071,26 @@ class RuntimeManager:
             "n_parallel": plan["n_parallel"],
             "engine": plan["engine"],
             "strata_format": str(plan.get("strata_format") or "auto"),
-            "strata_bf16_tc": bool(plan.get("strata_bf16_tc", False)),
+            "strata_ple_mode": str(plan.get("strata_ple_mode") or "mmap"),
+            "strata_drafting": str(plan.get("strata_drafting") or "mtp"),
+            "strata_mtp_spec": int(plan.get("strata_mtp_spec") or 2),
             "api_key": session_secret,
             "model_alias": plan["model_alias"],
         }
         script_text = build_remote_worker_script(worker_cfg)
         last_err = ""
-        poll_timeout_sec = max(10.0, float(self.cfg.get("deploy_timeout_sec") or 1200.0))
+        raw_cfg_timeout = self.cfg.get("deploy_timeout_sec")
+        poll_timeout_sec = max(10.0, float(raw_cfg_timeout or 1200.0))
+        if self.cfg.get("deploy_stall_timeout_sec") is not None:
+            stall_timeout_sec = max(5.0, float(self.cfg.get("deploy_stall_timeout_sec")))
+        else:
+            stall_timeout_sec = min(poll_timeout_sec, 420.0)
+        if self.cfg.get("deploy_hard_max_timeout_sec") is not None:
+            hard_max_timeout_sec = max(poll_timeout_sec, float(self.cfg.get("deploy_hard_max_timeout_sec")))
+        elif raw_cfg_timeout is not None and float(raw_cfg_timeout) < 1200.0:
+            hard_max_timeout_sec = poll_timeout_sec
+        else:
+            hard_max_timeout_sec = max(poll_timeout_sec, 2400.0)
         poll_interval_sec = max(0.05, float(self.cfg.get("deploy_poll_interval_sec") or 4.0))
         progress_log_interval_sec = max(0.0, float(self.cfg.get("deploy_progress_log_interval_sec") if self.cfg.get("deploy_progress_log_interval_sec") is not None else 12.0))
         reuse_allowed = bool(plan.get("reuse_existing", True))
@@ -1057,6 +1099,10 @@ class RuntimeManager:
             for acc_idx, acc in enumerate(plan["accounts"]):
                 if self._is_deploy_cancelled(deploy_gen, cancel_ev):
                     return
+                if acc_idx > 0:
+                    with self._lock:
+                        if self._deploy_gen == deploy_gen:
+                            self._state["deploy_started_at"] = time.time()
                 reused_existing = False
                 if reuse_allowed and reuse_hint == (acc, plan["session_name"]):
                     ok_reuse, reuse_info = self._try_reuse_existing_runtime(acc, plan, deploy_gen, cancel_ev)
@@ -1291,8 +1337,11 @@ class RuntimeManager:
                             self._state.update({"stage": "failed", "ready": False, "message": f"上传/启动远端脚本失败: {exc}", "error": last_err})
                     return
 
-                # Poll remote status.json until ready, failed, cancelled, or timed out
-                deadline = time.monotonic() + poll_timeout_sec
+                # Poll remote status.json until ready, failed, cancelled, or progress-stalled / hard-capped
+                hard_deadline = time.monotonic() + hard_max_timeout_sec
+                last_progress_ts = time.monotonic()
+                last_progress_sig = ("", "", 0, 0.0)
+                timed_out_reason = ""
                 last_stage = ""
                 last_logged_msg = ""
                 last_msg_prefix = ""
@@ -1301,7 +1350,14 @@ class RuntimeManager:
                 last_boot_diag = ""
                 account_failed = False
                 deterministic_fail = False
-                while time.monotonic() < deadline and not self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                while not self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                    loop_now = time.monotonic()
+                    if loop_now >= hard_deadline:
+                        timed_out_reason = "hard"
+                        break
+                    if (loop_now - last_progress_ts) >= stall_timeout_sec:
+                        timed_out_reason = "stall"
+                        break
                     st = self._poll_remote_status_once(
                         acc,
                         plan["session_name"],
@@ -1315,6 +1371,16 @@ class RuntimeManager:
                         stage = str(st.get("stage") or "")
                         msg = str(st.get("message") or "")
                         now_mono = time.monotonic()
+                        prog_obj = st.get("progress") if isinstance(st.get("progress"), dict) else {}
+                        prog_sig = (
+                            stage,
+                            msg,
+                            int(prog_obj.get("done_bytes") or 0),
+                            round(float(prog_obj.get("percent") or 0.0), 1),
+                        )
+                        if stage and prog_sig != last_progress_sig:
+                            last_progress_sig = prog_sig
+                            last_progress_ts = now_mono
                         if not stage and isinstance(st.get("remote_logs"), dict):
                             diag_str = json.dumps(st["remote_logs"], ensure_ascii=False)
                             if diag_str != last_boot_diag:
@@ -1389,6 +1455,8 @@ class RuntimeManager:
                                         "strata_format": str(plan.get("strata_format") or "auto"),
                                         "strata_mode": str(st.get("strata_mode") or ""),
                                         "strata_build": str(st.get("strata_build") or ""),
+                                        "strata_drafting": str(st.get("strata_drafting") or plan.get("strata_drafting") or ""),
+                                        "strata_mtp_spec": int(st.get("strata_mtp_spec") if st.get("strata_mtp_spec") is not None else plan.get("strata_mtp_spec", 2)),
                                         "strata_fallback_warning": str(st.get("strata_fallback_warning") or ""),
                                         "llama_tag": str(st.get("llama_tag") or plan.get("llama_tag") or "b13098"),
                                         "ctx_size": int(st.get("ctx_size") or plan.get("ctx_size") or 8192),
@@ -1452,9 +1520,13 @@ class RuntimeManager:
                     return
 
                 if not account_failed:
-                    # Timed out waiting for ready
+                    # Timed out waiting for ready (progress stalled or hard wall-clock ceiling reached)
                     last_err = "DEPLOY_TIMEOUT"
-                    self._safe_release_runtime(acc, plan["session_name"], f"等待 [{acc}] 远端部署超时，自动释放运行时以止损...", owner_deploy_gen=deploy_gen)
+                    if timed_out_reason == "stall":
+                        to_note = f"等待 [{acc}] 远端部署连续 {max(1, int(round(stall_timeout_sec / 60.0)))} 分钟无进度停滞，自动释放运行时以止损..."
+                    else:
+                        to_note = f"等待 [{acc}] 远端部署超过总时长上限（{max(1, int(round(hard_max_timeout_sec / 60.0)))} 分钟），自动释放运行时以止损..."
+                    self._safe_release_runtime(acc, plan["session_name"], to_note, owner_deploy_gen=deploy_gen)
 
                 if deterministic_fail:
                     self.append_log(
@@ -1468,7 +1540,14 @@ class RuntimeManager:
 
                 with self._lock:
                     if self._deploy_gen == deploy_gen:
-                        fail_msg = "等待远端部署就绪超时（20分钟）" if last_err == "DEPLOY_TIMEOUT" else f"部署失败：{last_err}"
+                        if last_err == "DEPLOY_TIMEOUT":
+                            fail_msg = (
+                                f"远端部署连续 {max(1, int(round(stall_timeout_sec / 60.0)))} 分钟无进度停滞"
+                                if timed_out_reason == "stall"
+                                else f"等待远端部署就绪超过总时长上限（{max(1, int(round(hard_max_timeout_sec / 60.0)))} 分钟）"
+                            )
+                        else:
+                            fail_msg = f"部署失败：{last_err}"
                         self._state.update({"stage": "failed", "ready": False, "message": fail_msg, "error": last_err})
                 return
 

@@ -1,5 +1,15 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.1.5 (2026-12-10) — Strata T4 实机收口（锁定最优 MTP spec=2 + 进度活性超时 + 清理无效开关）
+- **同卡严格 A/B 实测收口（Tesla T4 15G · 100% 专家全显存）**：
+  - 实机验证 `MTP spec=2`（冷 28.6~30.1 / 热 34.8~42.1 tok/s · 接受率 71.1~72.6%）全面击败 `MTP spec=3`（24.2~26.8 t/s）、`MTP spec=4`（21.9~25.2 t/s）与 `DFlash2`（21.3~26.7 t/s · 接受率仅 42.1%）；并实测核验 `strata-q4-lite` 二进制符号表不含 `STRATA_BF16_TC`；
+  - 彻底移除无效 `STRATA_BF16_TC` 开关/传参及 Free T4 界面上的低效 DFlash2/spec 调节项，Free T4 走 Strata 全自动静默锁定最优 **`MTP spec=2` + `STRATA_Q4_PLE_IO=mmap`**（后端保留 `dflash2` 显式调用能力供 Pro 高带宽卡按需使用）。
+- **修复 20 分钟硬超时误杀与换卡计时累计**（`runtime_manager.py`）：
+  - 将原写死的 1200s 绝对墙钟超时改为 **进度活性感知超时**（只要远端阶段/字节数/百分比持续推进即自动续期，单阶段停滞 7 分钟才判死止损，总硬上限 40 分钟），杜绝弱网下载 95% 时功亏一篑；
+  - Free 池换卡重试时重置 `deploy_started_at`，UI 耗时仅统计当前卡真实进度。
+- **测速对比表 Strata 标识增强**（`benchmark_runner.py` / `app.js`）：快照持久化 `engine / strata_build / strata_drafting`，历史对比表直观展示 `Strata Compact · q4_0 · MTP2` 横向对照。
+- 更新 `StrataPleModeOptionsV015Tests` / `StrataDFlash2AndTcV015Tests` 并新增进度活性超时单测，全量回归 **140/140 全通过**（`compileall` & `node --check` 零告警）。
+
 ## v0.1.4 (2026-12-10) — Strata (Beta) 双路径完整接入（GGUF 自动装配 + 原生 `.strata` 零转换）与同卡无损回退
 - **Strata (Beta) 路径 A + 路径 B 双轨完整管线**（`src/core/remote_qwen4_worker.py`）：
   - 根治 `strata: run config needs an args array of strings (code=2)` 与 `NameError: download_hf_with_progress`：移除臆造 `strata_profile.json`，改为定位 `install.sh` 解压的 `~/.local/share/strata/terminal/current` 自带 Python 与 `setup.py`（设置 `STRATA_CONTROL_INSTALL=1` + `STRATA_INSTALL_DIR` 隔离环境，自动拉取签名版 `component:strata-q4-lite` CUDA 引擎并生成含 `exe / tokenizer / args` 的标准 `strata-qwen4-35b-a3b-*.json`，自动补写 `aliases` 与 `api_key` 后由 `strata serve --profile` 前台托管）；

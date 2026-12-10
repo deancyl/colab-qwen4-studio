@@ -699,8 +699,8 @@
     const strataTag = !wantStrata
       ? ""
       : (isOfficialQwen4Now
-        ? `引擎 Strata (Beta · 原生 .strata ${isPro ? "Balanced/Ultra" : "Compact"} 零转换 · 异常同卡回退)`
-        : "引擎 Strata (Beta · GGUF 自动装配+内置 MTP · 异常同卡回退)");
+        ? `引擎 Strata (Beta · 原生 .strata ${isPro ? "Balanced/Ultra" : "Compact"} · MTP spec=2 · 异常同卡回退)`
+        : `引擎 Strata (Beta · GGUF 自动装配 · MTP spec=2 · 异常同卡回退)`);
     const parts = [
       `当前生效：${gpu}`,
       `模型 ${modelName}`,
@@ -1683,12 +1683,21 @@
       : (rt.strata_mode === "gguf" ? "GGUF 自动装配" : "动态 MoE");
     const engineDisplay = rt.engine === "strata" ? `Strata Beta · ${strataSubTag}` : (rt.llama_tag || "b13098");
     const transportDisplay = rt.transport === "pro_ssh" ? "pro_ssh (Beta)" : (rt.transport || "-");
+    const strataAccelTag = rt.engine === "strata"
+      ? (
+        (rt.mtp_mode === "dflash2" || rt.strata_drafting === "dflash2")
+          ? "DFlash2 块并行"
+          : (rt.mtp_enabled
+            ? `MTP spec=${rt.mtp_draft_max || rt.strata_mtp_spec || 2}`
+            : "标准解码")
+      )
+      : mtpLabel;
     const pairs = [
       ["运行模式", rt.mode || "-"],
       ["传输通道", transportDisplay],
       ["账号 / 端点", rt.account || rt.base_url || "-"],
       ["模型别名", rt.lora_file ? `${rt.model || "qwen4-35b-a3b"} + LoRA` : (rt.model || "qwen4-35b-a3b")],
-      ["引擎 / 加速", `${engineDisplay} · ${rt.engine === "strata" ? (rt.mtp_enabled ? "MTP 已开启" : "动态 MoE (Beta)") : mtpLabel}`],
+      ["引擎 / 加速", `${engineDisplay} · ${strataAccelTag}`],
       ["上下文 / KV", `${rt.ctx_size || 8192} · ${rt.kv_cache_type || "q8_0"} (草稿同步)`],
       ["MoE 专家缓存", moeLabel],
       ["前缀复用 / 槽位", `${reuseLabel} · ${npLabel}`],
@@ -1734,12 +1743,20 @@
 
       const th = document.createElement("th");
       th.scope = "row";
-      const mtpPart = sn.mtp_enabled
-        ? `MTP${sn.mtp_draft_max || 3}${sn.mtp_mode === "external" ? "外挂" : ""}`
-        : "无MTP";
-      const moePart = sn.moe_cache_enabled ? ` · MoE${sn.moe_cache_mib || "auto"}` : "";
-      th.textContent = `${sn.quant || sn.model || "direct"} · ${sn.kv_cache_type || "-"} · ${mtpPart}${moePart}`;
-      th.title = `${rec.created_at || ""} | ${sn.gpu_name || ""} | ctx=${sn.ctx_size || "-"} | ${sn.llama_tag || ""} | np=${sn.n_parallel || 1}`;
+      if (sn.engine === "strata") {
+        const sBuild = sn.strata_build ? `Strata ${sn.strata_build}` : "Strata";
+        const sDraft = (sn.mtp_mode === "dflash2" || sn.strata_drafting === "dflash2")
+          ? "DFlash2"
+          : (sn.mtp_enabled ? `MTP${sn.mtp_draft_max || 2}` : "无草稿");
+        th.textContent = `${sBuild} · ${sn.kv_cache_type || "q4_0"} · ${sDraft}`;
+      } else {
+        const mtpPart = sn.mtp_enabled
+          ? `MTP${sn.mtp_draft_max || 3}${sn.mtp_mode === "external" ? "外挂" : ""}`
+          : "无MTP";
+        const moePart = sn.moe_cache_enabled ? ` · MoE${sn.moe_cache_mib || "auto"}` : "";
+        th.textContent = `${sn.quant || sn.model || "direct"} · ${sn.kv_cache_type || "-"} · ${mtpPart}${moePart}`;
+      }
+      th.title = `${rec.created_at || ""} | ${sn.gpu_name || ""} | ctx=${sn.ctx_size || "-"} | ${sn.engine === "strata" ? "Strata" : (sn.llama_tag || "")} | np=${sn.n_parallel || 1}`;
       tr.appendChild(th);
 
       const cells = [
@@ -2941,6 +2958,9 @@
             ? ($("#deploy-pro-engine")?.value || "llama.cpp")
             : ((state.activeScenario === "qwen4_fast_uncensored" && $("#qwen4-strata-toggle")?.checked) ? "strata" : "llama.cpp"),
           strata_format: "auto",
+          strata_ple_mode: "mmap",
+          strata_drafting: "mtp",
+          strata_mtp_spec: 2,
           enable_pro_ssh_tunnel: state.runtimeMode === "pro" ? Boolean($("#deploy-pro-ssh-tunnel")?.checked) : false,
           pro_idle_stop_minutes: Number($("#deploy-pro-idle").value || 30),
           force_replace: needsReplace,

@@ -699,7 +699,73 @@ def _build_strata_setup_cmd(
     return cmd
 
 
-def _locate_and_patch_strata_run_config(strata_home, model_alias, api_key, prefer_substr="", n_parallel=1):
+_STRATA_DRAFT_STRIP_PAIR = {
+    "--mtp", "--spec", "--spec-min-p", "--draft", "--draft-model",
+    "--draft-fallback", "--draft-tap", "--draft-conf", "--draft-cap",
+    "--mtp-draft-vocab", "--ple-io",
+}
+_STRATA_DRAFT_STRIP_FLAG = {"--ple-ram", "--batch-mtp"}
+
+
+def _strip_strata_flags(tokens):
+    cleaned = []
+    skip_next = False
+    for tok in (tokens or []):
+        s = str(tok)
+        if skip_next:
+            skip_next = False
+            continue
+        if s in _STRATA_DRAFT_STRIP_FLAG:
+            continue
+        if s in _STRATA_DRAFT_STRIP_PAIR:
+            skip_next = True
+            continue
+        cleaned.append(s)
+    return cleaned
+
+
+def _detect_strata_active_drafter(log_paths, requested_drafting="dflash2", requested_spec=4):
+    """Parse Strata server/engine logs to report the real active drafter (dflash2 / mtp / off) & window."""
+    req = str(requested_drafting or "dflash2").strip().lower()
+    if req not in {"dflash2", "mtp", "off"}:
+        req = "dflash2"
+    try:
+        spec_k = max(2, min(int(requested_spec or 4), 5))
+    except (TypeError, ValueError):
+        spec_k = 4
+    blob = ""
+    for lp in (log_paths or []):
+        if lp and os.path.isfile(lp):
+            try:
+                with open(lp, "r", encoding="utf-8", errors="replace") as fp:
+                    blob += "\n" + fp.read()[-8000:]
+            except Exception:
+                pass
+    low = blob.lower()
+    if "--draft dflash2" in low or "drafting: dflash2" in low:
+        m = re.search(r"--draft\s+dflash2[^\n]*?--spec\s+(\d+)", low)
+        return "dflash2", (int(m.group(1)) if m else 5)
+    m_mtp = re.search(r"--mtp\s+\S+([^\n]*)", low)
+    if m_mtp:
+        m_sp = re.search(r"--spec\s+(\d+)", m_mtp.group(1) or "")
+        return "mtp", (int(m_sp.group(1)) if m_sp else 2)
+    if req == "off":
+        return "off", 0
+    if "without drafting" in low or "starts without it" in low:
+        return "off", 0
+    return (req, 5 if req == "dflash2" else spec_k)
+
+
+def _locate_and_patch_strata_run_config(
+    strata_home,
+    model_alias,
+    api_key,
+    prefer_substr="",
+    n_parallel=1,
+    strata_ple_mode="mmap",
+    strata_drafting="mtp",
+    strata_mtp_spec=2,
+):
     if not os.path.isdir(strata_home):
         return "", None
     cands = [
@@ -750,6 +816,51 @@ def _locate_and_patch_strata_run_config(strata_home, model_alias, api_key, prefe
         except (TypeError, ValueError):
             np_val = 1
         cfg["parallel"] = max(1, min(np_val, 4))
+        ple_mode = str(strata_ple_mode or "mmap").strip().lower()
+        if ple_mode not in {"mmap", "ram", "auto"}:
+            ple_mode = "mmap"
+        draft_mode = str(strata_drafting or "dflash2").strip().lower()
+        if draft_mode not in {"dflash2", "mtp", "off"}:
+            draft_mode = "dflash2"
+        try:
+            spec_val = max(2, min(int(strata_mtp_spec or 4), 5))
+        except (TypeError, ValueError):
+            spec_val = 4
+
+        cleaned_args = _strip_strata_flags(args)
+        cleaned_user_args = _strip_strata_flags(cfg.get("user_args") if isinstance(cfg.get("user_args"), list) else [])
+
+        if ple_mode == "ram":
+            cleaned_args.append("--ple-ram")
+
+        if draft_mode == "dflash2":
+            cfg["drafting"] = "dflash2"
+            cfg["mtp"] = True
+            cfg["qwen4_mtp_mode"] = "auto"
+            cfg.pop("qwen4_mtp_spec", None)
+        elif draft_mode == "mtp":
+            cfg["drafting"] = "mtp"
+            cfg["mtp"] = True
+            cfg["qwen4_mtp_mode"] = "on"
+            cfg["qwen4_mtp_spec"] = spec_val
+            mtp_path = str(cfg.get("qwen4_mtp") or "").strip()
+            exe_low = str(cfg.get("exe") or "").lower()
+            is_strata_tier = ("strata-q4-lite" in exe_low) or (str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite")
+            if is_strata_tier and mtp_path and spec_val != 2:
+                # Bypass qwen4_family.mtp_engine_args() hardcoded --spec 2 on .strata tiers
+                cleaned_args.extend(["--mtp", mtp_path, "--spec", str(spec_val)])
+                cleaned_user_args.extend(["--mtp", mtp_path, "--spec", str(spec_val)])
+        else:
+            cfg["drafting"] = "off"
+            cfg["mtp"] = False
+            cfg["qwen4_mtp_mode"] = "off"
+            cfg.pop("qwen4_mtp_spec", None)
+
+        cfg["args"] = cleaned_args
+        if cleaned_user_args:
+            cfg["user_args"] = cleaned_user_args
+        else:
+            cfg.pop("user_args", None)
         tmp_p = cfg_path + ".tmp"
         with open(tmp_p, "w", encoding="utf-8") as wf:
             json.dump(cfg, wf, ensure_ascii=False, indent=2)
@@ -960,8 +1071,21 @@ def _run_strata_pro_beta(
         gpu_up = str(stats.get("gpu_name") or "").upper()
         if any(tok in gpu_up for tok in ("T4", "RTX 20", "QUADRO RTX")):
             env["STRATA_SM75_PERF"] = "1"
-        if bool(CFG.get("strata_bf16_tc", False)):
-            env["STRATA_BF16_TC"] = "1"
+        env.pop("STRATA_BF16_TC", None)
+        ple_mode = str(CFG.get("strata_ple_mode") or "mmap").strip().lower()
+        if ple_mode not in {"mmap", "ram", "auto"}:
+            ple_mode = "mmap"
+        if ple_mode in {"mmap", "ram"}:
+            env["STRATA_Q4_PLE_IO"] = "mmap"
+        else:
+            env.pop("STRATA_Q4_PLE_IO", None)
+        strata_drafting = str(CFG.get("strata_drafting") or "mtp").strip().lower()
+        if strata_drafting not in {"dflash2", "mtp", "off"}:
+            strata_drafting = "mtp"
+        try:
+            strata_mtp_spec = max(2, min(int(CFG.get("strata_mtp_spec") or 2), 5))
+        except (TypeError, ValueError):
+            strata_mtp_spec = 2
         if api_key:
             env["STRATA_API_KEY"] = api_key
 
@@ -979,7 +1103,7 @@ def _run_strata_pro_beta(
                 "Qwen4-35B-A3B-PLE-Q4.gguf",
                 "tokenizer/*",
             ]
-            if int(mtp_draft_max or 0) > 0:
+            if strata_drafting != "off":
                 native_patterns.append("Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata")
             if enable_vision:
                 native_patterns.append("Qwen4-35B-A3B-Vision.strata")
@@ -1133,34 +1257,95 @@ def _run_strata_pro_beta(
             strata_np = max(1, min(int(CFG.get("n_parallel") or 1), 4))
         except (TypeError, ValueError):
             strata_np = 1
+        eff_drafting = strata_drafting
+        eff_mtp_spec = strata_mtp_spec
         run_cfg_path, run_cfg = _locate_and_patch_strata_run_config(
-            strata_home, model_alias, api_key, prefer_substr=prefer_substr, n_parallel=strata_np
+            strata_home,
+            model_alias,
+            api_key,
+            prefer_substr=prefer_substr,
+            n_parallel=strata_np,
+            strata_ple_mode=ple_mode,
+            strata_drafting=eff_drafting,
+            strata_mtp_spec=eff_mtp_spec,
         )
         if not run_cfg_path or not isinstance(run_cfg, dict):
             return _fallback("Strata 装配完成但未生成合法运行配置 (缺少 exe/tokenizer/args)", cleanup=True)
+
+        if eff_drafting == "dflash2":
+            write_status(
+                "downloading_model",
+                "正在拉取并打包 DFlash2 块并行草稿器（RadixArk/Qwen4-35B-A3B-Dflash2 · 0.79GB → 222MB · 约 405 MiB 显存）...",
+                engine="strata",
+                strata_drafting="dflash2",
+                progress={"phase": "downloading_model", "phase_label": "准备 DFlash2 草稿器", "percent": 92.0, "overall_percent": 72.0},
+            )
+            try:
+                df_res = subprocess.run(
+                    [strata_bin, "drafting", "fetch", "--config", run_cfg_path, "--mode", "dflash2", "--if-needed"],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                    timeout=300,
+                )
+                if df_res.returncode != 0:
+                    eff_drafting = "mtp"
+                    run_cfg_path, run_cfg = _locate_and_patch_strata_run_config(
+                        strata_home,
+                        model_alias,
+                        api_key,
+                        prefer_substr=prefer_substr,
+                        n_parallel=strata_np,
+                        strata_ple_mode=ple_mode,
+                        strata_drafting="mtp",
+                        strata_mtp_spec=eff_mtp_spec,
+                    )
+            except Exception:
+                eff_drafting = "mtp"
+                run_cfg_path, run_cfg = _locate_and_patch_strata_run_config(
+                    strata_home,
+                    model_alias,
+                    api_key,
+                    prefer_substr=prefer_substr,
+                    n_parallel=strata_np,
+                    strata_ple_mode=ple_mode,
+                    strata_drafting="mtp",
+                    strata_mtp_spec=eff_mtp_spec,
+                )
 
         serve_cmd = [
             strata_bin, "serve", "--profile", run_cfg_path, "--port", str(port),
             "--parallel", str(strata_np),
         ]
+        draft_label = "DFlash2" if eff_drafting == "dflash2" else (f"MTP spec={eff_mtp_spec}" if eff_drafting == "mtp" else "无草稿器")
         write_status(
             "loading_model",
-            f"正在启动 Strata (Beta · {strata_build} · {cuda_mode.upper()}) 服务（{model_alias} · ctx={ctx_size}）...",
+            f"正在启动 Strata (Beta · {strata_build} · {cuda_mode.upper()} · {draft_label}) 服务（{model_alias} · ctx={ctx_size}）...",
             engine="strata",
+            strata_ple_mode=ple_mode,
+            strata_drafting=eff_drafting,
+            strata_mtp_spec=eff_mtp_spec,
             progress={"phase": "loading_model", "phase_label": "加载 Strata 引擎", "percent": 20.0, "overall_percent": 76.0},
         )
         _kill_stale_strata()
         if not _free_listen_port(port):
             return _fallback(f"端口 {port} 被旧服务占用且无法释放", cleanup=False)
-        with open(STRATA_LOG, "w", encoding="utf-8") as slog_fp:
-            strata_proc = subprocess.Popen(
-                serve_cmd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=slog_fp,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+
+        def _spawn_strata_serve():
+            with open(STRATA_LOG, "w", encoding="utf-8") as slog_fp:
+                return subprocess.Popen(
+                    serve_cmd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=slog_fp,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+
+        strata_proc = _spawn_strata_serve()
+        spec_downgraded = False
 
         ready_ok = False
         t_wait0 = time.monotonic()
@@ -1174,6 +1359,30 @@ def _run_strata_pro_beta(
                         tail = " | ".join(lines[-3:])[-400:]
                 except Exception:
                     pass
+                low_tail = tail.lower()
+                if (
+                    not spec_downgraded
+                    and eff_drafting == "mtp"
+                    and eff_mtp_spec > 2
+                    and any(k in low_tail for k in ("spec", "unsupported", "invalid", "unrecognized"))
+                ):
+                    spec_downgraded = True
+                    eff_mtp_spec = 2
+                    run_cfg_path, run_cfg = _locate_and_patch_strata_run_config(
+                        strata_home,
+                        model_alias,
+                        api_key,
+                        prefer_substr=prefer_substr,
+                        n_parallel=strata_np,
+                        strata_ple_mode=ple_mode,
+                        strata_drafting="mtp",
+                        strata_mtp_spec=2,
+                    )
+                    _kill_stale_strata()
+                    _free_listen_port(port)
+                    strata_proc = _spawn_strata_serve()
+                    t_wait0 = time.monotonic()
+                    continue
                 return _fallback(f"Strata 服务进程提前退出 (code={strata_proc.returncode}): {tail or '请查看 strata.log'}", cleanup=True)
             try:
                 req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models", method="GET")
@@ -1251,15 +1460,23 @@ def _run_strata_pro_beta(
             except Exception as cf_exc:
                 tunnel_warn = str(cf_exc)
 
-        has_mtp = bool(run_cfg.get("qwen4_mtp"))
+        engine_log_path = str((run_cfg or {}).get("log") or "")
+        active_drafting, active_spec = _detect_strata_active_drafter(
+            [STRATA_LOG, engine_log_path], eff_drafting, eff_mtp_spec
+        )
+        has_drafter = active_drafting in {"dflash2", "mtp"}
+        active_mtp_mode = "dflash2" if active_drafting == "dflash2" else ("builtin" if active_drafting == "mtp" else "off")
         transport = "tunnel" if tunnel_url else "kernel_relay"
         mode_tag = f"原生 {strata_build}" if eff_format == "native_strata" else "GGUF 装配"
+        draft_done_tag = "DFlash2" if active_drafting == "dflash2" else (f"MTP spec={active_spec}" if active_drafting == "mtp" else "无草稿")
         write_status(
             "ready",
-            f"{model_alias} [Strata Beta · {mode_tag}] 推理服务已就绪",
+            f"{model_alias} [Strata Beta · {mode_tag} · {draft_done_tag}] 推理服务已就绪",
             engine="strata",
             strata_mode=eff_format,
             strata_build=strata_build,
+            strata_drafting=active_drafting,
+            strata_mtp_spec=active_spec,
             llama_pid=strata_proc.pid,
             strata_pid=strata_proc.pid,
             tunnel_pid=tunnel_pid,
@@ -1267,9 +1484,9 @@ def _run_strata_pro_beta(
             transport=transport,
             tunnel_warning=tunnel_warn,
             ctx_size=ctx_size,
-            mtp_enabled=has_mtp,
-            mtp_mode=("builtin" if has_mtp else "off"),
-            mtp_draft_max=(int(run_cfg.get("qwen4_mtp_spec") or 3) if has_mtp else 0),
+            mtp_enabled=has_drafter,
+            mtp_mode=active_mtp_mode,
+            mtp_draft_max=(active_spec if has_drafter else 0),
             n_parallel=strata_np,
             progress={"phase": "ready", "phase_label": "服务就绪", "percent": 100.0, "overall_percent": 100.0},
         )

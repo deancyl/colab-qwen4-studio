@@ -6112,12 +6112,12 @@ class StrataT4BetaTests(unittest.TestCase):
                     "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
                     "quant": "UD-IQ2_XXS",
                     "engine": "strata",
-                    "strata_bf16_tc": True,
                 },
                 accounts=accounts,
             )
             self.assertEqual(plan_free_q4["engine"], "strata")
-            self.assertTrue(plan_free_q4["strata_bf16_tc"])
+            self.assertEqual(plan_free_q4["strata_drafting"], "mtp")
+            self.assertEqual(plan_free_q4["strata_mtp_spec"], 2)
 
             # Free + Gemma 4 强制锁定 llama.cpp
             plan_free_g4 = mgr.validate_deploy_request(
@@ -6309,7 +6309,7 @@ class StrataT4BetaTests(unittest.TestCase):
             self.assertEqual(setup_env.get("STRATA_CONTROL_INSTALL"), "1")
             self.assertEqual(setup_env.get("STRATA_CUDA"), "12")
             self.assertEqual(setup_env.get("STRATA_SM75_PERF"), "1")
-            self.assertEqual(setup_env.get("STRATA_BF16_TC"), "1")
+            self.assertNotIn("STRATA_BF16_TC", setup_env)
 
             # 验证 strata serve 拿到合法 run config（含 args list + exe + tokenizer + aliases）
             self.assertEqual(serve_cmd[1], "serve")
@@ -6753,6 +6753,327 @@ class StrataLiveT4FixesV014Tests(unittest.TestCase):
             self.assertFalse(packs.exists())
             ns["_cleanup_strata_temp"](str(data), "native_strata", keep_min_free_gib=10 ** 7)
             self.assertFalse(models.exists())
+
+
+class StrataPleModeOptionsV015Tests(unittest.TestCase):
+    """Strata 20B N-gram (PLE) 内存策略三档选项（mmap / ram / auto）TDD 回归。"""
+
+    def _load_worker_ns(self, cfg: Dict[str, Any], work_dir: str) -> Dict[str, Any]:
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script(cfg)
+        ns: Dict[str, Any] = {"__name__": "__test_strata_ple_v015__"}
+        exec(compile(script, "<remote_worker_ple_v015>", "exec"), ns)
+        ns["WORK_DIR"] = work_dir
+        return ns
+
+    def test_01_run_config_patches_and_cleans_ple_ram_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata"}, td)
+            home = Path(td) / "strata_home"
+            home.mkdir(parents=True)
+            cfg_p = home / "strata-qwen4-35b-a3b-compact.json"
+            cfg_p.write_text(
+                json.dumps(
+                    {
+                        "exe": "component:strata-q4-lite/strata-q4-lite",
+                        "args": ["--model", "/m/Compact.strata", "--max-ctx", "16384", "--kv", "q4_0"],
+                        "tokenizer": "/m/tokenizer",
+                        "model_name": "qwen4-35b-a3b-compact",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # 切到 ram：追加 --ple-ram，且幂等不重复
+            _, c1 = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b", "k", strata_ple_mode="ram"
+            )
+            self.assertIn("--ple-ram", c1["args"])
+            _, c1b = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b", "k", strata_ple_mode="ram"
+            )
+            self.assertEqual(c1b["args"].count("--ple-ram"), 1)
+
+            # 复用节点切回 mmap：必须清除残留 --ple-ram
+            _, c2 = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b", "k", strata_ple_mode="mmap"
+            )
+            self.assertNotIn("--ple-ram", c2["args"])
+
+            # 切到 auto：同样清除残留 --ple-ram
+            _, c3 = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b", "k", strata_ple_mode="auto"
+            )
+            self.assertNotIn("--ple-ram", c3["args"])
+
+    def test_02_worker_script_sets_strata_q4_ple_io_env(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script({"engine": "strata", "strata_ple_mode": "mmap"})
+        self.assertIn('env["STRATA_Q4_PLE_IO"] = "mmap"', script)
+        self.assertIn('env.pop("STRATA_Q4_PLE_IO", None)', script)
+        self.assertIn("strata_ple_mode", script)
+
+    def test_03_runtime_manager_validates_strata_ple_mode(self):
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            accs = [{"name": "free1", "tier": "FREE", "is_pro": False}]
+            base = {
+                "mode": "free",
+                "accounts": ["free1"],
+                "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                "quant": "UD-IQ2_XXS",
+                "engine": "strata",
+            }
+            p_def = mgr.validate_deploy_request(dict(base), accounts=accs)
+            self.assertEqual(p_def["strata_ple_mode"], "mmap")
+            for mode in ("mmap", "ram", "auto"):
+                p = mgr.validate_deploy_request({**base, "strata_ple_mode": mode}, accounts=accs)
+                self.assertEqual(p["strata_ple_mode"], mode)
+            with self.assertRaises(ValueError):
+                mgr.validate_deploy_request({**base, "strata_ple_mode": "invalid_mode"}, accounts=accs)
+
+    def test_04_ui_removes_ineffective_strata_toggles_and_locks_t4_mtp2(self):
+        html = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn('id="qwen4-strata-ple-mode"', html)
+        self.assertNotIn('id="qwen4-strata-turbo-row"', html)
+        self.assertNotIn('id="qwen4-strata-bf16-tc"', html)
+        self.assertNotIn('id="qwen4-strata-drafting"', html)
+        self.assertNotIn('id="qwen4-strata-mtp-spec"', html)
+        self.assertIn("MTP spec=2", html)
+        self.assertIn('strata_drafting: "mtp"', js)
+        self.assertIn("strata_mtp_spec: 2", js)
+        self.assertNotIn("strata_bf16_tc", js)
+
+
+class StrataDFlash2AndTcV015Tests(unittest.TestCase):
+    """v0.1.5 Strata DFlash2 块并行草稿器 / MTP spec 2..5 / STRATA_BF16_TC=1 / 测速对比表 TDD 回归。"""
+
+    def _load_worker_ns(self, cfg: Dict[str, Any], work_dir: str) -> Dict[str, Any]:
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script(cfg)
+        ns: Dict[str, Any] = {"__name__": "__test_strata_dflash2_v015__"}
+        exec(compile(script, "<remote_worker_df2_v015>", "exec"), ns)
+        ns["WORK_DIR"] = work_dir
+        return ns
+
+    def _write_cfg(self, home: Path, extra: Optional[Dict[str, Any]] = None) -> Path:
+        home.mkdir(parents=True, exist_ok=True)
+        cfg: Dict[str, Any] = {
+            "exe": "component:strata-q4-lite/strata-q4-lite",
+            "args": ["--model", "/m/Compact.strata", "--max-ctx", "16384", "--kv", "q4_0"],
+            "tokenizer": "/m/tokenizer",
+            "model_name": "qwen4-35b-a3b-compact",
+            "qwen4_mtp": "/m/Qwen4-35B-A3B-MTP.strata",
+        }
+        if extra:
+            cfg.update(extra)
+        p = home / "strata-qwen4-35b-a3b-compact.json"
+        p.write_text(json.dumps(cfg), encoding="utf-8")
+        return p
+
+    def test_01_run_config_idempotent_switching_dflash2_mtp_off(self):
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata"}, td)
+            home = Path(td) / "strata_home"
+            self._write_cfg(home)
+
+            # 1) MTP spec=4：对 .strata 必须显式写 --mtp + --spec 4 绕过默认 --spec 2
+            _, c_mtp = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b", "k", strata_drafting="mtp", strata_mtp_spec=4
+            )
+            self.assertEqual(c_mtp["drafting"], "mtp")
+            self.assertTrue(c_mtp["mtp"])
+            self.assertEqual(c_mtp["qwen4_mtp_mode"], "on")
+            self.assertEqual(c_mtp["qwen4_mtp_spec"], 4)
+            self.assertIn("--mtp", c_mtp["args"])
+            self.assertIn("--spec", c_mtp["args"])
+            self.assertEqual(c_mtp["args"][c_mtp["args"].index("--spec") + 1], "4")
+            self.assertIn("--spec", c_mtp.get("user_args") or [])
+
+            # 2) 复用节点切到 dflash2：必须清理上轮残留的 --mtp / --spec，写入 drafting="dflash2"
+            _, c_df2 = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b", "k", strata_drafting="dflash2", strata_mtp_spec=4
+            )
+            self.assertEqual(c_df2["drafting"], "dflash2")
+            self.assertTrue(c_df2["mtp"])
+            self.assertEqual(c_df2["qwen4_mtp_mode"], "auto")
+            self.assertNotIn("qwen4_mtp_spec", c_df2)
+            self.assertNotIn("--mtp", c_df2["args"])
+            self.assertNotIn("--spec", c_df2["args"])
+            self.assertNotIn("--spec", c_df2.get("user_args") or [])
+
+            # 3) 切到 off：关闭所有草稿器，且清理干净
+            _, c_off = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b", "k", strata_drafting="off"
+            )
+            self.assertEqual(c_off["drafting"], "off")
+            self.assertFalse(c_off["mtp"])
+            self.assertEqual(c_off["qwen4_mtp_mode"], "off")
+            self.assertNotIn("--mtp", c_off["args"])
+            self.assertNotIn("--spec", c_off["args"])
+
+            # 4) spec 越界夹紧 2..5
+            _, c_clamp = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b", "k", strata_drafting="mtp", strata_mtp_spec=99
+            )
+            self.assertEqual(c_clamp["qwen4_mtp_spec"], 5)
+
+    def test_02_worker_script_dflash2_optin_no_bf16_tc_and_log_detection(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script({"engine": "strata", "strata_drafting": "mtp", "strata_mtp_spec": 2})
+        self.assertIn('"drafting", "fetch", "--config"', script)
+        self.assertIn('"--mode", "dflash2", "--if-needed"', script)
+        self.assertNotIn('env["STRATA_BF16_TC"] = "1"', script)
+        self.assertIn('env.pop("STRATA_BF16_TC", None)', script)
+        self.assertIn("_detect_strata_active_drafter", script)
+
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata"}, td)
+            detect = ns["_detect_strata_active_drafter"]
+            log1 = Path(td) / "s1.log"
+            log1.write_text("[strata] drafting: DFlash2 alone (--draft dflash2, --draft-conf 0.5)\n", encoding="utf-8")
+            self.assertEqual(detect([str(log1)], "dflash2", 2), ("dflash2", 5))
+
+            log2 = Path(td) / "s2.log"
+            log2.write_text("engine started: strata-q4-lite --mtp /m/MTP.strata --spec 2\n", encoding="utf-8")
+            self.assertEqual(detect([str(log2)], "mtp", 2), ("mtp", 2))
+
+            log3 = Path(td) / "s3.log"
+            log3.write_text("[strata] engine started: strata-q4-lite --serve --model Compact.strata\n", encoding="utf-8")
+            self.assertEqual(detect([str(log3)], "off", 2), ("off", 0))
+
+    def test_03_runtime_manager_defaults_to_mtp_spec2_and_validates(self):
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            accs = [{"name": "free1", "tier": "FREE", "is_pro": False}]
+            base = {
+                "mode": "free",
+                "accounts": ["free1"],
+                "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                "quant": "UD-IQ2_XXS",
+                "engine": "strata",
+            }
+            p_def = mgr.validate_deploy_request(dict(base), accounts=accs)
+            self.assertEqual(p_def["strata_drafting"], "mtp")
+            self.assertEqual(p_def["strata_mtp_spec"], 2)
+            self.assertNotIn("strata_bf16_tc", p_def)
+
+            p_df2 = mgr.validate_deploy_request(
+                {**base, "strata_drafting": "dflash2", "strata_mtp_spec": 5},
+                accounts=accs,
+            )
+            self.assertEqual(p_df2["strata_drafting"], "dflash2")
+            self.assertEqual(p_df2["strata_mtp_spec"], 5)
+
+            with self.assertRaises(ValueError):
+                mgr.validate_deploy_request({**base, "strata_drafting": "bad_drafter"}, accounts=accs)
+            with self.assertRaises(ValueError):
+                mgr.validate_deploy_request({**base, "strata_mtp_spec": 9}, accounts=accs)
+
+    def test_04_benchmark_snapshot_preserves_strata_engine_and_drafter(self):
+        from core.benchmark_runner import run_runtime_benchmark
+
+        class _StubMgr:
+            def get_public_status(self):
+                return {
+                    "ready": True,
+                    "mode": "free",
+                    "transport": "kernel_relay",
+                    "gpu_name": "Tesla T4",
+                    "model": "qwen4-35b-a3b",
+                    "quant": "UD-IQ2_XXS",
+                    "ctx_size": 16384,
+                    "kv_cache_type": "q4_0",
+                    "engine": "strata",
+                    "strata_build": "Compact",
+                    "strata_drafting": "mtp",
+                    "mtp_enabled": True,
+                    "mtp_mode": "builtin",
+                    "mtp_draft_max": 2,
+                    "vram_used_mb": 13500,
+                    "vram_total_mb": 15360,
+                    "ram_used_gb": 2.5,
+                    "ram_total_gb": 12.7,
+                }
+
+        class _StubUp:
+            def stream_chat_completion(self, payload):
+                yield {
+                    "choices": [{"delta": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+                    "timings": {"prompt_per_second": 300.0, "predicted_per_second": 41.2, "draft_n": 10, "draft_n_accepted": 7},
+                }
+
+        with tempfile.TemporaryDirectory() as td:
+            res = run_runtime_benchmark(upstream=_StubUp(), runtime_mgr=_StubMgr(), data_dir=Path(td))
+            sn = res["record"]["snapshot"]
+            self.assertEqual(sn["engine"], "strata")
+            self.assertEqual(sn["strata_build"], "Compact")
+            self.assertEqual(sn["strata_drafting"], "mtp")
+            self.assertNotIn("strata_bf16_tc", sn)
+
+    def test_05_progress_aware_stall_timeout_extends_while_advancing(self):
+        """验证只要远端下载/校验进度持续推进，部署不会被短停滞超时误杀。"""
+        import threading
+
+        class _ProgAdapter(FakeAdapter):
+            def create_runtime(self, **_kw):
+                return {"ok": True}
+
+            def upload_file(self, **_kw):
+                return {"ok": True}
+
+            def exec_code(self, **_kw):
+                return {"stdout": "WORKER_PID=999\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(
+                adapter=_ProgAdapter(),
+                data_dir=Path(td),
+                cfg={
+                    "deploy_poll_interval_sec": 0.05,
+                    "deploy_timeout_sec": 10.0,
+                    "deploy_stall_timeout_sec": 0.25,
+                    "deploy_hard_max_timeout_sec": 10.0,
+                },
+            )
+            plan = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free-1"],
+                    "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                    "quant": "UD-IQ2_XXS",
+                    "engine": "strata",
+                },
+                accounts=[{"account": "free-1", "tier": "free"}],
+            )
+            calls = {"n": 0}
+            def _fake_poll(*_a, **_kw):
+                calls["n"] += 1
+                if calls["n"] <= 7:
+                    return {
+                        "stage": "downloading_model",
+                        "message": f"正在下载模型 {calls['n'] * 10}%",
+                        "progress": {"phase": "downloading_model", "done_bytes": calls["n"] * 1000, "percent": calls["n"] * 10.0},
+                    }
+                return {
+                    "stage": "ready",
+                    "message": "服务已就绪",
+                    "transport": "kernel_relay",
+                    "engine": "strata",
+                    "strata_drafting": "mtp",
+                    "strata_mtp_spec": 2,
+                }
+            mgr._poll_remote_status_once = _fake_poll  # type: ignore[method-assign]
+            mgr._deploy_worker_loop(plan, "sec", deploy_gen=0, cancel_ev=threading.Event())
+            st = mgr.get_public_status()
+            self.assertTrue(st["ready"])
+            self.assertEqual(st["stage"], "ready")
+            self.assertGreaterEqual(calls["n"], 8)
 
 
 if __name__ == "__main__":
