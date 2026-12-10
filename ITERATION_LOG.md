@@ -1,5 +1,16 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.1.1 (2026-12-10) — `/ponytail-audit` + `/gemini-web-tokensave-goal` 双脑交叉审计全缺陷闭环
+- **可断点续传内核中继边界加固**（`upstream_client.py`）：
+  - 远端 `tail` 改用 `'rb'` + `tell()/seek()` 回退未带 `\n` 半截行，杜绝并发写丢块与多字节 UTF-8 撕裂；
+  - 后台工作进程在 `llama-server` 正常关闭但未发 `data: [DONE]` 时自动补写 `__QWEN4_SSEQ_DONE__`，消除 250s 挂死；
+  - 取消 `tail` 退出时立即删除 `/tmp/q4_relay_<req_id>.*` 改由 1800s TTL 回收，且 `since_seq > 0` 绝不重起重复请求（彻底消除断线重连拼接两段回答竞态）；使用 `os.O_CREAT | os.O_EXCL` 原子抢锁；
+  - 新增 `__QWEN4_SSEQ_TIMEOUT__` 信号与 `saw_done` 校验，超 250s 未完成自动续传或抛 `UpstreamError(504/502)`，并强化 `_parse_relay_line` 解析容错。
+- **网关 SSE 异常与工具缓冲收尾兜底**（`gateway_router.py` / `coding_gateway_adapter.py`）：
+  - `_sse_with_keepalive()` 退出时确定性 `close()` 同步迭代器释放连接与锁；为 `_openai_sse`、`_anthropic_sse`、`_cmpl_sse`、`_ollama_chat_ndjson`、`_ollama_gen_ndjson` 全部补齐通用 `Exception` 错误帧兜底；
+  - `_flush_tag_buffer()` 对未闭合残缺 `<tool_call>` 补发 `{}` 参数收尾并重置 `pre_emitted`。
+- 新增 2 项红灯先验 TDD 测试，全量回归升级至 **108/108 全通过**（`compileall` & `node --check` 零告警）。
+
 ## v0.1.0 (2026-12-10) — 可断点续传的 Colab 内核中继（Cursor-based Resumable Kernel Relay）
 - **彻底免疫流式长生成中途代理/WebSocket `SSLEOFError` 断流**（`upstream_client.py`）：
   - 新增 `_build_resumable_kernel_relay_code()`：远端首次拉起脱离 Jupyter 生命周期的后台 SSE 缓冲工作进程，按序号 `seq=0,1,2...` 实时追加并 `flush` 至 `/tmp/q4_relay_<req_id>.jsonl`（超 30 分钟残留自动垃圾回收）；

@@ -5620,5 +5620,128 @@ class TestResumableKernelRelayV010(unittest.TestCase):
                 srv.shutdown()
 
 
+class TestAuditHardeningV011(unittest.TestCase):
+    """Red-first TDD tests for v0.1.1 audit fixes across upstream_client, gateway_router, and coding_gateway_adapter."""
+
+    def test_01_resumable_relay_handles_missing_done_no_duplicate_spawn_and_timeout_resume(self):
+        import base64 as _base64
+        import contextlib as _contextlib
+        import http.server
+        import socketserver
+        import subprocess as _subprocess
+        import threading as _threading
+        import uuid as _uuid
+        from unittest import mock as _mock
+        from core.upstream_client import UpstreamError, UpstreamInferenceClient, _build_resumable_kernel_relay_code
+
+        # Case A: Upstream HTTP closes cleanly WITHOUT `data: [DONE]` -> worker still writes DONE, no 250s hang!
+        class _NoDoneHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
+                self.wfile.flush()
+
+            def log_message(self, format, *args):
+                pass
+
+        with socketserver.TCPServer(("127.0.0.1", 0), _NoDoneHandler) as srv:
+            port = srv.server_address[1]
+            t = _threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    req_id = f"nodone_{_uuid.uuid4().hex[:8]}"
+                    b64 = _base64.b64encode(b'{"stream":true}').decode("ascii")
+                    py_exe = getattr(sys, "_base_executable", "") or sys.executable
+                    code1 = _build_resumable_kernel_relay_code(
+                        req_id=req_id, since_seq=0, port=port, path="/v1/chat/completions", req_b64=b64, relay_dir=td
+                    )
+                    r1 = Path(td) / "r1.py"
+                    r1.write_text(code1, encoding="utf-8")
+                    p1 = _subprocess.run([py_exe, str(r1)], capture_output=True, text=True, encoding="utf-8", timeout=5)
+                    self.assertEqual(p1.returncode, 0, p1.stderr)
+                    self.assertIn("__QWEN4_SSEQ__0__", p1.stdout)
+                    self.assertIn("__QWEN4_SSEQ_DONE__", p1.stdout)
+
+                    # Files MUST remain for TTL window so late resume never spawns a duplicate upstream call
+                    self.assertTrue((Path(td) / f"q4_relay_{req_id}.jsonl").exists())
+
+                    # Case B: since_seq > 0 when files are truly missing MUST emit SSEQ_ERR instead of spawning duplicate POST
+                    code_missing = _build_resumable_kernel_relay_code(
+                        req_id="missing_req_id", since_seq=2, port=port, path="/v1/chat/completions", req_b64=b64, relay_dir=td
+                    )
+                    r2 = Path(td) / "r2.py"
+                    r2.write_text(code_missing, encoding="utf-8")
+                    p2 = _subprocess.run([py_exe, str(r2)], capture_output=True, text=True, encoding="utf-8", timeout=5)
+                    self.assertIn("__QWEN4_SSEQ_ERR__", p2.stdout)
+            finally:
+                srv.shutdown()
+
+        # Case C: Host side MUST NOT silently return if SSEQ stream ends without DONE (retries or raises UpstreamError)
+        class _TruncatedAdapter(FakeAdapter):
+            def exec_code_stream(self, *, code: str, account: str, session_name: Optional[str] = None, timeout_sec: float = 260.0):
+                yield '__QWEN4_SSEQ__0__{"choices":[{"delta":{"content":"part"}}]}\n'
+                yield '__QWEN4_SSEQ_TIMEOUT__1__\n'
+
+        class _FakeRtMgr:
+            adapter = _TruncatedAdapter()
+
+            def get_active_upstream(self):
+                return {"ready": True, "transport": "kernel_relay", "account": "a", "session_name": "s", "llama_port": 8081, "model": "g"}
+
+            def mark_activity(self):
+                pass
+
+            @_contextlib.contextmanager
+            def relay_busy(self):
+                yield
+
+        cli = UpstreamInferenceClient(runtime_mgr=_FakeRtMgr())
+        with _mock.patch("core.upstream_client.time.sleep"):
+            with self.assertRaises(UpstreamError):
+                list(cli.stream_chat_completion({"model": "g", "messages": [{"role": "user", "content": "hi"}]}))
+
+    def test_02_gateway_sse_catches_generic_exception_and_flush_finalizes_pre_emitted(self):
+        from core.coding_gateway_adapter import wrap_openai_stream_with_tool_repair
+
+        # Unclosed <tool_call><function=foo> at EOF -> pre_emitted must still receive "{}" arguments & clean finish
+        chunks = [
+            {"id": "c1", "choices": [{"index": 0, "delta": {"content": "<tool_call><function=foo>"}, "finish_reason": None}]},
+            {"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ]
+        out = list(wrap_openai_stream_with_tool_repair(iter(chunks), had_tools=True))
+        tcs = [tc for ch in out for tc in (ch["choices"][0].get("delta") or {}).get("tool_calls", [])]
+        self.assertEqual(len(tcs), 2)
+        self.assertEqual(tcs[0]["function"]["name"], "foo")
+        self.assertEqual(tcs[1]["function"]["arguments"], "{}")
+
+        # _openai_sse / _anthropic_sse must not crash ASGI on unexpected non-UpstreamError
+        with tempfile.TemporaryDirectory() as td:
+            fake_up = FakeUpstream()
+
+            def _boom(payload):
+                raise RuntimeError("unexpected serializer boom")
+                yield {}  # pragma: no cover
+
+            fake_up.stream_chat_completion = _boom  # type: ignore[method-assign]
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=Path(td),
+                config_file=Path(td) / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            r1 = client.post("/v1/chat/completions", json={"model": "g", "messages": [{"role": "user", "content": "hi"}], "stream": True})
+            self.assertEqual(r1.status_code, 200)
+            self.assertIn("unexpected serializer boom", r1.text)
+            r2 = client.post("/v1/messages", json={"model": "g", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}], "stream": True})
+            self.assertEqual(r2.status_code, 200)
+            self.assertIn("unexpected serializer boom", r2.text)
+
+
 if __name__ == "__main__":
     unittest.main()

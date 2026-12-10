@@ -27,8 +27,10 @@ async def _sse_with_keepalive(
     cancel_ev = threading.Event()
 
     def _worker() -> None:
+        it = None
         try:
-            for chunk in sync_iter_fn():
+            it = sync_iter_fn()
+            for chunk in it:
                 if cancel_ev.is_set():
                     break
                 with contextlib.suppress(RuntimeError):
@@ -37,6 +39,9 @@ async def _sse_with_keepalive(
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(q.put_nowait, ("err", exc))
         finally:
+            if it is not None and hasattr(it, "close"):
+                with contextlib.suppress(Exception):
+                    it.close()
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(q.put_nowait, ("done", None))
 
@@ -411,6 +416,9 @@ def create_gateway_router(
                 except UpstreamError as exc:
                     err_obj = {"error": {"message": str(exc), "type": "upstream_error"}}
                     yield f"data: {json.dumps(err_obj, ensure_ascii=False)}\n\n"
+                except Exception as exc:
+                    err_obj = {"error": {"message": f"Gateway stream error: {exc}", "type": "server_error"}}
+                    yield f"data: {json.dumps(err_obj, ensure_ascii=False)}\n\n"
                 yield "data: [DONE]\n\n"
 
             return StreamingResponse(_sse_with_keepalive(request, _openai_sse), media_type="text/event-stream")
@@ -513,6 +521,9 @@ def create_gateway_router(
                 except UpstreamError as exc:
                     err_ev = {"type": "error", "error": {"type": "api_error", "message": str(exc)}}
                     yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
+                except Exception as exc:
+                    err_ev = {"type": "error", "error": {"type": "api_error", "message": f"Anthropic stream error: {exc}"}}
+                    yield f"event: error\ndata: {json.dumps(err_ev, ensure_ascii=False)}\n\n"
 
             return StreamingResponse(_sse_with_keepalive(request, _anthropic_sse), media_type="text/event-stream")
         except UpstreamError as exc:
@@ -569,6 +580,9 @@ def create_gateway_router(
                             yield f"data: {json.dumps(frame, ensure_ascii=False)}\n\n"
                 except UpstreamError as exc:
                     err_obj = {"error": {"message": str(exc), "type": "upstream_error"}}
+                    yield f"data: {json.dumps(err_obj, ensure_ascii=False)}\n\n"
+                except Exception as exc:
+                    err_obj = {"error": {"message": f"Completion stream error: {exc}", "type": "server_error"}}
                     yield f"data: {json.dumps(err_obj, ensure_ascii=False)}\n\n"
                 yield "data: [DONE]\n\n"
 
@@ -880,6 +894,8 @@ def create_gateway_router(
                     }, ensure_ascii=False) + "\n"
                 except UpstreamError as exc:
                     yield json.dumps({"error": str(exc), "done": True}, ensure_ascii=False) + "\n"
+                except Exception as exc:
+                    yield json.dumps({"error": f"Ollama stream error: {exc}", "done": True}, ensure_ascii=False) + "\n"
 
             return StreamingResponse(_ollama_chat_ndjson(), media_type="application/x-ndjson")
         except UpstreamError as exc:
@@ -952,6 +968,8 @@ def create_gateway_router(
                     }, ensure_ascii=False) + "\n"
                 except UpstreamError as exc:
                     yield json.dumps({"error": str(exc), "done": True}, ensure_ascii=False) + "\n"
+                except Exception as exc:
+                    yield json.dumps({"error": f"Ollama stream error: {exc}", "done": True}, ensure_ascii=False) + "\n"
 
             return StreamingResponse(_ollama_gen_ndjson(), media_type="application/x-ndjson")
         except UpstreamError as exc:

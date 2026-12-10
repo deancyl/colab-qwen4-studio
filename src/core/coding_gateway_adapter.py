@@ -518,12 +518,15 @@ def wrap_openai_stream_with_tool_repair(
         }
 
     def _flush_tag_buffer() -> Iterator[Dict[str, Any]]:
-        nonlocal tag_buf, in_tag, pending_open
+        nonlocal tag_buf, in_tag, pending_open, pre_emitted
         if pending_open:
             txt = pending_open
             pending_open = ""
             yield _text_chunk(txt)
         if tag_buf:
+            early_chunk = _maybe_pre_emit_tool_name()
+            if early_chunk is not None:
+                yield early_chunk
             clean_txt, extracted = extract_fallback_tool_calls(tag_buf)
             tag_buf = ""
             in_tag = False
@@ -531,6 +534,27 @@ def wrap_openai_stream_with_tool_repair(
                 yield _text_chunk(clean_txt)
             if extracted:
                 yield _tool_chunk(extracted)
+            elif pre_emitted is not None:
+                pre_idx, pre_id, _ = pre_emitted
+                pre_emitted = None
+                yield {
+                    "id": meta_id,
+                    "object": "chat.completion.chunk",
+                    "created": meta_created,
+                    "model": meta_model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": pre_idx,
+                                "id": pre_id,
+                                "type": "function",
+                                "function": {"arguments": "{}"},
+                            }]
+                        },
+                        "finish_reason": None,
+                    }],
+                }
 
     for chunk in chunks:
         if not isinstance(chunk, dict):
@@ -550,6 +574,7 @@ def wrap_openai_stream_with_tool_repair(
             if pending_open:
                 yield _text_chunk(pending_open)
                 pending_open = ""
+            pre_emitted = None
             saw_native_tool = True
             yield chunk
             continue

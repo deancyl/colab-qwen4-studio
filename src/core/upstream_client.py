@@ -52,12 +52,12 @@ def _build_resumable_kernel_relay_code(
     worker_src = (
         "import base64, json, os, urllib.request, urllib.error\n"
         f"_out_path = os.path.join({relay_dir!r}, f'q4_relay_{safe_req_id}.jsonl')\n"
-        f"_tmp_path = _out_path + '.part'\n"
         f"_body = base64.b64decode({req_b64!r})\n"
         f"_req = urllib.request.Request('http://127.0.0.1:{int(port)}{path}', data=_body, method='POST')\n"
         "_req.add_header('Content-Type', 'application/json')\n"
         + (f"_req.add_header('Authorization', 'Bearer ' + {api_key!r})\n" if api_key else "")
         + "_seq = 0\n"
+        "_wrote_done = False\n"
         "with open(_out_path, 'a', encoding='utf-8') as _fh:\n"
         "    try:\n"
         "        with urllib.request.urlopen(_req, timeout=240) as _r:\n"
@@ -69,11 +69,15 @@ def _build_resumable_kernel_relay_code(
         "                if _d == '[DONE]':\n"
         "                    _fh.write(f'__QWEN4_SSEQ_DONE__{_seq}__\\n')\n"
         "                    _fh.flush()\n"
+        "                    _wrote_done = True\n"
         "                    break\n"
         "                if _d:\n"
         "                    _fh.write(f'__QWEN4_SSEQ__{_seq}__{_d}\\n')\n"
         "                    _fh.flush()\n"
         "                    _seq += 1\n"
+        "        if not _wrote_done:\n"
+        "            _fh.write(f'__QWEN4_SSEQ_DONE__{_seq}__\\n')\n"
+        "            _fh.flush()\n"
         "    except urllib.error.HTTPError as _e:\n"
         "        _eb = _e.read().decode('utf-8', errors='replace')\n"
         "        _fh.write(f'__QWEN4_SSEQ_ERR__{_seq}__' + json.dumps({'status': _e.code, 'body': _eb}, ensure_ascii=False) + '\\n')\n"
@@ -83,39 +87,57 @@ def _build_resumable_kernel_relay_code(
         "        _fh.flush()\n"
     )
     return (
-        "import os, subprocess, sys, time\n"
+        "import json, os, subprocess, sys, time\n"
         f"_relay_dir = {relay_dir!r}\n"
         f"_since_seq = {int(since_seq)}\n"
         f"_out_path = os.path.join(_relay_dir, f'q4_relay_{safe_req_id}.jsonl')\n"
         f"_flag_path = os.path.join(_relay_dir, f'q4_relay_{safe_req_id}.started')\n"
-        "if not os.path.exists(_flag_path):\n"
+        "if _since_seq > 0 and not os.path.exists(_out_path):\n"
+        "    print('__QWEN4_SSEQ_ERR__0__' + json.dumps({'status': 502, 'body': 'Relay buffer missing or expired on resume'}, ensure_ascii=False), flush=True)\n"
+        "    sys.exit(0)\n"
+        "if _since_seq == 0:\n"
         "    try:\n"
         "        _now = time.time()\n"
         "        for _fn in os.listdir(_relay_dir):\n"
         "            if _fn.startswith('q4_relay_') and (_fn.endswith('.jsonl') or _fn.endswith('.started')):\n"
         "                _fp = os.path.join(_relay_dir, _fn)\n"
-        "                if _now - os.path.getmtime(_fp) > 1800:\n"
-        "                    os.remove(_fp)\n"
+        "                try:\n"
+        "                    if _now - os.path.getmtime(_fp) > 1800:\n"
+        "                        os.remove(_fp)\n"
+        "                except Exception:\n"
+        "                    pass\n"
         "    except Exception:\n"
         "        pass\n"
-        "    open(_flag_path, 'w').close()\n"
-        "    open(_out_path, 'a', encoding='utf-8').close()\n"
-        f"    _wcode = {worker_src!r}\n"
-        "    _kw = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'start_new_session': True}\n"
-        "    if sys.platform == 'win32':\n"
-        "        _kw['creationflags'] = 0x08000000\n"
-        "    subprocess.Popen([sys.executable, '-c', _wcode], **_kw)\n"
+        "    _claimed = False\n"
+        "    try:\n"
+        "        _fd = os.open(_flag_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n"
+        "        os.close(_fd)\n"
+        "        _claimed = True\n"
+        "    except FileExistsError:\n"
+        "        _claimed = False\n"
+        "    if _claimed:\n"
+        "        open(_out_path, 'a', encoding='utf-8').close()\n"
+        f"        _wcode = {worker_src!r}\n"
+        "        _kw = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'start_new_session': True}\n"
+        "        if sys.platform == 'win32':\n"
+        "            _kw['creationflags'] = 0x08000000\n"
+        "        subprocess.Popen([sys.executable, '-c', _wcode], **_kw)\n"
         "_deadline = time.monotonic() + 250.0\n"
         "while not os.path.exists(_out_path) and time.monotonic() < _deadline:\n"
         "    time.sleep(0.02)\n"
-        "with open(_out_path, 'r', encoding='utf-8', errors='replace') as _rf:\n"
+        "if not os.path.exists(_out_path):\n"
+        "    print('__QWEN4_SSEQ_TIMEOUT__', flush=True)\n"
+        "    sys.exit(0)\n"
+        "with open(_out_path, 'rb') as _rf:\n"
         "    _finished = False\n"
         "    while time.monotonic() < _deadline:\n"
-        "        _ln = _rf.readline()\n"
-        "        if not _ln:\n"
+        "        _pos = _rf.tell()\n"
+        "        _raw = _rf.readline()\n"
+        "        if not _raw or not _raw.endswith(b'\\n'):\n"
+        "            _rf.seek(_pos)\n"
         "            time.sleep(0.02)\n"
         "            continue\n"
-        "        _s = _ln.strip()\n"
+        "        _s = _raw.decode('utf-8', errors='replace').strip()\n"
         "        if not _s:\n"
         "            continue\n"
         "        if _s.startswith('__QWEN4_SSEQ_DONE__') or _s.startswith('__QWEN4_SSEQ_ERR__'):\n"
@@ -132,12 +154,8 @@ def _build_resumable_kernel_relay_code(
         "                    _sq = _since_seq\n"
         "                if _sq >= _since_seq:\n"
         "                    print(_s, flush=True)\n"
-        "    if _finished:\n"
-        "        for _cp in (_out_path, _flag_path):\n"
-        "            try:\n"
-        "                os.remove(_cp)\n"
-        "            except Exception:\n"
-        "                pass\n"
+        "    if not _finished:\n"
+        "        print('__QWEN4_SSEQ_TIMEOUT__', flush=True)\n"
     )
 
 
@@ -282,29 +300,41 @@ class UpstreamInferenceClient:
         yielded_any = False
 
         def _parse_relay_line(ln: str) -> tuple[str, Any]:
-            if ln == "__QWEN4_SSE_DONE__":
+            if ln == "__QWEN4_SSE_DONE__" or ln.startswith("__QWEN4_SSEQ_DONE__"):
                 return ("done", None)
-            if ln.startswith("__QWEN4_SSEQ_DONE__"):
-                return ("done", None)
-            if ln.startswith("__QWEN4_SSEQ_ERR__"):
-                rest = ln[len("__QWEN4_SSEQ_ERR__"):]
-                sep = rest.find("__")
-                raw_err = rest[sep + 2:] if sep >= 0 else rest
-                err_info = json.loads(raw_err.strip())
-                return ("err", err_info)
-            if ln.startswith("__QWEN4_RELAY_ERR__"):
-                err_info = json.loads(ln[len("__QWEN4_RELAY_ERR__"):].strip())
-                return ("err", err_info)
+            if ln.startswith("__QWEN4_SSEQ_TIMEOUT__"):
+                return ("timeout", None)
+            if ln.startswith("__QWEN4_SSEQ_ERR__") or ln.startswith("__QWEN4_RELAY_ERR__"):
+                if ln.startswith("__QWEN4_SSEQ_ERR__"):
+                    rest = ln[len("__QWEN4_SSEQ_ERR__"):]
+                    sep = rest.find("__")
+                    raw_err = rest[sep + 2:] if sep >= 0 else rest
+                else:
+                    raw_err = ln[len("__QWEN4_RELAY_ERR__"):]
+                try:
+                    err_info = json.loads(raw_err.strip())
+                    return ("err", err_info if isinstance(err_info, dict) else {"status": 502, "body": str(err_info)})
+                except json.JSONDecodeError:
+                    return ("err", {"status": 502, "body": raw_err.strip()})
             if ln.startswith("__QWEN4_SSEQ__"):
                 rest = ln[len("__QWEN4_SSEQ__"):]
                 sep = rest.find("__")
                 if sep > 0:
-                    seq = int(rest[:sep])
-                    raw_json = rest[sep + 2:].strip()
-                    return ("sseq", (seq, raw_json))
+                    try:
+                        seq = int(rest[:sep])
+                    except ValueError:
+                        return ("ignore", None)
+                    return ("sseq", (seq, rest[sep + 2:].strip()))
             if ln.startswith("__QWEN4_SSE__"):
                 return ("sse", ln[len("__QWEN4_SSE__"):].strip())
             return ("ignore", None)
+
+        def _decode_chunk(raw_json: str) -> Optional[Dict[str, Any]]:
+            try:
+                obj = json.loads(raw_json)
+                return obj if isinstance(obj, dict) else None
+            except json.JSONDecodeError:
+                return None
 
         try:
             with busy_ctx():
@@ -318,6 +348,9 @@ class UpstreamInferenceClient:
                         api_key=api_key,
                     )
                     buf = ""
+                    saw_sseq = False
+                    saw_done = False
+                    saw_timeout = False
                     try:
                         for fragment in adapter.exec_code_stream(
                             code=code,
@@ -333,60 +366,70 @@ class UpstreamInferenceClient:
                                     continue
                                 kind, val = _parse_relay_line(ln)
                                 if kind == "done":
+                                    saw_done = True
                                     return
+                                if kind == "timeout":
+                                    saw_timeout = True
+                                    break
                                 if kind == "err":
                                     raise UpstreamError(
                                         f"Colab 内核流式中继返回错误: {val.get('body', '')}",
                                         status_code=int(val.get("status") or 502),
                                     )
                                 if kind == "sseq":
+                                    saw_sseq = True
                                     seq, raw_json = val
-                                    if seq < cursor:
-                                        continue
-                                    try:
-                                        chunk = json.loads(raw_json)
-                                    except json.JSONDecodeError:
-                                        continue
-                                    if isinstance(chunk, dict):
-                                        cursor = seq + 1
-                                        yielded_any = True
-                                        yield chunk
+                                    if seq >= cursor:
+                                        chunk = _decode_chunk(raw_json)
+                                        if chunk is not None:
+                                            cursor = seq + 1
+                                            yielded_any = True
+                                            yield chunk
                                 elif kind == "sse":
-                                    try:
-                                        chunk = json.loads(val)
-                                    except json.JSONDecodeError:
-                                        continue
-                                    if isinstance(chunk, dict):
+                                    chunk = _decode_chunk(val)
+                                    if chunk is not None:
                                         cursor += 1
                                         yielded_any = True
                                         yield chunk
+                            if saw_timeout:
+                                break
                         tail = buf.strip()
-                        if tail:
+                        if tail and not saw_timeout:
                             kind, val = _parse_relay_line(tail)
                             if kind == "done":
+                                saw_done = True
                                 return
-                            if kind == "err":
+                            if kind == "timeout":
+                                saw_timeout = True
+                            elif kind == "err":
                                 raise UpstreamError(
                                     f"Colab 内核流式中继返回错误: {val.get('body', '')}",
                                     status_code=int(val.get("status") or 502),
                                 )
-                            if kind == "sseq":
+                            elif kind == "sseq":
+                                saw_sseq = True
                                 seq, raw_json = val
                                 if seq >= cursor:
-                                    with contextlib.suppress(json.JSONDecodeError):
-                                        chunk = json.loads(raw_json)
-                                        if isinstance(chunk, dict):
-                                            cursor = seq + 1
-                                            yielded_any = True
-                                            yield chunk
-                            elif kind == "sse":
-                                with contextlib.suppress(json.JSONDecodeError):
-                                    chunk = json.loads(val)
-                                    if isinstance(chunk, dict):
-                                        cursor += 1
+                                    chunk = _decode_chunk(raw_json)
+                                    if chunk is not None:
+                                        cursor = seq + 1
                                         yielded_any = True
                                         yield chunk
-                        return
+                            elif kind == "sse":
+                                chunk = _decode_chunk(val)
+                                if chunk is not None:
+                                    cursor += 1
+                                    yielded_any = True
+                                    yield chunk
+                        if saw_done or (not saw_timeout and not saw_sseq):
+                            return
+                        if resume_attempt < len(resume_delays):
+                            time.sleep(resume_delays[resume_attempt])
+                            continue
+                        raise UpstreamError(
+                            "Colab 内核流式中继超时或未收到完整结束标记",
+                            status_code=504 if saw_timeout else 502,
+                        )
                     except UpstreamError:
                         raise
                     except BridgeAdapterError as exc:
