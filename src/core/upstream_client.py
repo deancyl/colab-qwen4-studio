@@ -12,8 +12,10 @@ from typing import Any, Dict, Iterator, List
 import httpx
 
 try:
+    from .bridge_adapter import BridgeAdapterError, _is_transient_network_ssl
     from .storage_utils import create_safe_httpx_client
 except (ImportError, ValueError):
+    from core.bridge_adapter import BridgeAdapterError, _is_transient_network_ssl  # type: ignore
     from core.storage_utils import create_safe_httpx_client  # type: ignore
 
 
@@ -33,6 +35,110 @@ def normalize_base_url(url: str) -> str:
 def _clean_upstream_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Drop optional keys with explicit None values before forwarding to strict OpenAI/llama-server upstreams."""
     return {k: v for k, v in payload.items() if v is not None}
+
+
+def _build_resumable_kernel_relay_code(
+    *,
+    req_id: str,
+    since_seq: int,
+    port: int,
+    path: str,
+    req_b64: str,
+    api_key: str = "",
+    relay_dir: str = "/tmp",
+) -> str:
+    """Build remote Colab Python script with detached background SSE buffer + cursor-based tail resume."""
+    safe_req_id = "".join(ch for ch in str(req_id) if ch.isalnum() or ch in ("_", "-")) or "req"
+    worker_src = (
+        "import base64, json, os, urllib.request, urllib.error\n"
+        f"_out_path = os.path.join({relay_dir!r}, f'q4_relay_{safe_req_id}.jsonl')\n"
+        f"_tmp_path = _out_path + '.part'\n"
+        f"_body = base64.b64decode({req_b64!r})\n"
+        f"_req = urllib.request.Request('http://127.0.0.1:{int(port)}{path}', data=_body, method='POST')\n"
+        "_req.add_header('Content-Type', 'application/json')\n"
+        + (f"_req.add_header('Authorization', 'Bearer ' + {api_key!r})\n" if api_key else "")
+        + "_seq = 0\n"
+        "with open(_out_path, 'a', encoding='utf-8') as _fh:\n"
+        "    try:\n"
+        "        with urllib.request.urlopen(_req, timeout=240) as _r:\n"
+        "            for _raw_ln in _r:\n"
+        "                _txt = _raw_ln.decode('utf-8', errors='replace').strip()\n"
+        "                if not _txt.startswith('data:'):\n"
+        "                    continue\n"
+        "                _d = _txt[5:].strip()\n"
+        "                if _d == '[DONE]':\n"
+        "                    _fh.write(f'__QWEN4_SSEQ_DONE__{_seq}__\\n')\n"
+        "                    _fh.flush()\n"
+        "                    break\n"
+        "                if _d:\n"
+        "                    _fh.write(f'__QWEN4_SSEQ__{_seq}__{_d}\\n')\n"
+        "                    _fh.flush()\n"
+        "                    _seq += 1\n"
+        "    except urllib.error.HTTPError as _e:\n"
+        "        _eb = _e.read().decode('utf-8', errors='replace')\n"
+        "        _fh.write(f'__QWEN4_SSEQ_ERR__{_seq}__' + json.dumps({'status': _e.code, 'body': _eb}, ensure_ascii=False) + '\\n')\n"
+        "        _fh.flush()\n"
+        "    except Exception as _e:\n"
+        "        _fh.write(f'__QWEN4_SSEQ_ERR__{_seq}__' + json.dumps({'status': 502, 'body': str(_e)}, ensure_ascii=False) + '\\n')\n"
+        "        _fh.flush()\n"
+    )
+    return (
+        "import os, subprocess, sys, time\n"
+        f"_relay_dir = {relay_dir!r}\n"
+        f"_since_seq = {int(since_seq)}\n"
+        f"_out_path = os.path.join(_relay_dir, f'q4_relay_{safe_req_id}.jsonl')\n"
+        f"_flag_path = os.path.join(_relay_dir, f'q4_relay_{safe_req_id}.started')\n"
+        "if not os.path.exists(_flag_path):\n"
+        "    try:\n"
+        "        _now = time.time()\n"
+        "        for _fn in os.listdir(_relay_dir):\n"
+        "            if _fn.startswith('q4_relay_') and (_fn.endswith('.jsonl') or _fn.endswith('.started')):\n"
+        "                _fp = os.path.join(_relay_dir, _fn)\n"
+        "                if _now - os.path.getmtime(_fp) > 1800:\n"
+        "                    os.remove(_fp)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    open(_flag_path, 'w').close()\n"
+        "    open(_out_path, 'a', encoding='utf-8').close()\n"
+        f"    _wcode = {worker_src!r}\n"
+        "    _kw = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'start_new_session': True}\n"
+        "    if sys.platform == 'win32':\n"
+        "        _kw['creationflags'] = 0x08000000\n"
+        "    subprocess.Popen([sys.executable, '-c', _wcode], **_kw)\n"
+        "_deadline = time.monotonic() + 250.0\n"
+        "while not os.path.exists(_out_path) and time.monotonic() < _deadline:\n"
+        "    time.sleep(0.02)\n"
+        "with open(_out_path, 'r', encoding='utf-8', errors='replace') as _rf:\n"
+        "    _finished = False\n"
+        "    while time.monotonic() < _deadline:\n"
+        "        _ln = _rf.readline()\n"
+        "        if not _ln:\n"
+        "            time.sleep(0.02)\n"
+        "            continue\n"
+        "        _s = _ln.strip()\n"
+        "        if not _s:\n"
+        "            continue\n"
+        "        if _s.startswith('__QWEN4_SSEQ_DONE__') or _s.startswith('__QWEN4_SSEQ_ERR__'):\n"
+        "            print(_s, flush=True)\n"
+        "            _finished = True\n"
+        "            break\n"
+        "        if _s.startswith('__QWEN4_SSEQ__'):\n"
+        "            _rest = _s[len('__QWEN4_SSEQ__'):]\n"
+        "            _sep = _rest.find('__')\n"
+        "            if _sep > 0:\n"
+        "                try:\n"
+        "                    _sq = int(_rest[:_sep])\n"
+        "                except Exception:\n"
+        "                    _sq = _since_seq\n"
+        "                if _sq >= _since_seq:\n"
+        "                    print(_s, flush=True)\n"
+        "    if _finished:\n"
+        "        for _cp in (_out_path, _flag_path):\n"
+        "            try:\n"
+        "                os.remove(_cp)\n"
+        "            except Exception:\n"
+        "                pass\n"
+    )
 
 
 class UpstreamInferenceClient:
@@ -169,78 +275,129 @@ class UpstreamInferenceClient:
         if "stream_options" not in stream_body:
             stream_body["stream_options"] = {"include_usage": True}
         req_b64 = base64.b64encode(json.dumps(stream_body, ensure_ascii=False).encode("utf-8")).decode("ascii")
-        code = (
-            "import base64, json, sys, urllib.request, urllib.error\n"
-            f"_body = base64.b64decode({req_b64!r})\n"
-            f"_req = urllib.request.Request('http://127.0.0.1:{port}{path}', data=_body, method='POST')\n"
-            "_req.add_header('Content-Type', 'application/json')\n"
-            + (f"_req.add_header('Authorization', 'Bearer ' + {api_key!r})\n" if api_key else "")
-            + "try:\n"
-            "    with urllib.request.urlopen(_req, timeout=240) as _r:\n"
-            "        for _raw_ln in _r:\n"
-            "            _txt = _raw_ln.decode('utf-8', errors='replace').strip()\n"
-            "            if not _txt.startswith('data:'):\n"
-            "                continue\n"
-            "            _d = _txt[5:].strip()\n"
-            "            if _d == '[DONE]':\n"
-            "                print('__QWEN4_SSE_DONE__', flush=True)\n"
-            "                break\n"
-            "            if _d:\n"
-            "                print('__QWEN4_SSE__' + _d, flush=True)\n"
-            "except urllib.error.HTTPError as _e:\n"
-            "    _eb = _e.read().decode('utf-8', errors='replace')\n"
-            "    print('__QWEN4_RELAY_ERR__' + json.dumps({'status': _e.code, 'body': _eb}, ensure_ascii=False), flush=True)\n"
-        )
+        req_id = uuid.uuid4().hex[:12]
+        cursor = 0
+        resume_delays = (0.8, 1.8, 3.0)
         busy_ctx = getattr(self.runtime_mgr, "relay_busy", contextlib.nullcontext)
-        buf = ""
         yielded_any = False
+
+        def _parse_relay_line(ln: str) -> tuple[str, Any]:
+            if ln == "__QWEN4_SSE_DONE__":
+                return ("done", None)
+            if ln.startswith("__QWEN4_SSEQ_DONE__"):
+                return ("done", None)
+            if ln.startswith("__QWEN4_SSEQ_ERR__"):
+                rest = ln[len("__QWEN4_SSEQ_ERR__"):]
+                sep = rest.find("__")
+                raw_err = rest[sep + 2:] if sep >= 0 else rest
+                err_info = json.loads(raw_err.strip())
+                return ("err", err_info)
+            if ln.startswith("__QWEN4_RELAY_ERR__"):
+                err_info = json.loads(ln[len("__QWEN4_RELAY_ERR__"):].strip())
+                return ("err", err_info)
+            if ln.startswith("__QWEN4_SSEQ__"):
+                rest = ln[len("__QWEN4_SSEQ__"):]
+                sep = rest.find("__")
+                if sep > 0:
+                    seq = int(rest[:sep])
+                    raw_json = rest[sep + 2:].strip()
+                    return ("sseq", (seq, raw_json))
+            if ln.startswith("__QWEN4_SSE__"):
+                return ("sse", ln[len("__QWEN4_SSE__"):].strip())
+            return ("ignore", None)
+
         try:
             with busy_ctx():
-                for fragment in adapter.exec_code_stream(
-                    code=code,
-                    account=account,
-                    session_name=session_name,
-                    timeout_sec=260.0,
-                ):
-                    buf += str(fragment or "")
-                    while "\n" in buf:
-                        line, buf = buf.split("\n", 1)
-                        ln = line.strip()
-                        if not ln:
-                            continue
-                        if ln == "__QWEN4_SSE_DONE__":
-                            return
-                        if ln.startswith("__QWEN4_SSE__"):
-                            raw_json = ln[len("__QWEN4_SSE__"):].strip()
-                            try:
-                                chunk = json.loads(raw_json)
-                            except json.JSONDecodeError:
-                                continue
-                            if isinstance(chunk, dict):
-                                yielded_any = True
-                                yield chunk
-                        elif ln.startswith("__QWEN4_RELAY_ERR__"):
-                            err_info = json.loads(ln[len("__QWEN4_RELAY_ERR__"):].strip())
-                            raise UpstreamError(
-                                f"Colab 内核流式中继返回错误: {err_info.get('body', '')}",
-                                status_code=int(err_info.get("status") or 502),
-                            )
-                # Flush trailing line without newline if any
-                tail = buf.strip()
-                if tail.startswith("__QWEN4_SSE__"):
-                    try:
-                        chunk = json.loads(tail[len("__QWEN4_SSE__"):].strip())
-                        if isinstance(chunk, dict):
-                            yielded_any = True
-                            yield chunk
-                    except json.JSONDecodeError:
-                        pass
-                elif tail.startswith("__QWEN4_RELAY_ERR__"):
-                    err_info = json.loads(tail[len("__QWEN4_RELAY_ERR__"):].strip())
-                    raise UpstreamError(
-                        f"Colab 内核流式中继返回错误: {err_info.get('body', '')}",
-                        status_code=int(err_info.get("status") or 502),
+                for resume_attempt in range(len(resume_delays) + 1):
+                    code = _build_resumable_kernel_relay_code(
+                        req_id=req_id,
+                        since_seq=cursor,
+                        port=port,
+                        path=path,
+                        req_b64=req_b64,
+                        api_key=api_key,
                     )
+                    buf = ""
+                    try:
+                        for fragment in adapter.exec_code_stream(
+                            code=code,
+                            account=account,
+                            session_name=session_name,
+                            timeout_sec=260.0,
+                        ):
+                            buf += str(fragment or "")
+                            while "\n" in buf:
+                                line, buf = buf.split("\n", 1)
+                                ln = line.strip()
+                                if not ln:
+                                    continue
+                                kind, val = _parse_relay_line(ln)
+                                if kind == "done":
+                                    return
+                                if kind == "err":
+                                    raise UpstreamError(
+                                        f"Colab 内核流式中继返回错误: {val.get('body', '')}",
+                                        status_code=int(val.get("status") or 502),
+                                    )
+                                if kind == "sseq":
+                                    seq, raw_json = val
+                                    if seq < cursor:
+                                        continue
+                                    try:
+                                        chunk = json.loads(raw_json)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    if isinstance(chunk, dict):
+                                        cursor = seq + 1
+                                        yielded_any = True
+                                        yield chunk
+                                elif kind == "sse":
+                                    try:
+                                        chunk = json.loads(val)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    if isinstance(chunk, dict):
+                                        cursor += 1
+                                        yielded_any = True
+                                        yield chunk
+                        tail = buf.strip()
+                        if tail:
+                            kind, val = _parse_relay_line(tail)
+                            if kind == "done":
+                                return
+                            if kind == "err":
+                                raise UpstreamError(
+                                    f"Colab 内核流式中继返回错误: {val.get('body', '')}",
+                                    status_code=int(val.get("status") or 502),
+                                )
+                            if kind == "sseq":
+                                seq, raw_json = val
+                                if seq >= cursor:
+                                    with contextlib.suppress(json.JSONDecodeError):
+                                        chunk = json.loads(raw_json)
+                                        if isinstance(chunk, dict):
+                                            cursor = seq + 1
+                                            yielded_any = True
+                                            yield chunk
+                            elif kind == "sse":
+                                with contextlib.suppress(json.JSONDecodeError):
+                                    chunk = json.loads(val)
+                                    if isinstance(chunk, dict):
+                                        cursor += 1
+                                        yielded_any = True
+                                        yield chunk
+                        return
+                    except UpstreamError:
+                        raise
+                    except BridgeAdapterError as exc:
+                        can_resume = resume_attempt < len(resume_delays) and (
+                            exc.code in {"BRIDGE_STREAM_EOF", "BRIDGE_STREAM_INIT_ERROR", "BRIDGE_STREAM_IO"}
+                            or _is_transient_network_ssl(str(exc))
+                        )
+                        if can_resume:
+                            time.sleep(resume_delays[resume_attempt])
+                            continue
+                        raise
         except UpstreamError:
             raise
         except Exception as exc:

@@ -1,5 +1,12 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.1.0 (2026-12-10) — 可断点续传的 Colab 内核中继（Cursor-based Resumable Kernel Relay）
+- **彻底免疫流式长生成中途代理/WebSocket `SSLEOFError` 断流**（`upstream_client.py`）：
+  - 新增 `_build_resumable_kernel_relay_code()`：远端首次拉起脱离 Jupyter 生命周期的后台 SSE 缓冲工作进程，按序号 `seq=0,1,2...` 实时追加并 `flush` 至 `/tmp/q4_relay_<req_id>.jsonl`（超 30 分钟残留自动垃圾回收）；
+  - 前景 `tail` 循环按 `since_seq` 实时转发，完成即自动清理；
+  - `UpstreamInferenceClient._stream_via_colab_kernel()` 维护 `req_id` 与本地已消费 `cursor`：哪怕已经吐出思考链或半截代码（`yielded_any == True`），一旦中途遭遇 `SSLEOFError` / `BRIDGE_STREAM_EOF` / `BRIDGE_STREAM_IO`，自动退避重连（`0.8s / 1.8s / 3.0s`）并携带 `since_seq=cursor` 从远端续吐、严格去重拼接，一字不丢、一字不重。
+- 新增 2 项红灯先验 TDD 测试（含本地真实 HTTP SSE 服务端中断续传端到端校验），全量回归升级至 **106/106 全通过**（`compileall` & `node --check` 零告警）。
+
 ## v0.0.9 (2026-12-10) — Codex 16K 上下文减负、防截断响应透传与精简 Catalog 一键生成
 - **Codex 16K 紧凑 Catalog 生成器与网关一键复制**（`model_catalog.py` / `studio_router.py` / `index.html` / `app.js`）：
   - 新增 `build_codex_model_catalog()` 与只读端点 `GET /api/gateway/codex-catalog`，并在「OpenAI / Ollama 网关」页提供 **「📦 复制精简 Codex Catalog (省 Token)」** 一键复制入口；

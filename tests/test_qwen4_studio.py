@@ -4026,7 +4026,7 @@ class TestStreamingRelayAndMoeGuardV004(unittest.TestCase):
                 self.assertEqual(chunks[1]["choices"][0]["delta"]["content"], "世界")
                 self.assertAlmostEqual(chunks[1]["timings"]["predicted_per_second"], 64.5, places=1)
                 self.assertTrue(ad.stream_codes, "Must call adapter.exec_code_stream for real streaming!")
-                self.assertIn("__QWEN4_SSE__", ad.stream_codes[0])
+                self.assertTrue("__QWEN4_SSEQ__" in ad.stream_codes[0] or "__QWEN4_SSE__" in ad.stream_codes[0])
             finally:
                 rt.shutdown()
 
@@ -5473,6 +5473,151 @@ class TestCodexCatalogAndIncompleteV009(unittest.TestCase):
         self.assertIn(": keepalive\n\n", frames)
         self.assertIn("data: hello\n\n", frames)
         self.assertLess(frames.index(": keepalive\n\n"), frames.index("data: hello\n\n"))
+
+
+class TestResumableKernelRelayV010(unittest.TestCase):
+    """Red-first TDD tests for v0.1.0 cursor-based resumable Colab kernel relay."""
+
+    def test_01_stream_via_colab_kernel_resumes_from_cursor_after_midstream_ssl_eof(self):
+        import contextlib as _contextlib
+        from unittest import mock as _mock
+        from core.bridge_adapter import BridgeAdapterError
+        from core.upstream_client import UpstreamInferenceClient
+
+        calls: List[str] = []
+
+        class _MidDropAdapter(FakeAdapter):
+            def exec_code_stream(self, *, code: str, account: str, session_name: Optional[str] = None, timeout_sec: float = 260.0):
+                calls.append(code)
+                if len(calls) == 1:
+                    yield '__QWEN4_SSEQ__0__{"choices":[{"delta":{"content":"思"}}]}\n'
+                    yield '__QWEN4_SSEQ__1__{"choices":[{"delta":{"content":"考"}}]}\n'
+                    raise BridgeAdapterError(
+                        "SSLError(SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING]'))",
+                        code="BRIDGE_STREAM_EOF",
+                    )
+                # Second call must receive since_seq = 2 and resume cleanly (even if seq=1 replays, it must deduplicate!)
+                yield '__QWEN4_SSEQ__1__{"choices":[{"delta":{"content":"考"}}]}\n'
+                yield '__QWEN4_SSEQ__2__{"choices":[{"delta":{"content":"代"}}]}\n'
+                yield '__QWEN4_SSEQ__3__{"choices":[{"delta":{"content":"码"}}]}\n'
+                yield '__QWEN4_SSEQ_DONE__4__\n'
+
+        class _FakeRtMgr:
+            adapter = _MidDropAdapter()
+
+            def get_active_upstream(self):
+                return {
+                    "ready": True,
+                    "transport": "kernel_relay",
+                    "account": "acc1",
+                    "session_name": "qwen4-studio",
+                    "llama_port": 8081,
+                    "model": "gemma4-26b-a4b",
+                }
+
+            def mark_activity(self):
+                pass
+
+            @_contextlib.contextmanager
+            def relay_busy(self):
+                yield
+
+        cli = UpstreamInferenceClient(runtime_mgr=_FakeRtMgr())
+        with _mock.patch("core.upstream_client.time.sleep"):
+            chunks = list(cli.stream_chat_completion({"model": "gemma4-26b-a4b", "messages": [{"role": "user", "content": "hi"}]}))
+
+        texts = [c["choices"][0]["delta"]["content"] for c in chunks]
+        self.assertEqual(texts, ["思", "考", "代", "码"])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("_since_seq = 0", calls[0])
+        self.assertIn("_since_seq = 2", calls[1])
+
+    def test_02_resumable_relay_script_end_to_end_local_http_cursor(self):
+        import base64 as _base64
+        import http.server
+        import socketserver
+        import subprocess as _subprocess
+        import threading as _threading
+        import time as _time
+        import uuid as _uuid
+        from core.upstream_client import _build_resumable_kernel_relay_code
+
+        class _SSEHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for tok in ("A", "B", "C", "D"):
+                    self.wfile.write(f'data: {json.dumps({"choices": [{"delta": {"content": tok}}]})}\n\n'.encode("utf-8"))
+                    self.wfile.flush()
+                    _time.sleep(0.03)
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+            def log_message(self, format, *args):
+                pass
+
+        with socketserver.TCPServer(("127.0.0.1", 0), _SSEHandler) as srv:
+            port = srv.server_address[1]
+            t = _threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    req_id = f"ut_{_uuid.uuid4().hex[:8]}"
+                    b64 = _base64.b64encode(b'{"stream":true}').decode("ascii")
+                    code1 = _build_resumable_kernel_relay_code(
+                        req_id=req_id,
+                        since_seq=0,
+                        port=port,
+                        path="/v1/chat/completions",
+                        req_b64=b64,
+                        api_key="",
+                        relay_dir=td,
+                    )
+                    py_exe = getattr(sys, "_base_executable", "") or sys.executable
+                    r1_py = Path(td) / "relay1.py"
+                    r1_py.write_text(code1, encoding="utf-8")
+                    # Run script 1 and terminate after reading first 2 lines
+                    p1 = _subprocess.Popen(
+                        [py_exe, str(r1_py)],
+                        stdout=_subprocess.PIPE,
+                        stderr=_subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                    )
+                    first_two = [p1.stdout.readline().strip(), p1.stdout.readline().strip()]
+                    p1.kill()
+                    p1.wait(timeout=3)
+                    self.assertTrue(first_two[0].startswith("__QWEN4_SSEQ__0__"), f"got={first_two!r} err={p1.stderr.read()!r}")
+                    self.assertTrue(first_two[1].startswith("__QWEN4_SSEQ__1__"), f"got={first_two!r}")
+
+                    # Resume with since_seq=2 and verify remaining chunks + DONE arrive from background worker
+                    code2 = _build_resumable_kernel_relay_code(
+                        req_id=req_id,
+                        since_seq=2,
+                        port=port,
+                        path="/v1/chat/completions",
+                        req_b64=b64,
+                        api_key="",
+                        relay_dir=td,
+                    )
+                    r2_py = Path(td) / "relay2.py"
+                    r2_py.write_text(code2, encoding="utf-8")
+                    p2 = _subprocess.run(
+                        [py_exe, str(r2_py)],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=10,
+                    )
+                    self.assertEqual(p2.returncode, 0, p2.stderr)
+                    lines2 = [ln.strip() for ln in p2.stdout.splitlines() if ln.strip()]
+                    self.assertTrue(any(ln.startswith("__QWEN4_SSEQ__2__") for ln in lines2), lines2)
+                    self.assertTrue(any(ln.startswith("__QWEN4_SSEQ__3__") for ln in lines2), lines2)
+                    self.assertTrue(any(ln.startswith("__QWEN4_SSEQ_DONE__4__") for ln in lines2), lines2)
+            finally:
+                srv.shutdown()
 
 
 if __name__ == "__main__":
