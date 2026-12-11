@@ -7887,5 +7887,376 @@ class Qwen4IstaProAndStrataWarmupV017Tests(unittest.TestCase):
         self.assertIn("cache_reuse_active=0", src)
 
 
+class TerminalAgentOptimizationV018Tests(unittest.TestCase):
+    """Red-first TDD tests for v0.1.8 Codex (/v1/responses) & OpenCode (/v1/chat/completions) terminal agent upgrades."""
+
+    def test_01_unclosed_tool_call_xml_and_json_rescued_without_text_leak(self) -> None:
+        from core.coding_gateway_adapter import (
+            extract_fallback_tool_calls,
+            patch_openai_chat_response,
+            wrap_openai_stream_with_tool_repair,
+        )
+
+        # Case A: truncated Qwen4 XML tool_call (like Codex session L0645)
+        leaked = (
+            '检查完成。<tool_call>\n<function=exec_command>\n<parameter=cmd>\n'
+            'Write-Output "ok"\n'
+        )
+        clean, calls = extract_fallback_tool_calls(leaked, allow_unclosed=True)
+        self.assertEqual(clean, "检查完成。")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "exec_command")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"])["cmd"], 'Write-Output "ok"')
+
+        # Case B: truncated JSON tool_call in streaming EOF without </tool_call>
+        stream_chunks = [
+            {
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "qwen4-35b-a3b",
+                "choices": [{"index": 0, "delta": {"content": "准备执行<tool_call>{\"name\": \"exec_command\", \"arguments\": {\"cmd\": \"dir\"}"}, "finish_reason": None}],
+            },
+            {
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "qwen4-35b-a3b",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+            },
+        ]
+        out_chunks = list(wrap_openai_stream_with_tool_repair(iter(stream_chunks), had_tools=True))
+        emitted_text = "".join(
+            str((c.get("choices") or [{}])[0].get("delta", {}).get("content") or "")
+            for c in out_chunks
+        )
+        emitted_tcs = [
+            tc
+            for c in out_chunks
+            for tc in ((c.get("choices") or [{}])[0].get("delta", {}).get("tool_calls") or [])
+        ]
+        self.assertNotIn("<tool_call>", emitted_text)
+        self.assertTrue(emitted_tcs, "Unclosed <tool_call> must be salvaged into tool_calls on stream EOF")
+
+        # Case C: non-streaming patch_openai_chat_response rescues unclosed <tool_call>
+        resp = {
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": leaked},
+                "finish_reason": "length",
+            }]
+        }
+        patched = patch_openai_chat_response(resp, had_tools=True)
+        self.assertEqual(patched["choices"][0]["message"]["content"], "检查完成。")
+        self.assertEqual(patched["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "exec_command")
+
+    def test_02_apply_patch_self_healing_single_line_and_missing_end_marker(self) -> None:
+        from core.coding_gateway_adapter import _extract_custom_input_str
+
+        # Single-line collapsed patch (like Codex session L0434)
+        collapsed = (
+            '{"input": "*** Begin Patch *** Update File: D:\\\\a.html @@ '
+            '-    <script src=\\"old.js\\"></script> +    <script src=\\"new.js\\"></script> *** End Patch"}'
+        )
+        fixed = _extract_custom_input_str(collapsed)
+        lines = fixed.splitlines()
+        self.assertEqual(lines[0], "*** Begin Patch")
+        self.assertTrue(any(ln.startswith("*** Update File: D:\\a.html") for ln in lines))
+        self.assertTrue(any(ln.startswith("@@") for ln in lines))
+        self.assertTrue(any(ln.startswith("-    <script") for ln in lines))
+        self.assertTrue(any(ln.startswith("+    <script") for ln in lines))
+        self.assertEqual(lines[-1], "*** End Patch")
+
+        # Missing *** End Patch auto-completed
+        missing_end = '{"input": "*** Begin Patch\\n*** Add File: demo.txt\\n+hello"}'
+        fixed_end = _extract_custom_input_str(missing_end)
+        self.assertTrue(fixed_end.endswith("\n*** End Patch"))
+
+        # Plain non-patch prose must NOT be fabricated into a patch
+        plain = '{"input": "# 创建游戏\\n这是一段普通说明"}'
+        self.assertFalse(_extract_custom_input_str(plain).startswith("*** Begin Patch"))
+
+    def test_03_exec_command_justification_sanitization(self) -> None:
+        from core.coding_gateway_adapter import chat_resp_to_responses_resp, patch_openai_chat_response
+
+        # Without sandbox_permissions -> strip justification
+        raw_chat = {
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "exec_command",
+                            "arguments": json.dumps({"cmd": "dir", "justification": "list files"}),
+                        },
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }]
+        }
+        resp = chat_resp_to_responses_resp(raw_chat, req_model="qwen4-35b-a3b")
+        fc_args = json.loads(resp["output"][0]["arguments"])
+        self.assertNotIn("justification", fc_args)
+        self.assertEqual(fc_args["cmd"], "dir")
+
+        # With sandbox_permissions == require_escalated -> preserve justification
+        raw_chat_esc = {
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {
+                            "name": "exec_command",
+                            "arguments": json.dumps({
+                                "cmd": "whoami",
+                                "sandbox_permissions": "require_escalated",
+                                "justification": "need host",
+                            }),
+                        },
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }]
+        }
+        patched = patch_openai_chat_response(raw_chat_esc, had_tools=True)
+        esc_args = json.loads(patched["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(esc_args.get("justification"), "need host")
+
+    def test_04_loop_guard_detects_repeated_and_alternating_tool_calls_without_mutating_prefix(self) -> None:
+        from core.coding_gateway_adapter import inject_tool_loop_guard
+
+        def _turn(call_id: str, cmd: str, out: str):
+            return [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "exec_command", "arguments": json.dumps({"cmd": cmd})}}],
+                },
+                {"role": "tool", "tool_call_id": call_id, "content": out},
+            ]
+
+        # A, B, A, B alternating loop (like Codex L745-L773)
+        msgs = [{"role": "user", "content": "修网页"}]
+        msgs.extend(_turn("c1", "Get-Process -Id 18676", "Chrome"))
+        msgs.extend(_turn("c2", "Select-String gameLoop a.html", "line 394"))
+        msgs.extend(_turn("c3", "Get-Process -Id 18676", "Chrome"))
+        msgs.extend(_turn("c4", "Select-String gameLoop a.html", "line 394"))
+
+        guarded = inject_tool_loop_guard(msgs)
+        # Prefix messages MUST remain byte-identical for KV cache stability
+        self.assertEqual(guarded[:-1], msgs[:-1])
+        self.assertIn("[Agent Loop Guard]", guarded[-1]["content"])
+
+        # Non-repeating normal sequence must NOT trigger loop guard
+        normal = [{"role": "user", "content": "写代码"}]
+        normal.extend(_turn("n1", "dir", "a.py"))
+        normal.extend(_turn("n2", "type a.py", "print(1)"))
+        self.assertEqual(inject_tool_loop_guard(normal), normal)
+
+    def test_05_compact_old_tool_outputs_preserves_recent_two_and_folds_large_old(self) -> None:
+        from core.coding_gateway_adapter import compact_old_tool_outputs
+
+        big = ("H" * 2500) + ("M" * 4000) + ("T" * 1500)
+        msgs = [
+            {"role": "user", "content": "start"},
+            {"role": "tool", "tool_call_id": "t1", "content": big},
+            {"role": "tool", "tool_call_id": "t2", "content": big},
+            {"role": "tool", "tool_call_id": "t3", "content": big},
+        ]
+        compacted = compact_old_tool_outputs(msgs, keep_recent=2, max_chars=4800)
+        self.assertLess(len(compacted[1]["content"]), 4000)
+        self.assertIn("已折叠", compacted[1]["content"])
+        self.assertEqual(compacted[2]["content"], big)
+        self.assertEqual(compacted[3]["content"], big)
+
+    def test_06_ctx_aware_thinking_budget_and_dual_channel_coding_defaults(self) -> None:
+        from core.coding_gateway_adapter import map_reasoning_effort_to_llama
+
+        self.assertEqual(map_reasoning_effort_to_llama("high", ctx_size=16384)["reasoning_budget_tokens"], 2560)
+        self.assertEqual(map_reasoning_effort_to_llama("high", ctx_size=32768)["reasoning_budget_tokens"], 4096)
+        self.assertEqual(map_reasoning_effort_to_llama("high", ctx_size=65536)["reasoning_budget_tokens"], -1)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+            # OpenCode channel (/v1/chat/completions) with tools + reasoning_effort=high on 16K default
+            r_oc = client.post("/v1/chat/completions", json={
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "check"}],
+                "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {}}}}],
+                "reasoning_effort": "high",
+            })
+            self.assertEqual(r_oc.status_code, 200)
+            sent_oc = fake_up.captured_requests[-1]
+            self.assertEqual(sent_oc.get("temperature"), 0.3)
+            self.assertEqual(sent_oc.get("repeat_penalty"), 1.05)
+            self.assertTrue(sent_oc.get("cache_prompt"))
+            self.assertEqual(sent_oc.get("reasoning_budget_tokens"), 2560)
+
+            # Codex channel (/v1/responses) with tools + reasoning.effort=high
+            r_cx = client.post("/v1/responses", json={
+                "model": "qwen4-35b-a3b",
+                "input": "check",
+                "tools": [{"type": "function", "name": "exec_command", "parameters": {"type": "object", "properties": {}}}],
+                "reasoning": {"effort": "high"},
+            })
+            self.assertEqual(r_cx.status_code, 200)
+            sent_cx = fake_up.captured_requests[-1]
+            self.assertEqual(sent_cx.get("temperature"), 0.3)
+            self.assertTrue(sent_cx.get("cache_prompt"))
+            self.assertEqual(sent_cx.get("reasoning_budget_tokens"), 2560)
+
+    def test_07_responses_usage_preserves_cached_and_reasoning_tokens(self) -> None:
+        from core.coding_gateway_adapter import _format_responses_usage
+
+        u1 = _format_responses_usage(
+            {
+                "prompt_tokens": 5000,
+                "completion_tokens": 600,
+                "prompt_tokens_details": {"cached_tokens": 3800},
+                "completion_tokens_details": {"reasoning_tokens": 220},
+            }
+        )
+        self.assertEqual(u1["input_tokens_details"]["cached_tokens"], 3800)
+        self.assertEqual(u1["output_tokens_details"]["reasoning_tokens"], 220)
+
+        # Fallback to llama.cpp timings.cache_n & reasoning_text estimate
+        u2 = _format_responses_usage(
+            {"prompt_tokens": 4000, "completion_tokens": 300},
+            timings={"cache_n": 2400},
+            reasoning_text="思考过程" * 20,
+        )
+        self.assertEqual(u2["input_tokens_details"]["cached_tokens"], 2400)
+        self.assertGreater(u2["output_tokens_details"]["reasoning_tokens"], 0)
+
+    def test_08_codex_catalog_has_apply_patch_rules_and_ista_model(self) -> None:
+        from core.model_catalog import build_codex_model_catalog
+
+        cat = build_codex_model_catalog()
+        slugs = {m["slug"] for m in cat["models"]}
+        self.assertIn("qwen4-35b-a3b-ista", slugs)
+        instr = cat["models"][0]["base_instructions"]
+        self.assertIn("*** Begin Patch", instr)
+        self.assertIn("*** End Patch", instr)
+
+
+class PonytailAuditFixesV018Tests(unittest.TestCase):
+    """Red-first TDD tests for all 7 ponytail-audit findings (5 Must fix + 2 Should fix)."""
+
+    def test_01_external_api_mode_preserves_reasoning_effort_and_omits_llama_extras(self) -> None:
+        from core.coding_gateway_adapter import apply_agent_coding_defaults
+
+        req = {
+            "model": "gpt-5",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {}}}}],
+            "reasoning_effort": "high",
+        }
+        out = apply_agent_coding_defaults(req, ctx_size=16384, allow_llama_extras=False)
+        self.assertEqual(out.get("reasoning_effort"), "high")
+        self.assertNotIn("chat_template_kwargs", out)
+        self.assertNotIn("reasoning_budget_tokens", out)
+        self.assertNotIn("cache_prompt", out)
+        self.assertNotIn("repeat_penalty", out)
+
+    def test_02_apply_patch_repair_does_not_split_arithmetic_plus_in_removed_line(self) -> None:
+        from core.coding_gateway_adapter import _extract_custom_input_str
+
+        collapsed = (
+            '{"input": "*** Begin Patch *** Update File: app.js @@ '
+            '-const total = a + b; +const total = a + b + c; *** End Patch"}'
+        )
+        fixed = _extract_custom_input_str(collapsed)
+        lines = fixed.splitlines()
+        self.assertIn("-const total = a + b;", lines)
+        self.assertIn("+const total = a + b + c;", lines)
+
+    def test_03_compact_old_tool_outputs_skips_folding_below_pressure_threshold(self) -> None:
+        from core.coding_gateway_adapter import apply_agent_coding_defaults
+
+        # 3 turns of 6000-char tool outputs (~18k chars) is well below 16384 * 2.2 (~36k chars) -> keep KV prefix intact!
+        big = "A" * 6000
+        req = {
+            "model": "qwen4-35b-a3b",
+            "messages": [
+                {"role": "user", "content": "read"},
+                {"role": "tool", "tool_call_id": "t1", "content": big},
+                {"role": "tool", "tool_call_id": "t2", "content": big},
+                {"role": "tool", "tool_call_id": "t3", "content": big},
+            ],
+            "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {}}}}],
+        }
+        out = apply_agent_coding_defaults(req, ctx_size=16384, allow_llama_extras=True)
+        self.assertEqual(out["messages"][1]["content"], big, "Must NOT mutate old tool output while total chars are well under context budget")
+
+        # When total chars cross pressure threshold (e.g. 7x 6000 = 42,000 > 36,044), batch-fold old tool outputs!
+        heavy_msgs = [{"role": "user", "content": "read"}] + [
+            {"role": "tool", "tool_call_id": f"t{i}", "content": big} for i in range(7)
+        ]
+        req_heavy = dict(req, messages=heavy_msgs)
+        out_heavy = apply_agent_coding_defaults(req_heavy, ctx_size=16384, allow_llama_extras=True)
+        self.assertIn("已折叠", out_heavy["messages"][1]["content"])
+        self.assertEqual(out_heavy["messages"][-1]["content"], big)
+        self.assertEqual(out_heavy["messages"][-2]["content"], big)
+
+    def test_04_strata_ple_ram_does_not_force_mmap_env_and_records_warmup_warning(self) -> None:
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        src = build_remote_worker_script({"engine": "strata", "strata_ple_mode": "ram"})
+        self.assertNotIn('if ple_mode in {"mmap", "ram"}:\n            env["STRATA_Q4_PLE_IO"] = "mmap"', src)
+        self.assertIn('if ple_mode == "mmap":', src)
+        self.assertIn("strata_warmup_warn", src)
+        self.assertIn("warmup_warning=strata_warmup_warn", src)
+
+    def test_05_responses_usage_clamps_cached_tokens_to_input_tokens(self) -> None:
+        from core.coding_gateway_adapter import _format_responses_usage
+
+        u = _format_responses_usage({"prompt_tokens": 500, "completion_tokens": 50}, timings={"cache_n": 3200})
+        self.assertEqual(u["input_tokens"], 500)
+        self.assertEqual(u["input_tokens_details"]["cached_tokens"], 500)
+
+    def test_06_anthropic_messages_channel_applies_agent_coding_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_up = FakeUpstream()
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            client.post("/api/runtime/connect-direct", json={"base_url": "http://127.0.0.1:8081"})
+            r = client.post("/v1/messages", json={
+                "model": "qwen4-35b-a3b",
+                "max_tokens": 256,
+                "messages": [{"role": "user", "content": "run ls"}],
+                "tools": [{"name": "bash", "description": "run", "input_schema": {"type": "object", "properties": {}}}],
+            })
+            self.assertEqual(r.status_code, 200, r.text)
+            sent = fake_up.captured_requests[-1]
+            self.assertEqual(sent.get("temperature"), 0.3)
+            self.assertEqual(sent.get("repeat_penalty"), 1.05)
+            self.assertTrue(sent.get("cache_prompt"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1338,7 +1338,7 @@ def _run_strata_pro_beta(
         ple_mode = str(CFG.get("strata_ple_mode") or "mmap").strip().lower()
         if ple_mode not in {"mmap", "ram", "auto"}:
             ple_mode = "mmap"
-        if ple_mode in {"mmap", "ram"}:
+        if ple_mode == "mmap":
             env["STRATA_Q4_PLE_IO"] = "mmap"
         else:
             env.pop("STRATA_Q4_PLE_IO", None)
@@ -1782,6 +1782,7 @@ def _run_strata_pro_beta(
             n_parallel=strata_np,
             progress={"phase": "warming_up", "phase_label": "Strata 内存热身", "percent": 50.0, "overall_percent": 96.0},
         )
+        strata_warmup_warn = ""
         try:
             s_warm_body = json.dumps({
                 "model": model_alias,
@@ -1799,8 +1800,8 @@ def _run_strata_pro_beta(
                 s_warm_req.add_header("Authorization", f"Bearer {api_key}")
             with urllib.request.urlopen(s_warm_req, timeout=90) as _sw_resp:
                 _sw_resp.read(256)
-        except Exception:
-            pass
+        except Exception as sw_exc:
+            strata_warmup_warn = str(sw_exc)[:300]
 
         tunnel_url = ""
         tunnel_pid = None
@@ -1860,6 +1861,7 @@ def _run_strata_pro_beta(
             tunnel_url=tunnel_url,
             transport=transport,
             tunnel_warning=tunnel_warn,
+            warmup_warning=strata_warmup_warn,
             ctx_size=ctx_size,
             mtp_enabled=has_drafter,
             mtp_mode=active_mtp_mode,

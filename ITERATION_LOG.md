@@ -1,5 +1,29 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.1.8 (2026-12-11) — 终端代理能力全面优化（Codex `/v1/responses` + OpenCode `/v1/chat/completions` 双通道）
+- **工具调用双向自愈引擎**（`src/core/coding_gateway_adapter.py`）：
+  - `extract_fallback_tool_calls(..., allow_unclosed=True)` 新增未闭合/截断 `<tool_call>`（Qwen4 XML 与 JSON 双格式）容错提取，在流式 EOF (`_flush_tag_buffer`) 与非流式 (`patch_openai_chat_response`) 下彻底杜绝 `<tool_call>` 原始 XML 泄漏进正文；
+  - 新增 `_repair_apply_patch_text()`，自动修复单行压缩的 `*** Begin Patch *** Update File: ... @@ -... +... *** End Patch` 补丁并补齐缺失的 `*** End Patch` 尾标（纯非补丁文本不误改）；
+  - 新增 `_sanitize_tool_call_args()`，当 `exec_command` 幻觉附带 `justification` 但未设置 `sandbox_permissions: "require_escalated"` 时自动剥离，避免无意义沙箱校验报错。
+- **上下文护栏与防死循环（KV 前缀友好）**（`src/core/coding_gateway_adapter.py` / `src/routers/gateway_router.py`）：
+  - 新增 `compact_old_tool_outputs()`：仅对超过 4800 字符的历史 `tool` 输出（保留最近 2 条完整）执行确定性头尾折叠（头 2000 + 尾 1200 字符），兼顾省上下文与 KV 前缀哈希稳定；
+  - 新增 `inject_tool_loop_guard()`：自动识别连续重复（`A, A, A`）与 2-步交替重复（`A, B, A, B`）工具调用循环，仅在末尾最新 `tool` 结果后追加温和 `[Agent Loop Guard]` 提醒破除死循环，不改动前置消息。
+- **窗口感知动态思考预算 + 双通道编码采样 + Usage 真实遥测**（`src/core/coding_gateway_adapter.py` / `src/routers/gateway_router.py`）：
+  - 扩展 `map_reasoning_effort_to_llama(..., ctx_size=...)`：16K 窗口下 `high/xhigh` 封顶 `2560` tokens、32K 封顶 `4096` tokens、≥48K 放开 `-1`，防止长思考截断工具参数；
+  - 新增 `apply_agent_coding_defaults()` 并在 `/v1/responses`（Codex）与 `/v1/chat/completions`（OpenCode）双通道统一接入：带 `tools` 请求自动应用编码代理默认采样（`temperature=0.3`, `top_p=0.9`, `repeat_penalty=1.05`）与 `cache_prompt=True`（兼容 OpenCode `reasoning_effort` 透传）；
+  - 升级 `_format_responses_usage()` 并在流式 SSE 中同步捕获 `timings`，完整透传 `input_tokens_details.cached_tokens`（含 `timings.cache_n` 回退）与 `output_tokens_details.reasoning_tokens`。
+- **Codex Catalog & OpenCode 配置模板同步升级**（`src/core/model_catalog.py` / `src/static/app.js`）：
+  - `_CODEX_COMPACT_INSTRUCTIONS` 新增多行 `apply_patch` 黄金格式约束与防循环/Windows PowerShell 纪律；`build_codex_model_catalog()` 补齐 `qwen4-35b-a3b-ista`；
+  - OpenCode `opencode.json` 导出模板按 `curCtx` 自适应 `limit.output`（16K→`4096`，32K+→`8192`）并补充 `timeout: 300000`。
+- **全量回归验证 & `/ponytail-audit` 7 项边界加固**：
+  - 外部 API 模式（`allow_llama_extras=False`）原样保留 `reasoning` / `reasoning_effort`、不注入 `llama.cpp` 专属参数；
+  - `_repair_apply_patch_text` 拆分单行 `-旧行 +新行` 时精准识别 diff 边界，不再误劈含算术 `+` 的代码行；
+  - `compact_old_tool_outputs` 升级为上下文压力阈值（`ctx_size * 2.2`）按需批量折叠，杜绝每轮滑动改写破坏 KV Cache 前缀命中；
+  - `_format_responses_usage` 对 `cached_tokens` 钳位至 `<= input_tokens`；
+  - `gateway_router.py` 抽取 `_resolve_agent_runtime_hints()` 并将 Anthropic `/v1/messages`（Claude Code 通道）统一接入代理增强管线；
+  - `remote_qwen4_worker.py` 修正 Strata `ple_mode == "ram"` 不再强设 `STRATA_Q4_PLE_IO=mmap`，并为 Strata 1-token 热身补充 `warmup_warning` 透传；
+  - 新增 `TerminalAgentOptimizationV018Tests`（8 项）+ `PonytailAuditFixesV018Tests`（6 项），全量回归 **172/172 全通过**，`compileall` 与 `node --check` 零告警。
+
 ## v0.1.7 (2026-12-11) — 极简部署 UI + Unbound v1.2 / Strata v3 + Pro ISTA GSQ-RCO + Strata 热身与 b13171 优化
 - **Pro 专享 `ISTA-DASLab GSQ-RCO-IQ3_XXS` 高精度原版 & `llama.cpp --ple` / `ngram/` 兼容**：
   - `model_catalog.py` 新增 `DEFAULT_ISTA_GGUF_REPO` (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`) 与 `ista-qwen4-gsq-rco` 预设；升级 `parse_gguf_siblings()` 自动识别 `ngram/*.gguf` 共享词表（不再误报为独立量化），并自动把推荐词表附加入量化下载 patterns；`resolve_scenario_deploy_config()` 新增 `qwen4_variant="ista_gsq"`（Pro L4/A100 专享 `GSQ-RCO-IQ3_XXS` 省 ~3 GiB 显存 + 100.2% 基准恢复，Free 模式自动安全回退防 12.7 GB RAM 换页抖动）；

@@ -15,8 +15,13 @@ import uuid
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_TOOL_CALL_RE = re.compile(r"<tool_call>\s*([\s\S]+)$", re.IGNORECASE)
 _QWEN4_FUNC_RE = re.compile(r"<function\s*=\s*([^>\s]+)\s*>(.*?)(?:</function>|$)", re.DOTALL | re.IGNORECASE)
 _QWEN4_PARAM_RE = re.compile(r"<parameter\s*=\s*([^>\s]+)\s*>(.*?)</parameter>", re.DOTALL | re.IGNORECASE)
+_QWEN4_PARAM_LOOSE_RE = re.compile(
+    r"<parameter\s*=\s*([^>\s]+)\s*>(.*?)(?:</parameter>|(?=<parameter\s*=)|(?=</function>)|(?=</tool_call>)|$)",
+    re.DOTALL | re.IGNORECASE,
+)
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _OPEN_TAG_LIT = "<tool_call"
@@ -232,9 +237,10 @@ def resolve_thinking_params(
     }
 
 
-def map_reasoning_effort_to_llama(effort: str) -> Dict[str, Any]:
+def map_reasoning_effort_to_llama(effort: str, *, ctx_size: Optional[int] = None) -> Dict[str, Any]:
     """Map OpenAI/Codex reasoning.effort levels to llama-server per-request thinking & budget."""
     e = str(effort or "").strip().lower()
+    eff_ctx = int(ctx_size) if ctx_size is not None and int(ctx_size) > 0 else 0
     if e in {"none", "off", "disabled"}:
         return {
             "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
@@ -246,16 +252,177 @@ def map_reasoning_effort_to_llama(effort: str) -> Dict[str, Any]:
             "reasoning_budget_tokens": 512,
         }
     if e == "medium":
+        budget = 1536 if (eff_ctx and eff_ctx <= 20480) else 2048
         return {
             "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "medium"},
-            "reasoning_budget_tokens": 2048,
+            "reasoning_budget_tokens": budget,
         }
     if e in {"high", "xhigh", "max"}:
+        if eff_ctx and eff_ctx <= 20480:
+            budget = 2560
+        elif eff_ctx and eff_ctx < 49152:
+            budget = 4096
+        else:
+            budget = -1
         return {
             "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"},
-            "reasoning_budget_tokens": -1,
+            "reasoning_budget_tokens": budget,
         }
     return {}
+
+
+def compact_old_tool_outputs(
+    messages: List[Dict[str, Any]],
+    *,
+    keep_recent: int = 2,
+    max_chars: int = 4800,
+    head_chars: int = 2000,
+    tail_chars: int = 1200,
+    min_total_chars: int = 0,
+) -> List[Dict[str, Any]]:
+    """Deterministically fold oversized historical tool outputs while keeping recent N intact (KV-prefix friendly)."""
+    if not isinstance(messages, list) or not messages:
+        return messages
+    if min_total_chars > 0:
+        total_chars = 0
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            c = m.get("content")
+            if isinstance(c, str):
+                total_chars += len(c)
+            elif c is not None:
+                total_chars += len(json.dumps(c, ensure_ascii=False))
+        if total_chars < min_total_chars:
+            return messages
+    tool_indices = [i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "tool"]
+    if len(tool_indices) <= keep_recent:
+        return messages
+    protected = set(tool_indices[-keep_recent:]) if keep_recent > 0 else set()
+    changed = False
+    out: List[Dict[str, Any]] = []
+    for i, m in enumerate(messages):
+        if i in protected or not isinstance(m, dict) or m.get("role") != "tool":
+            out.append(m)
+            continue
+        content = m.get("content")
+        if isinstance(content, str) and len(content) > max_chars and "已折叠" not in content:
+            omitted = len(content) - head_chars - tail_chars
+            if omitted > 200:
+                mc = dict(m)
+                mc["content"] = (
+                    content[:head_chars]
+                    + f"\n\n...[已折叠历史工具输出中间 {omitted} 字符以节省上下文]...\n\n"
+                    + content[-tail_chars:]
+                )
+                out.append(mc)
+                changed = True
+                continue
+        out.append(m)
+    return out if changed else messages
+
+
+def _tool_call_signature(tc: Dict[str, Any]) -> str:
+    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+    name = str(fn.get("name") or tc.get("name") or "").strip().lower()
+    raw_args = str(fn.get("arguments") or tc.get("arguments") or "")
+    norm_args = re.sub(r"\s+", " ", raw_args).strip()[:120]
+    return f"{name}:{norm_args}"
+
+
+def inject_tool_loop_guard(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Detect repeated (A,A,A) or alternating (A,B,A,B) tool-call loops and append a tail-only hint."""
+    if not isinstance(messages, list) or len(messages) < 4:
+        return messages
+    last_msg = messages[-1]
+    if not isinstance(last_msg, dict) or last_msg.get("role") != "tool":
+        return messages
+    last_content = last_msg.get("content")
+    if isinstance(last_content, str) and "[Agent Loop Guard]" in last_content:
+        return messages
+
+    sigs: List[str] = []
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list) and tcs:
+            sig = "|".join(_tool_call_signature(tc) for tc in tcs if isinstance(tc, dict))
+            if sig:
+                sigs.append(sig)
+
+    loop_detected = False
+    if len(sigs) >= 3 and sigs[-1] == sigs[-2] == sigs[-3]:
+        loop_detected = True
+    elif len(sigs) >= 4 and sigs[-1] == sigs[-3] and sigs[-2] == sigs[-4] and sigs[-1] != sigs[-2]:
+        loop_detected = True
+
+    if not loop_detected:
+        return messages
+
+    guard_note = (
+        "\n\n[Agent Loop Guard] 检测到最近连续重复同类工具调用且状态未变化。"
+        "请勿再次执行相同检查，立即切换新的排查思路或基于已有证据直接给出最终结论。"
+    )
+    out = list(messages)
+    tail = dict(last_msg)
+    if isinstance(last_content, str):
+        tail["content"] = last_content + guard_note
+    else:
+        tail["content"] = json.dumps(last_content, ensure_ascii=False) + guard_note
+    out[-1] = tail
+    return out
+
+
+def apply_agent_coding_defaults(
+    chat_req: Dict[str, Any],
+    *,
+    ctx_size: int = 16384,
+    allow_llama_extras: bool = True,
+) -> Dict[str, Any]:
+    """Apply shared terminal-agent optimizations (Codex /v1/responses + OpenCode /v1/chat/completions)."""
+    if not isinstance(chat_req, dict) or not has_client_tools(chat_req):
+        return chat_req
+    out = dict(chat_req)
+    eff_ctx = int(ctx_size or 16384)
+
+    # 1. Batch-fold oversized historical tool outputs only under context pressure (keeps KV prefix intact) & inject tail-only loop guard
+    if isinstance(out.get("messages"), list):
+        msgs = compact_old_tool_outputs(
+            out["messages"],
+            keep_recent=2,
+            max_chars=4800,
+            min_total_chars=int(eff_ctx * 2.2),
+        )
+        msgs = inject_tool_loop_guard(msgs)
+        out["messages"] = msgs
+
+    # 2. Support OpenCode / OpenAI Chat reasoning_effort or reasoning.effort passthrough (llama-server only; preserve standard fields for external APIs)
+    if allow_llama_extras:
+        reasoning_obj = out.pop("reasoning", None)
+        effort_raw = out.pop("reasoning_effort", None)
+        if not effort_raw and isinstance(reasoning_obj, dict):
+            effort_raw = reasoning_obj.get("effort")
+        if effort_raw:
+            mapped = map_reasoning_effort_to_llama(str(effort_raw), ctx_size=eff_ctx)
+            if mapped:
+                ctk = dict(out.get("chat_template_kwargs") or {}) if isinstance(out.get("chat_template_kwargs"), dict) else {}
+                ctk.update(mapped.get("chat_template_kwargs") or {})
+                out["chat_template_kwargs"] = ctk
+                if "reasoning_budget_tokens" in mapped:
+                    out["reasoning_budget_tokens"] = mapped["reasoning_budget_tokens"]
+
+    # 3. Coding-agent sampling defaults (never override caller-specified temperature/top_p/repeat_penalty)
+    if out.get("temperature") is None:
+        out["temperature"] = 0.3
+    if out.get("top_p") is None:
+        out["top_p"] = 0.9
+    if allow_llama_extras:
+        if out.get("cache_prompt") is None:
+            out["cache_prompt"] = True
+        if out.get("repeat_penalty") is None:
+            out["repeat_penalty"] = 1.05
+    return out
 
 
 # ========================= Quantized Tool-Call JSON Repair =========================
@@ -309,7 +476,16 @@ def _coerce_qwen4_param_value(raw_val: str) -> Any:
     return val
 
 
-def _parse_qwen4_xml_inner(inner: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+def _sanitize_tool_call_args(name: str, parsed: Any, args_json: str) -> Tuple[Any, str]:
+    """Fix recurring open-weight tool argument hallucinations (e.g., Codex exec_command justification)."""
+    if str(name or "").strip() == "exec_command" and isinstance(parsed, dict):
+        if "justification" in parsed and str(parsed.get("sandbox_permissions") or "").strip() != "require_escalated":
+            cleaned = {k: v for k, v in parsed.items() if k != "justification"}
+            return cleaned, json.dumps(cleaned, ensure_ascii=False)
+    return parsed, args_json
+
+
+def _parse_qwen4_xml_inner(inner: str, *, allow_unclosed: bool = False) -> Optional[Tuple[str, Dict[str, Any]]]:
     """Parse Qwen4 official Jinja XML format: `<function=name><parameter=k>v</parameter></function>`."""
     m = _QWEN4_FUNC_RE.search(inner or "")
     if not m:
@@ -319,58 +495,77 @@ def _parse_qwen4_xml_inner(inner: str) -> Optional[Tuple[str, Dict[str, Any]]]:
         return None
     body = m.group(2) or ""
     args: Dict[str, Any] = {}
-    for pm in _QWEN4_PARAM_RE.finditer(body):
+    param_re = _QWEN4_PARAM_LOOSE_RE if allow_unclosed else _QWEN4_PARAM_RE
+    for pm in param_re.finditer(body):
         pname = (pm.group(1) or "").strip()
         if pname:
             args[pname] = _coerce_qwen4_param_value(pm.group(2) or "")
     return fname, args
 
 
-def extract_fallback_tool_calls(text: str) -> Tuple[str, List[Dict[str, Any]]]:
+def extract_fallback_tool_calls(
+    text: str,
+    *,
+    allow_unclosed: bool = False,
+) -> Tuple[str, List[Dict[str, Any]]]:
     """Extract leaked `<tool_call>` blocks (both Qwen4 native XML `<function=...>` and JSON) into OpenAI `tool_calls`."""
     if not text or "<tool_call>" not in text.lower():
         return text, []
 
     extracted: List[Dict[str, Any]] = []
 
-    def _collect(match: re.Match[str]) -> str:
-        inner = (match.group(1) or "").strip()
-        if not inner:
-            return match.group(0)
+    def _extract_inner(inner: str, *, loose: bool) -> bool:
+        inner_s = (inner or "").strip()
+        if not inner_s:
+            return False
 
         # 1. Try Qwen4 official XML format first: <function=name><parameter=k>v</parameter></function>
-        qwen_xml = _parse_qwen4_xml_inner(inner)
+        qwen_xml = _parse_qwen4_xml_inner(inner_s, allow_unclosed=loose)
         if qwen_xml is not None:
             q_name, q_args = qwen_xml
+            _, q_args_json = _sanitize_tool_call_args(q_name, q_args, json.dumps(q_args, ensure_ascii=False))
             extracted.append({
                 "id": f"call_{uuid.uuid4().hex[:12]}",
                 "type": "function",
-                "function": {"name": q_name, "arguments": json.dumps(q_args, ensure_ascii=False)},
+                "function": {"name": q_name, "arguments": q_args_json},
             })
-            return ""
+            return True
 
         # 2. Fall back to JSON format: {"name": "...", "arguments": {...}}
-        parsed, _ = repair_json_args(inner)
+        parsed, _ = repair_json_args(inner_s)
         if not isinstance(parsed, dict):
-            return match.group(0)
+            return False
         name = str(parsed.get("name") or (parsed.get("function") or {}).get("name") or "").strip()
         if not name:
-            return match.group(0)
+            return False
         raw_args = parsed.get("arguments")
         if raw_args is None and isinstance(parsed.get("function"), dict):
             raw_args = parsed["function"].get("arguments")
         if raw_args is None:
             raw_args = parsed.get("input") or {}
-        _, args_json = repair_json_args(raw_args)
+        p_args, args_json = repair_json_args(raw_args)
+        _, args_json = _sanitize_tool_call_args(name, p_args, args_json)
         extracted.append({
             "id": f"call_{uuid.uuid4().hex[:12]}",
             "type": "function",
             "function": {"name": name, "arguments": args_json},
         })
-        return ""
+        return True
 
-    remaining = _TOOL_CALL_TAG_RE.sub(_collect, text).strip()
-    return remaining, extracted
+    def _collect(match: re.Match[str]) -> str:
+        if _extract_inner(match.group(1) or "", loose=False):
+            return ""
+        return match.group(0)
+
+    remaining = _TOOL_CALL_TAG_RE.sub(_collect, text)
+    if allow_unclosed and "<tool_call>" in remaining.lower():
+        def _collect_unclosed(match: re.Match[str]) -> str:
+            if _extract_inner(match.group(1) or "", loose=True):
+                return ""
+            return match.group(0)
+
+        remaining = _UNCLOSED_TOOL_CALL_RE.sub(_collect_unclosed, remaining)
+    return remaining.strip(), extracted
 
 
 def patch_openai_chat_response(resp: Dict[str, Any], *, had_tools: bool) -> Dict[str, Any]:
@@ -397,7 +592,8 @@ def patch_openai_chat_response(resp: Dict[str, Any], *, had_tools: bool) -> Dict
             name = str(fn.get("name") or "").strip()
             if not name:
                 continue
-            _, args_json = repair_json_args(fn.get("arguments"))
+            p_args, args_json = repair_json_args(fn.get("arguments"))
+            _, args_json = _sanitize_tool_call_args(name, p_args, args_json)
             repaired_list.append({
                 "id": str(tc.get("id") or f"call_{idx}_{uuid.uuid4().hex[:8]}"),
                 "type": "function",
@@ -409,7 +605,7 @@ def patch_openai_chat_response(resp: Dict[str, Any], *, had_tools: bool) -> Dict
 
     content = msg.get("content")
     if isinstance(content, str) and "<tool_call>" in content.lower():
-        clean_txt, extracted = extract_fallback_tool_calls(content)
+        clean_txt, extracted = extract_fallback_tool_calls(content, allow_unclosed=True)
         if extracted:
             msg["content"] = clean_txt or None
             msg["tool_calls"] = extracted
@@ -527,7 +723,7 @@ def wrap_openai_stream_with_tool_repair(
             early_chunk = _maybe_pre_emit_tool_name()
             if early_chunk is not None:
                 yield early_chunk
-            clean_txt, extracted = extract_fallback_tool_calls(tag_buf)
+            clean_txt, extracted = extract_fallback_tool_calls(tag_buf, allow_unclosed=True)
             tag_buf = ""
             in_tag = False
             if clean_txt:
@@ -692,7 +888,11 @@ def _convert_responses_content(content: Any) -> Any:
     return parts
 
 
-def responses_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
+def responses_req_to_chat_req(
+    payload: Dict[str, Any],
+    *,
+    ctx_size: Optional[int] = None,
+) -> Dict[str, Any]:
     """Translate OpenAI Responses API request (Codex CLI/Desktop) to OpenAI Chat Completions request."""
     leading_sys_parts: List[str] = []
     instructions = str(payload.get("instructions") or "").strip()
@@ -837,7 +1037,7 @@ def responses_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
     reasoning_obj = payload.get("reasoning") if isinstance(payload.get("reasoning"), dict) else {}
     effort = str(reasoning_obj.get("effort") or payload.get("reasoning_effort") or "").strip()
     if effort:
-        mapped = map_reasoning_effort_to_llama(effort)
+        mapped = map_reasoning_effort_to_llama(effort, ctx_size=ctx_size)
         if mapped:
             ctk = dict(chat_req.get("chat_template_kwargs") or {}) if isinstance(chat_req.get("chat_template_kwargs"), dict) else {}
             ctk.update(mapped.get("chat_template_kwargs") or {})
@@ -848,13 +1048,31 @@ def responses_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
     return sanitize_openai_tools_and_payload(chat_req, strip_history_thinking=True)
 
 
-def _format_responses_usage(raw_usage: Any) -> Dict[str, Any]:
+def _format_responses_usage(
+    raw_usage: Any,
+    *,
+    timings: Any = None,
+    reasoning_text: str = "",
+) -> Dict[str, Any]:
     u = raw_usage if isinstance(raw_usage, dict) else {}
+    t = timings if isinstance(timings, dict) else {}
     inp = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
     out = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
+    p_det = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+    i_det = u.get("input_tokens_details") if isinstance(u.get("input_tokens_details"), dict) else {}
+    cached = max(0, int(p_det.get("cached_tokens") or i_det.get("cached_tokens") or t.get("cache_n") or 0))
+    if inp > 0:
+        cached = min(inp, cached)
+    c_det = u.get("completion_tokens_details") if isinstance(u.get("completion_tokens_details"), dict) else {}
+    o_det = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) else {}
+    r_toks = int(c_det.get("reasoning_tokens") or o_det.get("reasoning_tokens") or 0)
+    if r_toks <= 0 and reasoning_text:
+        r_toks = max(1, len(reasoning_text) // 4)
     return {
         "input_tokens": inp,
+        "input_tokens_details": {"cached_tokens": cached},
         "output_tokens": out,
+        "output_tokens_details": {"reasoning_tokens": max(0, r_toks)},
         "total_tokens": int(u.get("total_tokens") or (inp + out)),
     }
 
@@ -915,6 +1133,47 @@ def _strip_patch_fences(txt: str) -> str:
     return s
 
 
+def _repair_apply_patch_text(txt: str) -> str:
+    """Repair collapsed single-line apply_patch payloads and missing *** End Patch footer without fabricating non-patches."""
+    s = _strip_patch_fences(txt)
+    if not s.startswith("*** Begin Patch"):
+        return s
+    # Restore line breaks when model collapsed structural markers onto one line
+    s = re.sub(r"[ \t]+(\*\*\*\s+(?:Update|Add|Delete|Move to)\s+File:)", r"\n\1", s)
+    s = re.sub(r"[ \t]+(\*\*\*\s+End Patch)", r"\n\1", s)
+    if "\n" not in s or re.search(r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:[^\n]*[ \t]+@@", s, flags=re.MULTILINE):
+        s = re.sub(r"[ \t]+(@@)[ \t]+([+-])", r"\n\1\n\2", s)
+        s = re.sub(r"[ \t]+(@@[ \t]+[^\n]+?@@)[ \t]+([+-])", r"\n\1\n\2", s)
+        s = re.sub(r"[ \t]+(@@)(?=\s|$)", r"\n\1", s)
+        # Split inline "-old +new" pairs on the same line after @@
+        rebuilt: List[str] = []
+        in_hunk = False
+        for ln in s.splitlines():
+            if ln.startswith("@@"):
+                in_hunk = True
+                rebuilt.append(ln)
+                continue
+            if ln.startswith("*** "):
+                in_hunk = False
+                rebuilt.append(ln)
+                continue
+            if in_hunk and ln.startswith("-") and " +" in ln:
+                # Split only on diff-style "+code" or "+  indented" boundaries (never on binary arithmetic "a + b")
+                parts = re.split(r"(?<=[;>)\]}'\"`])[ \t]+(?=\+(?:\S|[ \t]{2,}))", ln, maxsplit=1)
+                if len(parts) == 1:
+                    parts = re.split(r"[ \t]+(?=\+(?:[ \t]{2,}|[^\s=]))", ln, maxsplit=1)
+                rebuilt.extend(parts)
+            else:
+                rebuilt.append(ln)
+        s = "\n".join(rebuilt)
+    lines = [ln.rstrip("\r") for ln in s.splitlines()]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if lines and not lines[-1].strip().startswith("*** End Patch"):
+        lines.append("*** End Patch")
+    return "\n".join(lines)
+
+
 def _extract_custom_input_str(raw_args: Any, _depth: int = 0) -> str:
     parsed, args_json = repair_json_args(raw_args)
     if isinstance(parsed, dict):
@@ -924,15 +1183,15 @@ def _extract_custom_input_str(raw_args: Any, _depth: int = 0) -> str:
                 val_str = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
                 if _depth < 2 and _CUSTOM_WRAPPER_RE.match(val_str):
                     return _extract_custom_input_str(val_str, _depth=_depth + 1)
-                return _strip_patch_fences(val_str)
+                return _repair_apply_patch_text(val_str)
         if "raw" in parsed and len(parsed) == 1:
             raw_txt = str(parsed["raw"])
             m = _CUSTOM_WRAPPER_RE.match(raw_txt)
             if m:
                 inner = re.sub(r'"\s*\}\s*$', "", m.group(1))
-                return _strip_patch_fences(_unescape_partial_json_str(inner))
-            return _strip_patch_fences(raw_txt)
-    return _strip_patch_fences(args_json)
+                return _repair_apply_patch_text(_unescape_partial_json_str(inner))
+            return _repair_apply_patch_text(raw_txt)
+    return _repair_apply_patch_text(args_json)
 
 
 def chat_resp_to_responses_resp(
@@ -986,7 +1245,8 @@ def chat_resp_to_responses_resp(
                 "input": _extract_custom_input_str(fn.get("arguments")),
             })
         else:
-            _, args_json = repair_json_args(fn.get("arguments"))
+            p_args, args_json = repair_json_args(fn.get("arguments"))
+            _, args_json = _sanitize_tool_call_args(name, p_args, args_json)
             output_items.append({
                 "id": f"fc_{uuid.uuid4().hex[:12]}",
                 "type": "function_call",
@@ -1006,7 +1266,11 @@ def chat_resp_to_responses_resp(
         "model": req_model,
         "output": output_items,
         "output_text": text,
-        "usage": _format_responses_usage(chat_resp.get("usage")),
+        "usage": _format_responses_usage(
+            chat_resp.get("usage"),
+            timings=chat_resp.get("timings"),
+            reasoning_text=reasoning,
+        ),
         "error": None,
         "incomplete_details": {"reason": "max_output_tokens"} if is_incomplete else None,
     }
@@ -1056,6 +1320,7 @@ def stream_chat_to_responses_sse(
     output_items: List[Dict[str, Any]] = []
     next_out_idx = 0
     usage_obj: Dict[str, Any] = {}
+    timings_obj: Dict[str, Any] = {}
     last_finish_reason = ""
 
     def _close_reason_if_open() -> Iterator[str]:
@@ -1150,6 +1415,8 @@ def stream_chat_to_responses_sse(
             continue
         if isinstance(chunk.get("usage"), dict):
             usage_obj = chunk["usage"]
+        if isinstance(chunk.get("timings"), dict):
+            timings_obj = chunk["timings"]
         choices = chunk.get("choices")
         if not isinstance(choices, list) or not choices:
             continue
@@ -1308,7 +1575,8 @@ def stream_chat_to_responses_sse(
             output_items.append(done_ctc)
             yield _emit("response.output_item.done", {"output_index": rec["output_index"], "item": done_ctc})
         else:
-            _, final_args = repair_json_args(raw_args)
+            p_args, final_args = repair_json_args(raw_args)
+            _, final_args = _sanitize_tool_call_args(rec["name"], p_args, final_args)
             yield _emit("response.function_call_arguments.done", {
                 "item_id": rec["item_id"],
                 "output_index": rec["output_index"],
@@ -1344,7 +1612,11 @@ def stream_chat_to_responses_sse(
         "model": req_model,
         "output": output_items,
         "output_text": "".join(full_text_parts),
-        "usage": _format_responses_usage(usage_obj),
+        "usage": _format_responses_usage(
+            usage_obj,
+            timings=timings_obj,
+            reasoning_text="".join(full_reason_parts),
+        ),
         "error": None,
         "incomplete_details": {"reason": "max_output_tokens"} if is_incomplete else None,
     }

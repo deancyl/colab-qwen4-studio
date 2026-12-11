@@ -2630,7 +2630,7 @@
       },
       {
         title: "OpenCode (~/.config/opencode/opencode.json)",
-        code: `{\n  "$schema": "https://opencode.ai/config.json",\n  "provider": {\n    "colab_studio": {\n      "npm": "@ai-sdk/openai-compatible",\n      "name": "Colab Qwen4 Studio",\n      "options": {\n        "baseURL": "${oai}",\n        "apiKey": "${key}"\n      },\n      "models": {\n        "${curModelId}": {\n          "name": "${curModelLabel} (Colab)",\n          "limit": { "context": ${curCtx}, "output": 8192 }\n        }\n      }\n    }\n  }\n}`,
+        code: `{\n  "$schema": "https://opencode.ai/config.json",\n  "provider": {\n    "colab_studio": {\n      "npm": "@ai-sdk/openai-compatible",\n      "name": "Colab Qwen4 Studio",\n      "options": {\n        "baseURL": "${oai}",\n        "apiKey": "${key}",\n        "timeout": 300000\n      },\n      "models": {\n        "${curModelId}": {\n          "name": "${curModelLabel} (Colab)",\n          "limit": { "context": ${curCtx}, "output": ${curCtx >= 32768 ? 8192 : 4096} }\n        }\n      }\n    }\n  }\n}`,
       },
       {
         title: "Claude Code（PowerShell / Bash 原生 /v1/messages）",

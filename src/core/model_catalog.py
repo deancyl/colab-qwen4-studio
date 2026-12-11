@@ -1051,6 +1051,14 @@ _CODEX_COMPACT_INSTRUCTIONS = """You are Codex, an engineering coding agent shar
 - Use `commentary` for concise progress updates before tool chains; yield a self-contained `final` answer leading with outcomes.
 - Format local file links as `[name](/abs/path/name:line)` (wrap paths with spaces in `<>`; never put backticks inside links or links inside backticks).
 - Prefer `rg` / `rg --files` for search and `apply_patch` for local edits (do not rewrite files via `cat` or Python). Parallelize read-only tool calls when helpful.
+- `apply_patch` format (strict multi-line, never collapse onto one line):
+  *** Begin Patch
+  *** Update File: <path>
+  @@
+  -<old line>
+  +<new line>
+  *** End Patch
+- Anti-loop & Windows PowerShell guard: never repeat the same check/command more than twice without new findings—switch strategy or summarize immediately; omit `justification` on `exec_command` unless `sandbox_permissions: "require_escalated"` is set.
 - Context & truncation guard: Keep file edits incremental. When creating or editing large files (>150 lines), split into focused `apply_patch` blocks or concise chunks so tool arguments never truncate.
 - Respect existing dirty worktree changes; never run destructive git/delete commands without explicit approval.
 - When a skill applies (`$SkillName` or clear match), read its `SKILL.md` completely before acting.
@@ -1072,6 +1080,7 @@ def build_codex_model_catalog() -> Dict[str, Any]:
         ("qwen4-35b-a3b", "Qwen4-35B-A3B (Colab Free/Pro)", "Qwen", 960, 16384, ["text", "image"], "Qwen4-35B-A3B 官方原版（Free T4 16K 紧凑配置）"),
         ("qwen4-35b-a3b-sc117", "Qwen4-35B-A3B SC117 (无审查满速)", "Qwen", 955, 16384, ["text", "image"], "Qwen4-35B-A3B SC117 原位融合无审查版（Free T4 16K 紧凑配置）"),
         ("qwen4-35b-a3b-unbound", "Qwen4-35B-A3B Unbound v1.2 (0.5% 拒答)", "Qwen", 957, 16384, ["text", "image"], "Qwen4-35B-A3B Unbound v1.2 无审查旗舰（0.5% 拒答 + 去 AI 味 + 原生 Strata）"),
+        ("qwen4-35b-a3b-ista", "Qwen4-35B-A3B ISTA GSQ-RCO (Pro 高精度)", "Qwen", 956, 32768, ["text", "image"], "ISTA-DASLab GSQ-RCO-IQ3_XXS + ngram-Q8_0（Pro L4/A100 专享高精度原版）"),
         ("qwen4-35b-a3b-openuncensored", "Qwen4-35B-A3B OpenUncensored (短剧)", "Qwen", 950, 16384, ["text", "image"], "Qwen4-35B-A3B OpenUncensored 原位融合版（Free T4 16K 紧凑配置）"),
     ]
     levels = [

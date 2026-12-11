@@ -69,6 +69,7 @@ async def _sse_with_keepalive(
 try:
     from ..core.coding_gateway_adapter import (
         anthropic_req_to_chat_req,
+        apply_agent_coding_defaults,
         chat_resp_to_anthropic_resp,
         chat_resp_to_responses_resp,
         estimate_anthropic_tokens,
@@ -85,6 +86,7 @@ try:
 except (ImportError, ValueError):
     from core.coding_gateway_adapter import (  # type: ignore
         anthropic_req_to_chat_req,
+        apply_agent_coding_defaults,
         chat_resp_to_anthropic_resp,
         chat_resp_to_responses_resp,
         estimate_anthropic_tokens,
@@ -302,6 +304,12 @@ def create_gateway_router(
 
     # ========================= OpenAI Standard Endpoints =========================
 
+    def _resolve_agent_runtime_hints() -> tuple[int, bool]:
+        rt_st = runtime_mgr.get_public_status() if runtime_mgr is not None else {}
+        cur_ctx = int((rt_st or {}).get("ctx_size") or 16384)
+        allow_llama_extras = str((rt_st or {}).get("mode") or "").strip().lower() != "external"
+        return cur_ctx, allow_llama_extras
+
     @router.get("/v1/models")
     def openai_list_models(request: Request):
         _check_gateway_auth(request, cfg)
@@ -403,7 +411,14 @@ def create_gateway_router(
 
         # Standard OpenAI forwarding (with tool schema sanitization & quantized <tool_call> repair)
         caller_had_tools = has_client_tools(payload)
+        cur_ctx, allow_llama_extras = _resolve_agent_runtime_hints()
         fwd_payload = sanitize_openai_tools_and_payload(payload, strip_history_thinking=caller_had_tools)
+        if caller_had_tools:
+            fwd_payload = apply_agent_coding_defaults(
+                fwd_payload,
+                ctx_size=cur_ctx,
+                allow_llama_extras=allow_llama_extras,
+            )
         try:
             if not stream:
                 raw_resp = upstream.chat_completion(fwd_payload)
@@ -436,8 +451,15 @@ def create_gateway_router(
         req_model = str(payload.get("model") or "qwen4-35b-a3b")
         stream = bool(payload.get("stream", False))
         custom_tool_names = extract_custom_tool_names(payload.get("tools"))
-        chat_req = responses_req_to_chat_req(payload)
+        cur_ctx, allow_llama_extras = _resolve_agent_runtime_hints()
+        chat_req = responses_req_to_chat_req(payload, ctx_size=cur_ctx)
         caller_had_tools = has_client_tools(chat_req)
+        if caller_had_tools:
+            chat_req = apply_agent_coding_defaults(
+                chat_req,
+                ctx_size=cur_ctx,
+                allow_llama_extras=allow_llama_extras,
+            )
         resp_id = f"resp_{uuid.uuid4().hex[:16]}"
         try:
             if not stream:
@@ -505,8 +527,15 @@ def create_gateway_router(
             raise HTTPException(status_code=400, detail="Request body must be a JSON object")
         req_model = str(payload.get("model") or "qwen4-35b-a3b")
         stream = bool(payload.get("stream", False))
+        cur_ctx, allow_llama_extras = _resolve_agent_runtime_hints()
         chat_req = anthropic_req_to_chat_req(payload)
         caller_had_tools = has_client_tools(chat_req)
+        if caller_had_tools:
+            chat_req = apply_agent_coding_defaults(
+                chat_req,
+                ctx_size=cur_ctx,
+                allow_llama_extras=allow_llama_extras,
+            )
         msg_id = f"msg_{uuid.uuid4().hex[:16]}"
         try:
             if not stream:
