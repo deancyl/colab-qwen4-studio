@@ -21,12 +21,16 @@ except (ImportError, ValueError):
     from core.storage_utils import create_safe_httpx_client  # type: ignore
 
 DEFAULT_MODEL_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+DEFAULT_LLAMA_TAG = "b13171"
 DEFAULT_MMPROJ_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 DEFAULT_MMPROJ_FILE = "mmproj-F16.gguf"
 DEFAULT_MTP_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 DEFAULT_LORA_REPO = "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF"
 DEFAULT_SC117_REPO = "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
 DEFAULT_OPENUNCENSORED_GGUF_REPO = "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF"
+DEFAULT_UNBOUND_GGUF_REPO = "nokeepai/Qwen4-35B-A3B-Unbound-GGUF"
+DEFAULT_UNBOUND_STRATA_REPO = "nokeepai/Qwen4-35B-A3B-Unbound-Strata"
+DEFAULT_ISTA_GGUF_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 DEFAULT_QWEN4_VARIANT = "sc117"
 DEFAULT_QWEN35_MTP_REPO = "unsloth/Qwen3.5-35B-A3B-MTP-GGUF"
 DEFAULT_QWEN35_HERETIC_I1_REPO = "mradermacher/Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved-i1-GGUF"
@@ -229,6 +233,62 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "notes": "基于官方 OpenUncensored/Qwen4-35B-A3B-Uncensored 的全档位 imatrix 量化：中文关闭思考拒答仅 12%（关键词 1.3%）全场最放得开，内置 Q4_0 MTP 且无 LoRA 掉速，短剧批量写作首选。",
     },
     {
+        "id": "nokeepai-qwen4-unbound-v12",
+        "label": "Qwen4-35B-A3B Unbound v1.2 无审查 (nokeepai · 拒答 0.5% · 原生 Strata + GGUF)",
+        "repo_id": DEFAULT_UNBOUND_GGUF_REPO,
+        "source_base_repo": "nokeepai/Qwen4-35B-A3B-Unbound",
+        "model_alias": "qwen4-35b-a3b-unbound",
+        "family": "qwen4",
+        "default_quant_free": "IQ2_M",
+        "default_quant_pro": "IQ4_XS",
+        "quants": [
+            {"id": "IQ2_M", "label": "IQ2_M (13.04G+10.73G · Free T4 16GB · 含内置 1207 MTP)", "patterns": ["IQ2_M/*IQ2_M*.gguf"]},
+            {"id": "IQ3_XXS", "label": "IQ3_XXS (15.27G+10.73G · Pro L4 轻量)", "patterns": ["IQ3_XXS/*IQ3_XXS*.gguf"]},
+            {"id": "IQ4_XS", "label": "IQ4_XS (19.28G+10.73G · Pro L4 推荐)", "patterns": ["IQ4_XS/*IQ4_XS*.gguf"]},
+            {"id": "Q4_K_M", "label": "Q4_K_M (21.63G+13.11G · Pro A100 推荐)", "patterns": ["Q4_K_M/*Q4_K_M*.gguf"]},
+        ],
+        "mmproj_repo": DEFAULT_UNBOUND_GGUF_REPO,
+        "mmproj_file": "mmproj-Q8_0.gguf",
+        "is_qwen4": True,
+        "notes": "nokeepai/Unbound v1.2 无审查旗舰：0.5% 拒答率、96.95% HumanEval、修复 99.1% 非中文乱漏汉字并去 AI 味；支持原生 Strata 零转换直跑（Compact 10.7G / Balanced 21.1G）。",
+    },
+    {
+        "id": "ista-qwen4-gsq-rco",
+        "label": "Qwen4-35B-A3B ISTA GSQ-RCO 高精度原版 (Pro L4/A100 专享 · 100.2% 基准恢复)",
+        "repo_id": DEFAULT_ISTA_GGUF_REPO,
+        "source_base_repo": "Qwen/Qwen4-35B-A3B",
+        "model_alias": "qwen4-35b-a3b-ista",
+        "family": "qwen4",
+        "default_quant_free": "GSQ-RCO-IQ2_S",
+        "default_quant_pro": "GSQ-RCO-IQ3_XXS",
+        "quants": [
+            {
+                "id": "GSQ-RCO-IQ3_XXS",
+                "label": "GSQ-RCO-IQ3_XXS (13.07G GPU + 20.27G Q8 词表 · Pro L4/A100 推荐 · 100.2% 恢复)",
+                "patterns": ["*GSQ-RCO-IQ3_XXS*.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"],
+            },
+            {
+                "id": "GSQ-RCO-IQ3_S",
+                "label": "GSQ-RCO-IQ3_S (14.07G GPU + 20.27G Q8 词表 · Pro L4/A100)",
+                "patterns": ["*GSQ-RCO-IQ3_S*.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"],
+            },
+            {
+                "id": "GSQ-RCO-Q2_K_XL",
+                "label": "GSQ-RCO-Q2_K_XL (12.07G GPU + 20.27G Q8 词表 · 轻量)",
+                "patterns": ["*GSQ-RCO-Q2_K_XL*.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"],
+            },
+            {
+                "id": "GSQ-RCO-IQ2_S",
+                "label": "GSQ-RCO-IQ2_S (11.06G GPU + 20.27G Q8 词表 · 极轻)",
+                "patterns": ["*GSQ-RCO-IQ2_S*.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"],
+            },
+        ],
+        "mmproj_repo": DEFAULT_ISTA_GGUF_REPO,
+        "mmproj_file": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+        "is_qwen4": True,
+        "notes": "ISTA-DASLab 非均匀混合精度量化（含 1207 新版 MTP 与 BF16 视觉）：IQ3_XXS 仅占 13.07 GiB 显存，比常规 3-bit 省 ~3 GiB 显存给长上下文，配 Pro 53GB+ 内存常驻 Q8_0 词表极速流畅。",
+    },
+    {
         "id": "atomicchat-qwen4-uncensored",
         "label": "Qwen4-35B-A3B-Uncensored (AtomicChat 独立消融 · 中文 C-Eval 85.3% / 数学 98%)",
         "repo_id": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
@@ -390,7 +450,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         ],
         "mmproj_repo": DEFAULT_QWEN35_MTP_REPO,
         "mmproj_file": "mmproj-F16.gguf",
-        "notes": "Unsloth 官方内置 MTP 版（35.51B），llama.cpp b13098 原生支持 draft-mtp 投机加速且与视觉 --mmproj 共存，无 Qwen4 大表内存瓶颈。",
+        "notes": "Unsloth 官方内置 MTP 版（35.51B），llama.cpp b13171 原生支持 draft-mtp 投机加速且与视觉 --mmproj 共存，无 Qwen4 大表内存瓶颈。",
     },
     {
         "id": "qwen35-35b-a3b-heretic",
@@ -459,10 +519,10 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "id": "code_vision_pro",
         "badge": "推荐",
         "icon": "🥇",
-        "title": "写代码 + 看图全能",
-        "subtitle": "Gemma 4 26B-A4B · 3.5~4bit 全显存 + 官方 MTP",
-        "speed_hint": "80–120 tok/s · 内存仅 ~2 GB",
-        "desc": "Free T4 综合天花板：开看图用 UD-Q3_K_XL（12.0G），关看图自动升官方 QAT 4-bit 无损版（13.3G）。",
+        "title": "全能编码与看图（Gemma 4 26B）",
+        "subtitle": "预计质量 ★★★★★ · 综合能力最强",
+        "speed_hint": "预计速度 50–60 tok/s · 稳定流畅",
+        "desc": "日常写代码、看图读截图、多轮对话的默认首选，开箱即用不折腾。",
         "default_vision": True,
         "supports_vision": True,
         "supports_uncensored": False,
@@ -471,22 +531,22 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "id": "long_code_doc",
         "badge": "长上下文",
         "icon": "⚡",
-        "title": "超长工程 / 读图文档最稳",
-        "subtitle": "Gemma 4 12B QAT · 32K 上下文 + 3.1x MTP",
-        "speed_hint": "70–95+ tok/s · 仅占一半显存",
-        "desc": "权重仅 6.26G + 163MB 视觉，轻松贴整套源码与高分辨率文档图表，绝不爆显存。",
+        "title": "超长文档与源码（Gemma 4 12B）",
+        "subtitle": "预计质量 ★★★★☆ · 长文不丢细节",
+        "speed_hint": "预计速度 65–85 tok/s · 32K 大窗口",
+        "desc": "适合贴整套工程源码、长 PDF 或复杂表格，速度更快且极难爆显存。",
         "default_vision": True,
         "supports_vision": True,
         "supports_uncensored": False,
     },
     {
         "id": "qwen_agent_cn",
-        "badge": "MTP / 无审查",
+        "badge": "中文 / Agent",
         "icon": "🛠️",
-        "title": "中文 / Codex & Claude 专精",
-        "subtitle": "Qwen3.5-35B-A3B · 原生 MTP 加速 + 原版 / 无审查三选一",
-        "speed_hint": "内置 MTP n=3 · 纯文本 / 视觉共存",
-        "desc": "无 Qwen4 大表内存瓶颈：官方原版与 Heretic-v2 均内置原生 MTP 投机加速，HauhauCS 零拒答版支持外挂 MTP-ONLY。",
+        "title": "中文与 Agent 专精（Qwen3.5 35B）",
+        "subtitle": "预计质量 ★★★★★ · 中文与工具调用强",
+        "speed_hint": "实测 60–67 tok/s · 原版 / 无审查三选一",
+        "desc": "Codex / Claude Code 编程与中文推理专精，看图与高速生成同时兼顾。",
         "default_vision": False,
         "supports_vision": True,
         "supports_uncensored": True,
@@ -494,12 +554,12 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
     },
     {
         "id": "qwen4_fast_uncensored",
-        "badge": "SC117 / 短剧",
+        "badge": "无审查 / 极速",
         "icon": "🔓",
-        "title": "Qwen4 极速 / 无审查模式",
-        "subtitle": "SC117 / OpenUncensored 原位融合 · 内置 MTP 零掉速",
-        "speed_hint": "75–110 tok/s · 拒答低至 9.7% / 12%",
-        "desc": "综合最稳/开思考精修选 SC117（零降智、总拒答 9.7%）；中文短剧/关思考选 OpenUncensored（中文拒答 12%），均已静态融合无 LoRA 掉速。",
+        "title": "极速与无审查（Qwen4 35B）",
+        "subtitle": "预计质量 ★★★★☆ · 拒答低至 0.5%",
+        "speed_hint": "实测 35–45 tok/s · 可开极速引擎",
+        "desc": "支持 Unbound v1.2 / SC117 / 短剧版 / 官方原版一键切换，适合自由创作与测速对比。",
         "default_vision": False,
         "supports_vision": True,
         "supports_uncensored": True,
@@ -617,13 +677,31 @@ def resolve_scenario_deploy_config(
     if sid == "qwen4_fast_uncensored":
         vis = (is_pro if enable_vision is None else bool(enable_vision))
         var_clean = str(qwen4_variant or "").strip().lower()
-        if var_clean not in {"sc117", "openuncensored", "official"}:
+        if var_clean not in {"sc117", "openuncensored", "official", "unbound", "ista_gsq"}:
             if uncensored is False:
                 var_clean = "official"
             else:
                 var_clean = DEFAULT_QWEN4_VARIANT
+        if var_clean == "ista_gsq" and not is_pro:
+            # ISTA-DASLab GSQ-RCO relies on a 20.27 GiB Q8_0 / 38.15 GiB BF16 N-gram table,
+            # which thrashes Free T4's 12.7 GB RAM; safely fall back to official on Free mode.
+            var_clean = "official"
 
-        if var_clean == "openuncensored":
+        q_download_patterns: List[str] = []
+        if var_clean == "ista_gsq":
+            q_repo = DEFAULT_ISTA_GGUF_REPO
+            q_alias = "qwen4-35b-a3b-ista"
+            q_quant = "GSQ-RCO-IQ3_XXS"
+            q_mm_repo = DEFAULT_ISTA_GGUF_REPO
+            q_mm_file = "mmproj-Qwen4-35B-A3B-BF16.gguf"
+            q_download_patterns = ["*GSQ-RCO-IQ3_XXS*.gguf", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"]
+        elif var_clean == "unbound":
+            q_repo = DEFAULT_UNBOUND_GGUF_REPO
+            q_alias = "qwen4-35b-a3b-unbound"
+            q_quant = "IQ4_XS" if is_pro else "IQ2_M"
+            q_mm_repo = DEFAULT_UNBOUND_GGUF_REPO
+            q_mm_file = "mmproj-BF16.gguf" if is_pro else "mmproj-Q8_0.gguf"
+        elif var_clean == "openuncensored":
             q_repo = DEFAULT_OPENUNCENSORED_GGUF_REPO
             q_alias = "qwen4-35b-a3b-openuncensored"
             q_quant = "IQ3_XXS" if is_pro else "IQ2_XS"
@@ -643,7 +721,7 @@ def resolve_scenario_deploy_config(
             q_mm_repo = DEFAULT_SC117_REPO
             q_mm_file = "mmproj-BF16.gguf"
 
-        return {
+        out_cfg: Dict[str, Any] = {
             "scenario_id": "qwen4_fast_uncensored",
             "qwen4_variant": var_clean,
             "model_repo": q_repo,
@@ -657,7 +735,7 @@ def resolve_scenario_deploy_config(
             "mtp_model_repo": "",
             "mtp_model_file": "",
             "kv_cache_type": "q8_0" if is_pro else "q4_0",
-            "sampling_profile": "chat",
+            "sampling_profile": "coding" if var_clean == "ista_gsq" else "chat",
             "cache_reuse": 256,
             "moe_cache_enabled": False,
             "moe_cache_mib": 0,
@@ -667,6 +745,9 @@ def resolve_scenario_deploy_config(
             "lora_file": "",
             "enable_tunnel": False,
         }
+        if q_download_patterns:
+            out_cfg["download_patterns"] = q_download_patterns
+        return out_cfg
 
     # Default: code_vision_pro (Gemma 4 26B-A4B)
     vis = True if enable_vision is None else bool(enable_vision)
@@ -761,10 +842,11 @@ def resolve_quant_patterns(repo_id: str, quant: str, explicit_patterns: Optional
 
 
 def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
-    """Classify a HuggingFace repo's file list into selectable GGUF quants, mmproj, and standalone MTP heads."""
+    """Classify a HuggingFace repo's file list into selectable GGUF quants, mmproj, ngram/PLE tables, and standalone MTP heads."""
     mmproj_files: List[str] = []
     mtp_files: List[str] = []
     lora_files: List[str] = []
+    ngram_files: List[str] = []
     grouped: Dict[str, Dict[str, Any]] = {}
     safetensors_count = 0
 
@@ -790,6 +872,9 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
             continue
         if "mtp" in dir_parts_low or base_low.startswith("mtp-") or "mtp-only" in base_low:
             mtp_files.append(norm_fn)
+            continue
+        if "ngram" in dir_parts_low or "engram" in dir_parts_low or "ngram" in base_low or "engram" in base_low:
+            ngram_files.append(norm_fn)
             continue
 
         if len(parts) == 2 and _QUANT_DIR_RE.fullmatch(parts[0]):
@@ -818,15 +903,26 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
         )
         slot["files"].append(norm_fn)
 
+    ngram_files.sort(
+        key=lambda x: (
+            0 if "q8_0" in x.lower() else (1 if ("iq4" in x.lower() or "q4" in x.lower()) else (2 if "bf16" in x.lower() else 3)),
+            x,
+        )
+    )
+    preferred_ngram = ngram_files[0] if ngram_files else ""
+
     quants: List[Dict[str, Any]] = []
     for key in sorted(grouped.keys()):
         item = grouped[key]
         files = sorted(item["files"])
         shard_note = f" ({len(files)} 分片)" if len(files) > 1 else ""
+        pats = list(item["patterns"])
+        if preferred_ngram and preferred_ngram not in pats:
+            pats.append(preferred_ngram)
         quants.append({
             "id": item["id"],
             "label": f"{item['label']}{shard_note}",
-            "patterns": item["patterns"],
+            "patterns": pats,
             "files": files,
         })
 
@@ -855,6 +951,7 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
         "mmproj_files": mmproj_files,
         "mtp_files": mtp_files,
         "lora_files": lora_files,
+        "ngram_files": ngram_files,
         "mmproj_repo": repo_id if chosen_mmproj else fallback_mmproj_repo,
         "mmproj_file": chosen_mmproj or fallback_mmproj_file,
         "uses_fallback_mmproj": bool(not chosen_mmproj and fallback_mmproj_repo),
@@ -974,6 +1071,7 @@ def build_codex_model_catalog() -> Dict[str, Any]:
         ("qwen3.5-35b-a3b-hauhaucs", "Qwen3.5-35B-A3B HauhauCS (零拒答实验版)", "Qwen", 965, 16384, ["text", "image"], "Qwen3.5-35B-A3B HauhauCS 零拒答版 + 外挂 MTP-ONLY（Free T4 16K 紧凑配置）"),
         ("qwen4-35b-a3b", "Qwen4-35B-A3B (Colab Free/Pro)", "Qwen", 960, 16384, ["text", "image"], "Qwen4-35B-A3B 官方原版（Free T4 16K 紧凑配置）"),
         ("qwen4-35b-a3b-sc117", "Qwen4-35B-A3B SC117 (无审查满速)", "Qwen", 955, 16384, ["text", "image"], "Qwen4-35B-A3B SC117 原位融合无审查版（Free T4 16K 紧凑配置）"),
+        ("qwen4-35b-a3b-unbound", "Qwen4-35B-A3B Unbound v1.2 (0.5% 拒答)", "Qwen", 957, 16384, ["text", "image"], "Qwen4-35B-A3B Unbound v1.2 无审查旗舰（0.5% 拒答 + 去 AI 味 + 原生 Strata）"),
         ("qwen4-35b-a3b-openuncensored", "Qwen4-35B-A3B OpenUncensored (短剧)", "Qwen", 950, 16384, ["text", "image"], "Qwen4-35B-A3B OpenUncensored 原位融合版（Free T4 16K 紧凑配置）"),
     ]
     levels = [

@@ -138,6 +138,7 @@ def create_studio_router(
         "active_scenario",
         "default_qwen4_variant",
         "default_qwen35_variant",
+        "default_strata_pack_tier",
         "default_model_repo",
         "default_quant_free",
         "default_quant_pro",
@@ -262,6 +263,7 @@ def create_studio_router(
                 "active_scenario": str(cfg.get("active_scenario") or DEFAULT_SCENARIO_ID),
                 "default_qwen4_variant": str(cfg.get("default_qwen4_variant") or "sc117"),
                 "default_qwen35_variant": str(cfg.get("default_qwen35_variant") or "official"),
+                "default_strata_pack_tier": str(cfg.get("default_strata_pack_tier") or "auto"),
                 "default_model_repo": str(cfg.get("default_model_repo") or DEFAULT_MODEL_REPO),
                 "default_quant_free": str(cfg.get("default_quant_free") or "UD-IQ2_XXS"),
                 "default_quant_pro": str(cfg.get("default_quant_pro") or "UD-IQ3_XXS"),
@@ -475,6 +477,8 @@ def create_studio_router(
                     updates["default_qwen4_variant"] = str(st.get("qwen4_variant") or p.get("qwen4_variant") or "sc117")
                 if st.get("qwen35_variant") or p.get("qwen35_variant"):
                     updates["default_qwen35_variant"] = str(st.get("qwen35_variant") or p.get("qwen35_variant") or "official")
+                if st.get("strata_pack_tier") or p.get("strata_pack_tier"):
+                    updates["default_strata_pack_tier"] = str(st.get("strata_pack_tier") or p.get("strata_pack_tier") or "auto")
                 _persist_local_cfg(updates)
             return res
         except (ValueError, RuntimeError, BridgeAdapterError) as exc:

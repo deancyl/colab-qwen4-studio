@@ -81,7 +81,7 @@ from core.desktop_shell import (  # noqa: E402
     run_desktop_main,
 )
 from core.doc_manager import DocManager  # noqa: E402
-from core.model_catalog import DEFAULT_MODEL_REPO, DEFAULT_SCENARIO_ID  # noqa: E402
+from core.model_catalog import DEFAULT_LLAMA_TAG, DEFAULT_MODEL_REPO, DEFAULT_SCENARIO_ID  # noqa: E402
 from core.runtime_manager import RuntimeManager  # noqa: E402
 from core.upstream_client import UpstreamInferenceClient  # noqa: E402
 from routers.gateway_router import create_gateway_router  # noqa: E402
@@ -106,6 +106,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "active_scenario": DEFAULT_SCENARIO_ID,
     "default_qwen4_variant": "sc117",
     "default_qwen35_variant": "official",
+    "default_strata_pack_tier": "auto",
     "default_model_repo": DEFAULT_MODEL_REPO,
     "default_quant_free": "UD-IQ2_XXS",
     "default_quant_pro": "UD-IQ3_XXS",
@@ -114,7 +115,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "default_enable_vision_free": False,
     "default_enable_vision_pro": True,
     "default_enable_tunnel": False,
-    "llama_tag": "b13098",
+    "llama_tag": DEFAULT_LLAMA_TAG,
     "default_mtp_draft_max": 3,
     "default_mtp_model_repo": "",
     "default_mtp_model_file": "",

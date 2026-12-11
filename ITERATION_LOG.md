@@ -1,5 +1,31 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.1.7 (2026-12-11) — 极简部署 UI + Unbound v1.2 / Strata v3 + Pro ISTA GSQ-RCO + Strata 热身与 b13171 优化
+- **Pro 专享 `ISTA-DASLab GSQ-RCO-IQ3_XXS` 高精度原版 & `llama.cpp --ple` / `ngram/` 兼容**：
+  - `model_catalog.py` 新增 `DEFAULT_ISTA_GGUF_REPO` (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`) 与 `ista-qwen4-gsq-rco` 预设；升级 `parse_gguf_siblings()` 自动识别 `ngram/*.gguf` 共享词表（不再误报为独立量化），并自动把推荐词表附加入量化下载 patterns；`resolve_scenario_deploy_config()` 新增 `qwen4_variant="ista_gsq"`（Pro L4/A100 专享 `GSQ-RCO-IQ3_XXS` 省 ~3 GiB 显存 + 100.2% 基准恢复，Free 模式自动安全回退防 12.7 GB RAM 换页抖动）；
+  - `remote_qwen4_worker.py` 新增 `_find_external_ple_file()`，升级 `_resolve_gguf_shards()` 兼容 `ngram/` 共享词表，并在 `_assemble_llama_cmd()` 自动透传 `--ple <path>`（缺失 `--ple` 标志时自动软链 `-00002-of-00002.gguf` 兜底）；
+  - `index.html` / `app.js` 在 Pro 模式下展示「🎓 ISTA 高精度原版（Pro 专享）」单选卡（Free 模式自动隐藏并切回无审查推荐）。
+- **Strata 1-token 启动热身与 `cache_reuse_active` 遥测口径修正**：
+  - `remote_qwen4_worker.py` 在 Strata `/v1/models` 就绪后、标记 `ready` 前执行 1-token 内存热身，提前触发 `PLE-Q4.gguf` `mmap` 缺页与 CUDA workspace 分配，消除首测/首轮冷启动掉速；
+  - Strata 模式下 `remote_qwen4_worker.py` 与 `runtime_manager.py` 统一将 `cache_reuse_active` 上报为 `0`，与引擎实际行为 100% 一致。
+- **Free T4 Strata 默认关闭 MTP（Pro 保持 `"mtp"`）与装配透传修复**：
+  - `src/static/app.js` 与 `src/core/runtime_manager.py` 将 Free T4 上 Strata 默认 `strata_drafting` 收敛为 `"off"`（Pro L4/A100 保持 `"mtp"`），避免 T4 上 MTP 开销拖慢对话速度；
+  - `src/core/remote_qwen4_worker.py` 在 `strata_drafting == "off"` 场景传 `mtp_draft_max=0` 且严格保留 `cfg["qwen4_mtp"]`，保证复用节点 `mtp <-> off` 幂等切换不丢失路径；修复 `_detect_strata_active_drafter` 在 `req == "off"` 时的短路判定。
+- **升级默认 `llama.cpp b13171` 并统一 `--spec-draft-p-min 0.20`（补齐边界防呆）**：
+  - 实测 `b13171` 下 `0.50` 会提前截断多步草稿致吞吐下滑 ~12%，已回调至实测更快的 `0.20`（同时补齐空串/非法值/`NaN` 回退与 `0.004` 四舍五入跳过下发的边界防呆）；
+  - 在 `src/core/model_catalog.py` 新增 `DEFAULT_LLAMA_TAG = "b13171"` 供 `src/main.py`、`src/core/runtime_manager.py`、`config/config.json` 与前后端统一复用。
+- **主部署界面全面去技术化重构**（`model_catalog.py` / `index.html` / `app.js`）：
+  - 4 张一级场景卡片、Qwen3.5 三选一、Qwen4 五选一（Pro）/ 四选一（Free）、极速加速开关与底部生效摘要栏统一去除量化名、KV 类型、MTP 步长、`mmap` 等技术术语，改为直接直观展示 **「配置名称 + 预计质量（星级与核心特点）+ 预计速度（贴合 T4/Pro 实测的 tok/s 区间）」**；
+  - 所有底层参数仍完整保留在折叠的「⚙️ 高级专家参数」与右侧遥测卡片中，兼顾极简体验与进阶排查。
+- **一键接入 `Unbound v1.2`（`nokeepai` 原生 Strata + GGUF 双模）与 Strata `v2 / v3 QAT` 档位**：
+  - `model_catalog.py` 新增 `nokeepai/Qwen4-35B-A3B-Unbound-GGUF`（Free T4 `IQ2_M` + `mmproj-Q8_0.gguf`，Pro `IQ4_XS` + `mmproj-BF16.gguf`）与 Codex Catalog 条目；
+  - `runtime_manager.py` 将 `native_strata` 零转换直跑白名单扩展至 `unbound` + `official`，`remote_qwen4_worker.py` 新增 `_resolve_strata_native_spec()`、直接拉取 `strata-q4-lite` 引擎、自动转换 HF tokenizer 及规范 `model_name`；
+  - 新增 `strata_pack_tier`（`auto` / `v2` / `v3`）校验与配置持久化（`default_strata_pack_tier`），同节点切换免重下 `10.73 GB` `PLE-Q4.gguf` 与 `Vision.strata`。
+- **全量回归验证**：新增 `Qwen4UnboundAndStrataV3V017Tests`、`Qwen4AuditFixesV018Tests`、`Qwen4IstaProAndStrataWarmupV017Tests`，全量回归 **158/158 全通过**（`py_compile` & `node --check` 零告警）。
+- **Free T4 实机微基准记录（2026-12-11）**：
+  - `qwen4-35b-a3b-unbound`（`Strata Compact 原生 .strata · q4_0 · CUDA13`）：无 MTP 对话 **`34.5–38.7 tok/s`** / 代码 `33.8–38.5` / Prefill `288.8–302.7`；开 MTP spec=2（接受率 **`57.7%`**）对话 **`28.7–29.7`** / 代码 `37.1–38.0` / Prefill `301.9`，显存 `13947/15360 MiB`。**结论：T4 上 Strata 关草稿更稳更快且省 ~822 MiB 显存；Free T4 全场最快仍是 Qwen3.5 Heretic-v2 / 官方原版（llama.cpp + MTP3，60–67 tok/s）。**
+  - `qwen3.5-35b-a3b-heretic`（`i1-Q2_K · q4_0 · MTP3 · 纯文本 · llama.cpp b13098`）：热态对话 **`60.3–60.4 tok/s`**、代码 **`65.8–67.3 tok/s`**、Prefill `134.8–141.2 tok/s`、TTFT `3080–3209 ms`、MTP 接受率 **`64.8%`**、前缀命中 `325 tok`。
+
 ## v0.1.6 (2026-12-11) — Qwen3.5-35B-A3B 原版内置 MTP + 无审查三版本高速方案（基于深度源码核查）
 - **源码级纠偏与架构决策**：
   - 实查 `llama.cpp@b13098` `server-context.cpp`（L1251–1450）及 PR #22673 / Issue #22867（已修复），确认 `--mmproj` 与 `--spec-type draft-mtp` 原生共存（开看图仅关闭 `ctx_shift` 与 `n_cache_reuse`），**未设置虚假硬互斥**；

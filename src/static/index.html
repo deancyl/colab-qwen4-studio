@@ -262,61 +262,83 @@
             </div>
 
             <fieldset id="wrap-qwen35-variant" class="qwen4-variant-group" hidden>
-              <legend>Qwen3.5-35B-A3B 版本（llama.cpp b13098 原生 MTP 加速 · 视觉共存）</legend>
+              <legend>选择 Qwen3.5 配置版本（直接对比质量与预计速度）</legend>
               <div class="qwen4-variant-options">
                 <label class="variant-radio-chip" for="qwen35-var-official">
                   <input id="qwen35-var-official" type="radio" name="qwen35-variant" value="official" checked>
                   <span class="variant-radio-copy">
-                    <strong>🛡️ 官方原版 MTP（默认 · 综合最稳）</strong>
-                    <small>Unsloth 35.5B 内置 MTP · 纯文本 UD-Q2_K_XL / 看图 UD-IQ2_M</small>
+                    <strong>🛡️ 官方原版（默认）</strong>
+                    <small>预计质量 ★★★★★（中文与编程最稳） · 预计速度 60–67 tok/s</small>
                   </span>
                 </label>
                 <label class="variant-radio-chip" for="qwen35-var-heretic">
                   <input id="qwen35-var-heretic" type="radio" name="qwen35-variant" value="heretic">
                   <span class="variant-radio-copy">
-                    <strong>🔓 Heretic-v2 无审查（原生 MTP 推荐）</strong>
-                    <small>完整保留 785 个 MTP 张量 · 拒答率 14% · 同源视觉不偷换</small>
+                    <strong>🔓 Heretic-v2 无审查</strong>
+                    <small>预计质量 ★★★★☆（拒答 14% · 支持看图） · 实测 60–67 tok/s</small>
                   </span>
                 </label>
                 <label class="variant-radio-chip" for="qwen35-var-hauhaucs">
                   <input id="qwen35-var-hauhaucs" type="radio" name="qwen35-variant" value="hauhaucs">
                   <span class="variant-radio-copy">
-                    <strong>🧪 HauhauCS 零拒答（外挂 MTP 实验版）</strong>
-                    <small>0/465 拒答 · 跨仓外挂官方基座 MTP-ONLY（多占 ~0.9G 显存，建议测速）</small>
+                    <strong>🧪 HauhauCS 零拒答（实验）</strong>
+                    <small>预计质量 ★★★★☆（零拒答 0/465） · 预计速度 40–55 tok/s</small>
                   </span>
                 </label>
               </div>
             </fieldset>
 
             <fieldset id="wrap-qwen4-variant" class="qwen4-variant-group" hidden>
-              <legend>Qwen4 版本（原位融合 · 内置 MTP · 零动态 LoRA 掉速）</legend>
+              <legend>选择 Qwen4 配置版本（直接对比质量与预计速度）</legend>
               <div class="qwen4-variant-options">
+                <label class="variant-radio-chip" for="qwen4-var-unbound">
+                  <input id="qwen4-var-unbound" type="radio" name="qwen4-variant" value="unbound">
+                  <span class="variant-radio-copy">
+                    <strong>⚡ Unbound v1.2 无审查（新推荐）</strong>
+                    <small>预计质量 ★★★★★（拒答 0.5% · 去 AI 味） · 实测 35–45 tok/s</small>
+                  </span>
+                </label>
                 <label class="variant-radio-chip" for="qwen4-var-sc117">
                   <input id="qwen4-var-sc117" type="radio" name="qwen4-variant" value="sc117" checked>
                   <span class="variant-radio-copy">
-                    <strong>🏆 SC117 无审查（默认 · 综合最稳）</strong>
-                    <small>总拒答最低 9.7% · 零降智 · 开思考精修首选</small>
+                    <strong>🏆 SC117 无审查（综合稳）</strong>
+                    <small>预计质量 ★★★★☆（拒答 9.7% · 深度思考稳） · 预计速度 40–55 tok/s</small>
                   </span>
                 </label>
                 <label class="variant-radio-chip" for="qwen4-var-openuncensored">
                   <input id="qwen4-var-openuncensored" type="radio" name="qwen4-variant" value="openuncensored">
                   <span class="variant-radio-copy">
-                    <strong>🎬 OpenUncensored（短剧推荐）</strong>
-                    <small>中文关思考拒答仅 12% · 适合批量写剧本</small>
+                    <strong>🎬 OpenUncensored 短剧版</strong>
+                    <small>预计质量 ★★★★☆（中文直答拒答 12%） · 预计速度 40–55 tok/s</small>
                   </span>
                 </label>
                 <label class="variant-radio-chip" for="qwen4-var-official">
                   <input id="qwen4-var-official" type="radio" name="qwen4-variant" value="official">
                   <span class="variant-radio-copy">
-                    <strong>🛡️ 官方原版 Qwen4</strong>
-                    <small>Unsloth 原版 UD-IQ2_XXS · 标准安全对齐</small>
+                    <strong>🛡️ Qwen4 官方原版</strong>
+                    <small>预计质量 ★★★★☆（标准安全对齐） · 预计速度 45–65 tok/s</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="qwen4-var-ista-gsq" id="chip-qwen4-var-ista-gsq" hidden>
+                  <input id="qwen4-var-ista-gsq" type="radio" name="qwen4-variant" value="ista_gsq">
+                  <span class="variant-radio-copy">
+                    <strong>🎓 ISTA 高精度原版（Pro 专享）</strong>
+                    <small>预计质量 ★★★★★（100.2% 基准恢复 · 省 3G 显存） · 预计速度 90–145 tok/s</small>
                   </span>
                 </label>
               </div>
-              <div class="qwen4-strata-row" style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border-color, #e2e8f0)">
+              <div class="qwen4-strata-row" style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border-color, #e2e8f0);display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;">
                 <label class="check-item" for="qwen4-strata-toggle">
                   <input id="qwen4-strata-toggle" type="checkbox">
-                  <span>🧪 启用 Strata 引擎 <span class="badge badge-beta">BETA</span>（官方原版走原生 <code>.strata</code> 零转换；自动锁定 T4 实测最优 <code>MTP spec=2</code> + <code>mmap</code>；异常同卡无损回退 llama.cpp）</span>
+                  <span>⚡ 启用极速加速引擎 <span class="badge badge-beta">BETA</span>（Unbound 与官方原版免转换直启，异常自动回退）</span>
+                </label>
+                <label id="wrap-strata-pack-tier" class="inline-select-chip" for="qwen4-strata-pack-tier" hidden style="display:inline-flex;align-items:center;gap:6px;font-size:12px;">
+                  <span>加速档位：</span>
+                  <select id="qwen4-strata-pack-tier" class="input-ctrl" style="width:auto;min-width:190px;padding:4px 8px;font-size:12px;">
+                    <option value="auto">自动（免费选速度 · Pro 选质量）</option>
+                    <option value="v2">速度优先（v2 · 预计 50–65 tok/s）</option>
+                    <option value="v3">质量优先（v3 · 精度更高 · 建议实测）</option>
+                  </select>
                 </label>
               </div>
             </fieldset>
@@ -534,7 +556,7 @@
                   <label>
                     <span>推理引擎（Pro Beta）</span>
                     <select id="deploy-pro-engine" class="input-ctrl">
-                      <option value="llama.cpp" selected>llama.cpp (b13098 · 默认稳健 / 支持 Gemma 4 视觉)</option>
+                      <option value="llama.cpp" selected>llama.cpp (b13171 · 默认稳健 / 支持 Gemma 4 视觉)</option>
                       <option value="strata">Strata [BETA] (仅 Qwen4 · 原版原生 .strata / 消融版 GGUF 装配 · 异常同卡回退)</option>
                     </select>
                   </label>

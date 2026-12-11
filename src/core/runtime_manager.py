@@ -14,11 +14,13 @@ from typing import Any, Callable, Dict, List, Optional
 
 try:
     from .model_catalog import (
+        DEFAULT_LLAMA_TAG,
         DEFAULT_LORA_REPO,
         DEFAULT_MMPROJ_FILE,
         DEFAULT_MMPROJ_REPO,
         DEFAULT_MODEL_REPO,
         DEFAULT_MTP_REPO,
+        DEFAULT_UNBOUND_GGUF_REPO,
         derive_model_alias,
         detect_model_family,
         get_preset_by_repo,
@@ -33,11 +35,13 @@ try:
     from .upstream_client import normalize_base_url
 except (ImportError, ValueError):
     from core.model_catalog import (  # type: ignore
+        DEFAULT_LLAMA_TAG,
         DEFAULT_LORA_REPO,
         DEFAULT_MMPROJ_FILE,
         DEFAULT_MMPROJ_REPO,
         DEFAULT_MODEL_REPO,
         DEFAULT_MTP_REPO,
+        DEFAULT_UNBOUND_GGUF_REPO,
         derive_model_alias,
         detect_model_family,
         get_preset_by_repo,
@@ -194,7 +198,7 @@ class RuntimeManager:
             "enable_tunnel": bool(cfg.get("default_enable_tunnel", False)),
             "scenario_id": str(cfg.get("active_scenario") or ""),
             "model_family": detect_model_family(str(cfg.get("default_model_repo") or DEFAULT_MODEL_REPO)),
-            "llama_tag": str(cfg.get("llama_tag") or "b13098"),
+            "llama_tag": str(cfg.get("llama_tag") or DEFAULT_LLAMA_TAG),
             "mtp_enabled": False,
             "mtp_mode": "off",
             "mtp_draft_max": int(cfg.get("default_mtp_draft_max") if cfg.get("default_mtp_draft_max") is not None else 3),
@@ -217,7 +221,7 @@ class RuntimeManager:
             "engine": "llama.cpp",
             "strata_format": "auto",
             "strata_ple_mode": "mmap",
-            "strata_drafting": "mtp",
+            "strata_drafting": "off",
             "strata_mtp_spec": 2,
             "strata_mode": "",
             "strata_build": "",
@@ -620,7 +624,7 @@ class RuntimeManager:
             raise ValueError("动态 MoE 专家缓存预算 (--moe-cache-mib) 须为 0（自动）或 1024 ~ 65536 MiB")
         moe_cache_cpu_share = max(0.0, min(_opt_float(payload.get("moe_cache_cpu_share"), 0.0), 1.0))
 
-        llama_tag = str(payload.get("llama_tag") or self.cfg.get("llama_tag") or "b13098").strip()
+        llama_tag = str(payload.get("llama_tag") or self.cfg.get("llama_tag") or DEFAULT_LLAMA_TAG).strip()
         if not _LLAMA_TAG_RE.fullmatch(llama_tag):
             raise ValueError(f"非法的 llama.cpp 版本标签: {llama_tag}")
 
@@ -637,15 +641,22 @@ class RuntimeManager:
             if raw_strata_format in {"native_strata", "gguf"}:
                 strata_format = raw_strata_format
             else:
-                is_official_qwen4 = (
-                    qwen4_variant == "official"
-                    or model_repo.lower() == DEFAULT_MODEL_REPO.lower()
+                is_native_strata_qwen4 = (
+                    qwen4_variant in {"official", "unbound"}
+                    or model_repo.lower() in {DEFAULT_MODEL_REPO.lower(), DEFAULT_UNBOUND_GGUF_REPO.lower()}
                 )
-                strata_format = "native_strata" if (is_official_qwen4 and not lora_file) else "gguf"
+                strata_format = "native_strata" if (is_native_strata_qwen4 and not lora_file) else "gguf"
         else:
             strata_format = "gguf"
+        raw_strata_pack_tier = str(
+            payload.get("strata_pack_tier") or self.cfg.get("default_strata_pack_tier") or "auto"
+        ).strip().lower()
+        if raw_strata_pack_tier not in {"auto", "v2", "v3"}:
+            raise ValueError(f"不支持的 Strata 权重包代际: {raw_strata_pack_tier}")
+        strata_pack_tier = raw_strata_pack_tier if engine == "strata" else "auto"
+        default_drafting = "mtp" if mode == "pro" else "off"
         raw_strata_drafting = str(
-            payload.get("strata_drafting") or self.cfg.get("default_strata_drafting") or "mtp"
+            payload.get("strata_drafting") or self.cfg.get("default_strata_drafting") or default_drafting
         ).strip().lower()
         if raw_strata_drafting not in {"dflash2", "mtp", "off"}:
             raise ValueError(f"不支持的 Strata 草稿器模式: {raw_strata_drafting}")
@@ -724,6 +735,7 @@ class RuntimeManager:
             "llama_tag": llama_tag,
             "engine": engine,
             "strata_format": strata_format,
+            "strata_pack_tier": strata_pack_tier,
             "strata_ple_mode": strata_ple_mode,
             "strata_drafting": strata_drafting,
             "strata_mtp_spec": strata_mtp_spec,
@@ -854,6 +866,7 @@ class RuntimeManager:
                 "enable_tunnel": plan["enable_tunnel"],
                 "engine": plan["engine"],
                 "strata_format": plan.get("strata_format") or "auto",
+                "strata_pack_tier": plan.get("strata_pack_tier") or "auto",
                 "strata_ple_mode": plan.get("strata_ple_mode") or "mmap",
                 "strata_drafting": plan.get("strata_drafting") or "",
                 "strata_mtp_spec": int(plan.get("strata_mtp_spec") or 2),
@@ -866,8 +879,16 @@ class RuntimeManager:
                 "qwen4_variant": plan.get("qwen4_variant") or "",
                 "qwen35_variant": plan.get("qwen35_variant") or "",
                 "llama_tag": plan["llama_tag"],
-                "mtp_enabled": bool(plan["mtp_draft_max"] > 0 and (plan.get("builtin_mtp", plan["is_qwen4"]) or bool(plan["mtp_model_file"]))),
-                "mtp_mode": ("external" if plan["mtp_model_file"] else "builtin") if (plan["mtp_draft_max"] > 0 and (plan.get("builtin_mtp", plan["is_qwen4"]) or bool(plan["mtp_model_file"]))) else "off",
+                "mtp_enabled": (
+                    (plan.get("strata_drafting") in {"dflash2", "mtp"})
+                    if plan["engine"] == "strata"
+                    else bool(plan["mtp_draft_max"] > 0 and (plan.get("builtin_mtp", plan["is_qwen4"]) or bool(plan["mtp_model_file"])))
+                ),
+                "mtp_mode": (
+                    ("dflash2" if plan.get("strata_drafting") == "dflash2" else ("builtin" if plan.get("strata_drafting") == "mtp" else "off"))
+                    if plan["engine"] == "strata"
+                    else (("external" if plan["mtp_model_file"] else "builtin") if (plan["mtp_draft_max"] > 0 and (plan.get("builtin_mtp", plan["is_qwen4"]) or bool(plan["mtp_model_file"]))) else "off")
+                ),
                 "mtp_draft_max": plan["mtp_draft_max"],
                 "mtp_model_repo": plan["mtp_model_repo"],
                 "mtp_model_file": plan["mtp_model_file"],
@@ -878,7 +899,7 @@ class RuntimeManager:
                 "sampling_profile": plan["sampling_profile"],
                 "cache_ram_mb": plan["cache_ram_mb"],
                 "cache_reuse": plan["cache_reuse"],
-                "cache_reuse_active": 0 if plan["enable_vision"] else plan["cache_reuse"],
+                "cache_reuse_active": 0 if (plan["enable_vision"] or plan["engine"] == "strata") else plan["cache_reuse"],
                 "moe_cache_enabled": plan["moe_cache_enabled"],
                 "moe_cache_mib": plan["moe_cache_mib"],
                 "moe_cache_cpu_share": plan["moe_cache_cpu_share"],
@@ -1059,7 +1080,7 @@ class RuntimeManager:
         deploy_id = f"d{deploy_gen}-{secrets.token_hex(4)}"
         worker_cfg = {
             "deploy_id": deploy_id,
-            "llama_tag": str(plan.get("llama_tag") or self.cfg.get("llama_tag") or "b13098"),
+            "llama_tag": str(plan.get("llama_tag") or self.cfg.get("llama_tag") or DEFAULT_LLAMA_TAG),
             "llama_port": int(self.cfg.get("llama_port") or 8081),
             "model_repo": plan["model_repo"],
             "quant": plan["quant"],
@@ -1087,9 +1108,11 @@ class RuntimeManager:
             "moe_cache_cpu_share": plan["moe_cache_cpu_share"],
             "n_parallel": plan["n_parallel"],
             "engine": plan["engine"],
+            "qwen4_variant": str(plan.get("qwen4_variant") or ""),
             "strata_format": str(plan.get("strata_format") or "auto"),
+            "strata_pack_tier": str(plan.get("strata_pack_tier") or "auto"),
             "strata_ple_mode": str(plan.get("strata_ple_mode") or "mmap"),
-            "strata_drafting": str(plan.get("strata_drafting") or "mtp"),
+            "strata_drafting": str(plan.get("strata_drafting") or ("mtp" if plan.get("mode") == "pro" else "off")),
             "strata_mtp_spec": int(plan.get("strata_mtp_spec") or 2),
             "api_key": session_secret,
             "model_alias": plan["model_alias"],
@@ -1475,7 +1498,7 @@ class RuntimeManager:
                                         "strata_drafting": str(st.get("strata_drafting") or plan.get("strata_drafting") or ""),
                                         "strata_mtp_spec": int(st.get("strata_mtp_spec") if st.get("strata_mtp_spec") is not None else plan.get("strata_mtp_spec", 2)),
                                         "strata_fallback_warning": str(st.get("strata_fallback_warning") or ""),
-                                        "llama_tag": str(st.get("llama_tag") or plan.get("llama_tag") or "b13098"),
+                                        "llama_tag": str(st.get("llama_tag") or plan.get("llama_tag") or DEFAULT_LLAMA_TAG),
                                         "ctx_size": int(st.get("ctx_size") or plan.get("ctx_size") or 8192),
                                         "mtp_enabled": bool(st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0)),
                                         "mtp_mode": str(st.get("mtp_mode") or (("external" if plan.get("mtp_model_file") else "builtin") if st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0) else "off")),
@@ -1490,7 +1513,11 @@ class RuntimeManager:
                                         "sampling_profile": str(st.get("sampling_profile") or plan.get("sampling_profile") or "chat"),
                                         "cache_ram_mb": int(st.get("cache_ram_mb") if st.get("cache_ram_mb") is not None else plan.get("cache_ram_mb", 2048)),
                                         "cache_reuse": int(plan.get("cache_reuse", 256)),
-                                        "cache_reuse_active": int(st.get("cache_reuse_active") if st.get("cache_reuse_active") is not None else (0 if plan.get("enable_vision") else plan.get("cache_reuse", 256))),
+                                        "cache_reuse_active": int(
+                                            st.get("cache_reuse_active")
+                                            if st.get("cache_reuse_active") is not None
+                                            else (0 if (plan.get("enable_vision") or str(st.get("engine") or plan.get("engine") or "") == "strata") else plan.get("cache_reuse", 256))
+                                        ),
                                         "moe_cache_enabled": bool(st.get("moe_cache_enabled", plan.get("moe_cache_enabled", False))),
                                         "moe_cache_mib": int(st.get("moe_cache_mib") if st.get("moe_cache_mib") is not None else plan.get("moe_cache_mib", 0)),
                                         "moe_cache_cpu_share": float(st.get("moe_cache_cpu_share") if st.get("moe_cache_cpu_share") is not None else plan.get("moe_cache_cpu_share", 0.0)),

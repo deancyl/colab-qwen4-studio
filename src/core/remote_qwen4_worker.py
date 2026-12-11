@@ -1,7 +1,7 @@
 """Generator for the self-contained headless Qwen4-35B-A3B Colab worker script.
 
 Runs inside Google Colab (/content/qwen4_studio/worker.py):
-- Downloads precompiled llama.cpp b13098 CUDA 12.8 + cudart (explicit LD_LIBRARY_PATH)
+- Downloads precompiled llama.cpp b13171 CUDA 12.8 + cudart (explicit LD_LIBRARY_PATH)
 - Downloads selected Qwen4-35B-A3B GGUF + optional mmproj + optional external MTP draft head
 - Launches llama-server on port 8081 with Engram mmap CPU offload, MTP speculative decoding (with draft KV quant, silent-failure verification & OOM fallback), non-vision prefix cache reuse, optional dynamic MoE expert cache (-cmoe/--moe-cache-mib), configurable -np slots, --jinja, and per-session --api-key
 - Optionally launches zero-signup cloudflared quick tunnel for low-latency SSE streaming
@@ -126,9 +126,10 @@ def _assemble_llama_cmd(
     help_text="",
     lora_path="",
     lora_scale=1.0,
-    spec_draft_p_min=0.2,
+    spec_draft_p_min=None,
     model_family="",
     builtin_mtp=False,
+    ple_file="",
 ):
     fam = str(model_family or ("qwen4" if is_qwen4 else "generic")).strip().lower()
     is_q4 = bool(is_qwen4 or fam == "qwen4")
@@ -139,6 +140,8 @@ def _assemble_llama_cmd(
         "--load-mode", "mmap",
         "--fit", "off",
     ]
+    if ple_file and ((not help_text) or ("--ple" in help_text)):
+        c.extend(["--ple", ple_file])
     if is_q4 and ((not help_text) or ("--lazy-mode" in help_text)):
         c.extend(["--lazy-mode", "on"])
     if (not help_text) or ("--no-warmup" in help_text):
@@ -206,7 +209,15 @@ def _assemble_llama_cmd(
     mtp_capable = bool(is_q4 or builtin_mtp or external_mtp_path)
     if use_mtp and mtp_capable and int(mtp_draft_max or 0) > 0 and ((not help_text) or ("--spec-type" in help_text)):
         c.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", str(int(mtp_draft_max))])
-        eff_p_min = max(0.0, min(float(spec_draft_p_min if spec_draft_p_min is not None else 0.2), 0.95))
+        default_p_min = 0.2
+        raw_p_min = default_p_min if (spec_draft_p_min is None or str(spec_draft_p_min).strip() == "") else spec_draft_p_min
+        try:
+            parsed_p_min = float(raw_p_min)
+            if parsed_p_min != parsed_p_min:
+                parsed_p_min = default_p_min
+        except (TypeError, ValueError):
+            parsed_p_min = default_p_min
+        eff_p_min = round(max(0.0, min(parsed_p_min, 0.95)), 2)
         if eff_p_min > 0.0 and ((not help_text) or ("--spec-draft-p-min" in help_text)):
             c.extend(["--spec-draft-p-min", f"{eff_p_min:.2f}"])
         if (not help_text) or ("--cache-type-k-draft" in help_text):
@@ -273,7 +284,7 @@ def write_status(stage, message, **extra):
         "deploy_id": str(CFG.get("deploy_id") or ""),
         "updated_at": time.time(),
         "pid": os.getpid(),
-        "llama_tag": str(CFG.get("llama_tag") or "b13098"),
+        "llama_tag": str(CFG.get("llama_tag") or "b13171"),
         "quant": CFG.get("quant", "UD-IQ2_XXS"),
         "ctx_size": int(CFG.get("ctx_size", 8192)),
         "enable_vision": bool(CFG.get("enable_vision", False)),
@@ -593,15 +604,255 @@ def _select_strata_native_build(vram_total_mb, quant):
     return "Compact"
 
 
+def _resolve_strata_native_spec(vram_total_mb, quant, model_repo="", qwen4_variant="", strata_pack_tier="auto"):
+    """Resolve exact HuggingFace repo, .strata pack file, and MTP sidecar for native Strata launch."""
+    tier = _select_strata_native_build(vram_total_mb, quant)
+    repo_low = str(model_repo or "").strip().lower()
+    var_low = str(qwen4_variant or "").strip().lower()
+    is_unbound = (var_low == "unbound") or ("unbound" in repo_low and "nokeepai/" in repo_low)
+    if is_unbound:
+        return {
+            "repo_id": "nokeepai/Qwen4-35B-A3B-Unbound-Strata",
+            "tier": tier,
+            "pack_label": f"Unbound {tier}",
+            "remote_pack_file": f"Qwen4-35B-A3B-Unbound-{tier}.strata",
+            "remote_mtp_file": "Qwen4-35B-A3B-Unbound-MTP.strata",
+            "is_unbound": True,
+        }
+    req_tier = str(strata_pack_tier or "auto").strip().lower()
+    vram = int(vram_total_mb or 0)
+    use_v3 = (req_tier == "v3") or (req_tier == "auto" and vram >= 22000)
+    if use_v3 and tier in {"Compact", "Balanced"}:
+        pack_file = f"Qwen4-35B-A3B-{tier}-v3.strata"
+        pack_label = f"{tier}-v3"
+    else:
+        pack_file = f"Qwen4-35B-A3B-{tier}.strata"
+        pack_label = tier
+    return {
+        "repo_id": "strata-engine/Qwen4-35B-A3B-Strata",
+        "tier": tier,
+        "pack_label": pack_label,
+        "remote_pack_file": pack_file,
+        "remote_mtp_file": "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata",
+        "is_unbound": False,
+    }
+
+
+def _find_strata_q4_lite_exe(strata_home):
+    """Locate installed strata-q4-lite binary under strata_home."""
+    for root_d, _, fnames in os.walk(strata_home):
+        for fn in fnames:
+            if fn == "strata-q4-lite":
+                cand = os.path.join(root_d, fn)
+                if os.path.isfile(cand):
+                    return cand
+    return ""
+
+
+def _resolve_strata_q4_lite_asset_url(cuda_mode="cuda13"):
+    """Resolve latest Linux x86_64 CUDA strata-q4-lite tarball URL from GitHub Releases (with v0.2.29 fallback)."""
+    cm = "cuda12" if str(cuda_mode or "").strip().lower() == "cuda12" else "cuda13"
+    suffix = f"-linux-x86_64-cuda-{cm}.tar.gz"
+    fallback = f"https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77{suffix}"
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/Niko1221/Strata/releases/latest",
+            headers={"User-Agent": "colab-qwen4-studio"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            rel = json.loads(resp.read().decode("utf-8", errors="replace"))
+        for asset in (rel.get("assets") or []):
+            name = str(asset.get("name") or "")
+            url = str(asset.get("browser_download_url") or "")
+            if name.startswith("strata-q4-lite-") and name.endswith(suffix) and url:
+                return url, name
+    except Exception:
+        pass
+    return fallback, os.path.basename(fallback)
+
+
+def _download_strata_q4_lite_engine(strata_home, cuda_mode="cuda13"):
+    """Directly download & extract strata-q4-lite engine binary from GitHub Releases for custom .strata packs."""
+    existing = _find_strata_q4_lite_exe(strata_home)
+    if existing:
+        return existing
+    url, fname = _resolve_strata_q4_lite_asset_url(cuda_mode)
+    eng_dir = os.path.join(strata_home, "engines", "q4-lite")
+    os.makedirs(eng_dir, exist_ok=True)
+    tgz_path = os.path.join(eng_dir, fname)
+    write_status(
+        "downloading_engine",
+        f"正在直接拉取 Strata 推理引擎 {fname}（跳过官方包哈希校验）...",
+        engine="strata",
+        progress={"phase": "downloading_engine", "phase_label": "下载 Strata 引擎", "percent": 30.0, "overall_percent": 62.0},
+    )
+    subprocess.run(
+        ["curl", "-fSL", "--retry", "3", "--connect-timeout", "15", "--max-time", "300", "-o", tgz_path, url],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=320,
+        check=True,
+    )
+    subprocess.run(
+        ["tar", "-xzf", tgz_path, "-C", eng_dir],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=180,
+        check=True,
+    )
+    try:
+        os.remove(tgz_path)
+    except OSError:
+        pass
+    exe_path = _find_strata_q4_lite_exe(strata_home)
+    if exe_path:
+        try:
+            os.chmod(exe_path, 0o755)
+        except OSError:
+            pass
+    return exe_path
+
+
+def _prepare_strata_converted_tokenizer(bundled_py, setup_py, raw_tok_dir, out_parent):
+    """Convert raw HF tokenizer files into Strata's serve format (vocab.json + merges.txt + token_type.json) via Strata's own strata_tokenizer.extract_hf."""
+    out_tok = os.path.join(out_parent, "tokenizer")
+    if os.path.isfile(os.path.join(out_tok, "vocab.json")):
+        return out_tok
+    os.makedirs(out_parent, exist_ok=True)
+    strata_root = os.path.dirname(os.path.abspath(setup_py))
+    tools_dir = os.path.join(strata_root, "tools")
+    conv_code = (
+        "import sys; from pathlib import Path; "
+        f"sys.path.insert(0, {tools_dir!r}); sys.path.insert(0, {strata_root!r}); "
+        "import strata_tokenizer; "
+        f"strata_tokenizer.extract_hf(Path({raw_tok_dir!r}), Path({out_parent!r}), pre='qwen35')"
+    )
+    subprocess.run(
+        [bundled_py, "-c", conv_code],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=120,
+        check=True,
+    )
+    return out_tok if os.path.isfile(os.path.join(out_tok, "vocab.json")) else raw_tok_dir
+
+
+def _build_custom_strata_run_config(
+    *,
+    strata_home,
+    exe_path,
+    pack_path,
+    ple_path,
+    mtp_path,
+    vision_path,
+    tokenizer_dir,
+    model_alias,
+    ctx_size,
+    kv_cache_type,
+    strata_mtp_spec=2,
+    api_key="",
+    cwd="",
+    port=8081,
+    strata_build="Compact",
+):
+    """Build a direct Strata run_config.json for third-party/v3 .strata packs, matching setup.py:13328."""
+    os.makedirs(strata_home, exist_ok=True)
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(model_alias or "qwen4-custom")).strip("-").lower()[:40] or "qwen4-custom"
+    cfg_path = os.path.join(strata_home, f"strata-qwen4-35b-a3b-custom-{slug}.json")
+    tier_low = str(strata_build or "Compact").strip().lower()
+    if tier_low not in {"compact", "balanced", "ultra"}:
+        tier_low = "compact"
+    canonical_model_name = f"qwen4-35b-a3b-{tier_low}"
+    args = [
+        "--model", str(pack_path),
+        "--ple-gguf", str(ple_path),
+        "--max-ctx", str(int(ctx_size)),
+    ]
+    kv_low = str(kv_cache_type or "").strip().lower()
+    if kv_low in {"q8_0", "int8", "f16", "fp16"}:
+        args.extend(["--kv", "int8" if kv_low in {"q8_0", "int8"} else "fp16"])
+    if vision_path and os.path.isfile(vision_path):
+        args.extend(["--vision", str(vision_path)])
+    exe_dir = os.path.dirname(str(exe_path))
+    alias_clean = str(model_alias or "").strip()
+    aliases = [alias_clean] if (alias_clean and alias_clean != canonical_model_name) else []
+    cfg = {
+        "family": "qwen4-35b-a3b",
+        "exe": str(exe_path),
+        "arch": "qwen4exp_q4_lite",
+        "model": str(pack_path),
+        "model_name": canonical_model_name,
+        "aliases": aliases,
+        "tokenizer": str(tokenizer_dir),
+        "cwd": str(cwd or exe_dir),
+        "lib_dirs": [exe_dir] if exe_dir else [],
+        "port": int(port or 8081),
+        "qwen4_mtp": str(mtp_path or ""),
+        "drafting": "mtp" if mtp_path else "off",
+        "mtp": bool(mtp_path),
+        "qwen4_mtp_mode": "on" if mtp_path else "off",
+        "qwen4_mtp_spec": max(2, min(int(strata_mtp_spec or 2), 5)) if mtp_path else 0,
+        "args": args,
+    }
+    if api_key:
+        cfg["api_key"] = str(api_key)
+    tmp_p = cfg_path + ".tmp"
+    with open(tmp_p, "w", encoding="utf-8") as wf:
+        json.dump(cfg, wf, ensure_ascii=False, indent=2)
+    os.replace(tmp_p, cfg_path)
+    return cfg_path, cfg
+
+
+def _find_external_ple_file(repo_model_dir, model_file):
+    if not repo_model_dir or not os.path.isdir(repo_model_dir):
+        return ""
+    if model_file:
+        base1 = os.path.basename(model_file)
+        idx_tag = base1.lower().find("-00001-of-")
+        if idx_tag > 0:
+            prefix = base1[:idx_tag]
+            dir1 = os.path.dirname(model_file)
+            try:
+                for fn in os.listdir(dir1):
+                    if fn != base1 and fn.startswith(prefix) and re.search(r"-\d{5}-of-\d{5}\.gguf$", fn, re.I):
+                        return ""
+            except OSError:
+                pass
+    cands = []
+    for root_d, _, fnames in os.walk(repo_model_dir):
+        rel_dir = os.path.relpath(root_d, repo_model_dir).replace("\\", "/").lower()
+        in_ngram_dir = rel_dir in {"ngram", "engram"} or rel_dir.startswith("ngram/") or rel_dir.startswith("engram/")
+        for fn in fnames:
+            low = fn.lower()
+            if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith("mtp-"):
+                continue
+            if in_ngram_dir or "ngram" in low or "engram" in low:
+                fp = os.path.join(root_d, fn)
+                if os.path.abspath(fp) != os.path.abspath(model_file or ""):
+                    cands.append(fp)
+    if not cands:
+        return ""
+    cands.sort(
+        key=lambda p: (
+            0 if "q8_0" in os.path.basename(p).lower() else (1 if ("iq4" in os.path.basename(p).lower() or "q4" in os.path.basename(p).lower()) else (2 if "bf16" in os.path.basename(p).lower() else 3)),
+            p,
+        )
+    )
+    return cands[0]
+
+
 def _resolve_gguf_shards(repo_model_dir, quant):
     all_ggufs = []
     for root_d, _, fnames in os.walk(repo_model_dir):
         rel_dir = os.path.relpath(root_d, repo_model_dir).replace("\\", "/").lower()
-        if rel_dir == "mtp" or rel_dir.startswith("mtp/") or "/mtp/" in f"/{rel_dir}/":
+        if rel_dir in {"mtp", "ngram", "engram"} or rel_dir.startswith("mtp/") or "/mtp/" in f"/{rel_dir}/" or rel_dir.startswith("ngram/") or rel_dir.startswith("engram/"):
             continue
         for fn in fnames:
             low = fn.lower()
-            if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith("mtp-"):
+            if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith("mtp-") or "ngram" in low or "engram" in low:
                 continue
             all_ggufs.append(os.path.join(root_d, fn))
     all_ggufs.sort()
@@ -645,9 +896,14 @@ def _resolve_gguf_shards(repo_model_dir, quant):
             and (not prefix or os.path.basename(p).startswith(prefix))
             and re.search(r"-\d{5}-of-\d{5}\.gguf$", os.path.basename(p), re.I)
         )
-        s2 = siblings[-1] if len(siblings) >= 2 else s1
+        if len(siblings) >= 2:
+            s2 = siblings[-1]
+        else:
+            ext_ple = _find_external_ple_file(repo_model_dir, s1)
+            s2 = ext_ple or s1
         return s1, s2
-    return pool[0], pool[0]
+    ext_ple = _find_external_ple_file(repo_model_dir, pool[0])
+    return pool[0], (ext_ple or pool[0])
 
 
 def _build_strata_setup_cmd(
@@ -725,11 +981,13 @@ def _strip_strata_flags(tokens):
     return cleaned
 
 
-def _detect_strata_active_drafter(log_paths, requested_drafting="dflash2", requested_spec=4):
+def _detect_strata_active_drafter(log_paths, requested_drafting="off", requested_spec=4):
     """Parse Strata server/engine logs to report the real active drafter (dflash2 / mtp / off) & window."""
-    req = str(requested_drafting or "dflash2").strip().lower()
+    req = str(requested_drafting or "off").strip().lower()
     if req not in {"dflash2", "mtp", "off"}:
-        req = "dflash2"
+        req = "off"
+    if req == "off":
+        return "off", 0
     try:
         spec_k = max(2, min(int(requested_spec or 4), 5))
     except (TypeError, ValueError):
@@ -746,12 +1004,10 @@ def _detect_strata_active_drafter(log_paths, requested_drafting="dflash2", reque
     if "--draft dflash2" in low or "drafting: dflash2" in low:
         m = re.search(r"--draft\s+dflash2[^\n]*?--spec\s+(\d+)", low)
         return "dflash2", (int(m.group(1)) if m else 5)
-    m_mtp = re.search(r"--mtp\s+\S+([^\n]*)", low)
+    m_mtp = re.search(r"--mtp\s+(?!off\b|none\b|false\b|0\b)\S+([^\n]*)", low)
     if m_mtp:
         m_sp = re.search(r"--spec\s+(\d+)", m_mtp.group(1) or "")
         return "mtp", (int(m_sp.group(1)) if m_sp else 2)
-    if req == "off":
-        return "off", 0
     if "without drafting" in low or "starts without it" in low:
         return "off", 0
     return (req, 5 if req == "dflash2" else spec_k)
@@ -764,7 +1020,7 @@ def _locate_and_patch_strata_run_config(
     prefer_substr="",
     n_parallel=1,
     strata_ple_mode="mmap",
-    strata_drafting="mtp",
+    strata_drafting="off",
     strata_mtp_spec=2,
 ):
     if not os.path.isdir(strata_home):
@@ -820,9 +1076,9 @@ def _locate_and_patch_strata_run_config(
         ple_mode = str(strata_ple_mode or "mmap").strip().lower()
         if ple_mode not in {"mmap", "ram", "auto"}:
             ple_mode = "mmap"
-        draft_mode = str(strata_drafting or "dflash2").strip().lower()
+        draft_mode = str(strata_drafting or "off").strip().lower()
         if draft_mode not in {"dflash2", "mtp", "off"}:
-            draft_mode = "dflash2"
+            draft_mode = "off"
         try:
             spec_val = max(2, min(int(strata_mtp_spec or 4), 5))
         except (TypeError, ValueError):
@@ -972,6 +1228,8 @@ def _run_strata_pro_beta(
     enable_vision=False,
     mtp_draft_max=3,
     strata_format="auto",
+    qwen4_variant="",
+    strata_pack_tier="auto",
     fallback_note_out=None,
 ):
     strata_home = os.path.join(WORK_DIR, "strata_home")
@@ -979,9 +1237,13 @@ def _run_strata_pro_beta(
     strata_setup_log = os.path.join(WORK_DIR, "strata_setup.log")
     eff_format = str(strata_format or "auto").strip().lower()
     if eff_format not in {"native_strata", "gguf"}:
+        repo_low_eff = str(model_repo or "").strip().lower()
         eff_format = (
             "native_strata"
-            if str(model_repo or "").strip().lower() == "unsloth/qwen4-35b-a3b-gguf"
+            if (
+                str(qwen4_variant or "").strip().lower() in {"official", "unbound"}
+                or repo_low_eff in {"unsloth/qwen4-35b-a3b-gguf", "nokeepai/qwen4-35b-a3b-unbound-gguf"}
+            )
             else "gguf"
         )
 
@@ -1080,9 +1342,9 @@ def _run_strata_pro_beta(
             env["STRATA_Q4_PLE_IO"] = "mmap"
         else:
             env.pop("STRATA_Q4_PLE_IO", None)
-        strata_drafting = str(CFG.get("strata_drafting") or "mtp").strip().lower()
+        strata_drafting = str(CFG.get("strata_drafting") or "off").strip().lower()
         if strata_drafting not in {"dflash2", "mtp", "off"}:
-            strata_drafting = "mtp"
+            strata_drafting = "off"
         try:
             strata_mtp_spec = max(2, min(int(CFG.get("strata_mtp_spec") or 2), 5))
         except (TypeError, ValueError):
@@ -1096,40 +1358,75 @@ def _run_strata_pro_beta(
         strata_build = ""
 
         if eff_format == "native_strata":
-            strata_build = _select_strata_native_build(stats.get("vram_total_mb"), quant)
+            native_spec = _resolve_strata_native_spec(
+                stats.get("vram_total_mb"),
+                quant,
+                model_repo=model_repo,
+                qwen4_variant=qwen4_variant,
+                strata_pack_tier=strata_pack_tier,
+            )
+            strata_build = native_spec["tier"]
+            pack_label = native_spec["pack_label"]
+            remote_pack_file = native_spec["remote_pack_file"]
+            remote_mtp_file = native_spec["remote_mtp_file"]
             native_dir = os.path.join(strata_data, "models", "qwen4-35b-a3b")
             os.makedirs(native_dir, exist_ok=True)
+            canonical_pack = os.path.join(native_dir, f"Qwen4-35B-A3B-{strata_build}.strata")
+            canonical_backup = canonical_pack + ".v2.orig"
+            if os.path.islink(canonical_pack):
+                try:
+                    os.unlink(canonical_pack)
+                except OSError:
+                    pass
+            if remote_pack_file != os.path.basename(canonical_pack):
+                if os.path.isfile(canonical_pack) and not os.path.exists(canonical_backup):
+                    try:
+                        os.replace(canonical_pack, canonical_backup)
+                    except OSError:
+                        pass
+            elif os.path.isfile(canonical_backup) and not os.path.exists(canonical_pack):
+                try:
+                    os.replace(canonical_backup, canonical_pack)
+                except OSError:
+                    pass
+
             native_patterns = [
-                f"Qwen4-35B-A3B-{strata_build}.strata",
+                remote_pack_file,
                 "Qwen4-35B-A3B-PLE-Q4.gguf",
                 "tokenizer/*",
             ]
             if strata_drafting != "off":
-                native_patterns.append("Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata")
+                native_patterns.append(remote_mtp_file)
             if enable_vision:
                 native_patterns.append("Qwen4-35B-A3B-Vision.strata")
 
             write_status(
                 "downloading_model",
-                f"正在拉取 Strata 官方原生权重 Qwen4-35B-A3B-{strata_build}.strata + PLE-Q4（免转换 · 对 12.7GB 内存友好）...",
+                f"正在拉取 Strata 原生权重 {remote_pack_file} + PLE-Q4（免转换 · 对 12.7GB 内存友好）...",
                 engine="strata",
-                progress={"phase": "downloading_model", "phase_label": f"下载原生 .strata ({strata_build})", "percent": 2.0, "overall_percent": 16.0},
+                progress={"phase": "downloading_model", "phase_label": f"下载原生 .strata ({pack_label})", "percent": 2.0, "overall_percent": 16.0},
             )
             _snapshot_download_with_progress(
-                repo_id="strata-engine/Qwen4-35B-A3B-Strata",
+                repo_id=native_spec["repo_id"],
                 allow_patterns=native_patterns,
                 local_dir=native_dir,
-                label=f"Qwen4-35B-A3B-{strata_build}.strata + PLE-Q4",
+                label=f"{remote_pack_file} + PLE-Q4",
                 overall_start=16.0,
                 overall_end=58.0,
             )
-            mtp_remote_fp = os.path.join(native_dir, "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata")
-            mtp_local_fp = os.path.join(native_dir, "Qwen4-35B-A3B-MTP.strata")
-            if os.path.isfile(mtp_remote_fp) and not os.path.isfile(mtp_local_fp):
-                try:
-                    os.replace(mtp_remote_fp, mtp_local_fp)
-                except OSError:
-                    shutil.copy2(mtp_remote_fp, mtp_local_fp)
+            target_pack_fp = os.path.join(native_dir, remote_pack_file)
+            mtp_remote_fp = os.path.join(native_dir, remote_mtp_file)
+            ple_fp = os.path.join(native_dir, "Qwen4-35B-A3B-PLE-Q4.gguf")
+            vision_fp = os.path.join(native_dir, "Qwen4-35B-A3B-Vision.strata") if enable_vision else ""
+            tokenizer_dir = os.path.join(native_dir, "tokenizer")
+            is_custom_strata_pack = (remote_pack_file != os.path.basename(canonical_pack))
+            if not is_custom_strata_pack:
+                mtp_local_fp = os.path.join(native_dir, "Qwen4-35B-A3B-MTP.strata")
+                if os.path.isfile(mtp_remote_fp) and not os.path.isfile(mtp_local_fp):
+                    try:
+                        os.replace(mtp_remote_fp, mtp_local_fp)
+                    except OSError:
+                        shutil.copy2(mtp_remote_fp, mtp_local_fp)
             model_build = strata_build
             prefer_substr = strata_build.lower()
         else:
@@ -1170,89 +1467,132 @@ def _run_strata_pro_beta(
             custom_label = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(model_alias or "qwen4-custom")).strip("-").lower()[:40] or "qwen4-custom"
             prefer_substr = "custom-"
 
-        setup_cmd = _build_strata_setup_cmd(
-            bundled_py=bundled_py,
-            setup_py=setup_py,
-            strata_format=eff_format,
-            model_build=model_build,
-            shard1=shard1,
-            shard2=shard2,
-            custom_label=custom_label,
-            ctx_size=ctx_size,
-            kv_cache_type=kv_cache_type,
-            enable_vision=enable_vision,
-            mtp_draft_max=mtp_draft_max,
-            port=port,
-            api_key=api_key,
-            strata_data=strata_data,
-            cuda_mode=cuda_mode,
-        )
-
-        prep_desc = (
-            f"正在装配 Strata 原生引擎与配置（{strata_build} · {cuda_mode.upper()} · 拉取签名 CUDA 引擎）..."
-            if eff_format == "native_strata"
-            else f"正在执行 Strata GGUF 装配（拉取签名 CUDA 引擎 + 切分 40 层主干 + 构建专家包 + 提取内置 MTP · 约 1~3 分钟）..."
-        )
-        write_status(
-            "downloading_engine",
-            prep_desc,
-            engine="strata",
-            progress={"phase": "downloading_engine", "phase_label": "装配 Strata 引擎与权重", "percent": 15.0, "overall_percent": 60.0},
-        )
-        with open(strata_setup_log, "w", encoding="utf-8") as sfp:
-            setup_proc = subprocess.Popen(
-                setup_cmd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=sfp,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
+        custom_direct_cfg_path = ""
+        if eff_format == "native_strata" and locals().get("is_custom_strata_pack"):
+            exe_path = _find_strata_q4_lite_exe(strata_home)
+            if not exe_path:
+                try:
+                    exe_path = _download_strata_q4_lite_engine(strata_home, cuda_mode=cuda_mode)
+                except Exception as dl_exc:
+                    return _fallback(f"直下 strata-q4-lite 引擎失败: {dl_exc}", cleanup=False)
+            if not exe_path:
+                return _fallback(f"未找到 strata-q4-lite 引擎二进制以直启 {remote_pack_file}", cleanup=False)
+            exe_dir = os.path.dirname(exe_path)
+            if exe_dir:
+                prev_ld = env.get("LD_LIBRARY_PATH") or ""
+                env["LD_LIBRARY_PATH"] = f"{exe_dir}:{prev_ld}" if prev_ld else exe_dir
+            converted_tok_dir = tokenizer_dir
+            try:
+                converted_tok_dir = _prepare_strata_converted_tokenizer(
+                    bundled_py=bundled_py,
+                    setup_py=setup_py,
+                    raw_tok_dir=tokenizer_dir,
+                    out_parent=os.path.join(native_dir, "strata_tok_out"),
+                )
+            except Exception as tok_exc:
+                return _fallback(f"转换 Strata Qwen4 词表失败: {tok_exc}", cleanup=False)
+            custom_direct_cfg_path, _ = _build_custom_strata_run_config(
+                strata_home=strata_home,
+                exe_path=exe_path,
+                pack_path=target_pack_fp,
+                ple_path=ple_fp,
+                mtp_path=(mtp_remote_fp if (strata_drafting != "off" and os.path.isfile(mtp_remote_fp)) else ""),
+                vision_path=vision_fp,
+                tokenizer_dir=converted_tok_dir,
+                model_alias=model_alias,
+                ctx_size=ctx_size,
+                kv_cache_type=kv_cache_type,
+                strata_mtp_spec=strata_mtp_spec,
+                api_key=api_key,
+                cwd=os.path.dirname(os.path.abspath(setup_py)),
+                port=port,
+                strata_build=strata_build,
+            )
+            prefer_substr = os.path.basename(custom_direct_cfg_path).lower()
+        else:
+            setup_cmd = _build_strata_setup_cmd(
+                bundled_py=bundled_py,
+                setup_py=setup_py,
+                strata_format=eff_format,
+                model_build=model_build,
+                shard1=shard1,
+                shard2=shard2,
+                custom_label=custom_label,
+                ctx_size=ctx_size,
+                kv_cache_type=kv_cache_type,
+                enable_vision=enable_vision,
+                mtp_draft_max=(0 if strata_drafting == "off" else mtp_draft_max),
+                port=port,
+                api_key=api_key,
+                strata_data=strata_data,
+                cuda_mode=cuda_mode,
             )
 
-        t_setup0 = time.monotonic()
-        last_setup_push = 0.0
-        setup_rc = None
-        while time.monotonic() - t_setup0 < 900.0:
-            setup_rc = setup_proc.poll()
-            if setup_rc is not None:
-                break
-            now_m = time.monotonic()
-            if now_m - last_setup_push >= 5.0:
-                last_setup_push = now_m
-                el_s = int(now_m - t_setup0)
-                tail_ln = ""
+            prep_desc = (
+                f"正在装配 Strata 原生引擎与配置（{strata_build} · {cuda_mode.upper()} · 拉取签名 CUDA 引擎）..."
+                if eff_format == "native_strata"
+                else f"正在执行 Strata GGUF 装配（拉取签名 CUDA 引擎 + 切分 40 层主干 + 构建专家包 + 提取内置 MTP · 约 1~3 分钟）..."
+            )
+            write_status(
+                "downloading_engine",
+                prep_desc,
+                engine="strata",
+                progress={"phase": "downloading_engine", "phase_label": "装配 Strata 引擎与权重", "percent": 15.0, "overall_percent": 60.0},
+            )
+            with open(strata_setup_log, "w", encoding="utf-8") as sfp:
+                setup_proc = subprocess.Popen(
+                    setup_cmd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=sfp,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+
+            t_setup0 = time.monotonic()
+            last_setup_push = 0.0
+            setup_rc = None
+            while time.monotonic() - t_setup0 < 900.0:
+                setup_rc = setup_proc.poll()
+                if setup_rc is not None:
+                    break
+                now_m = time.monotonic()
+                if now_m - last_setup_push >= 5.0:
+                    last_setup_push = now_m
+                    el_s = int(now_m - t_setup0)
+                    tail_ln = ""
+                    try:
+                        with open(strata_setup_log, "r", encoding="utf-8", errors="replace") as rf:
+                            lines = [ln.strip() for ln in rf.read()[-2000:].splitlines() if ln.strip()]
+                            if lines:
+                                tail_ln = lines[-1][:140]
+                    except Exception:
+                        pass
+                    hint = f" · {tail_ln}" if tail_ln else ""
+                    ov_pct = min(74.0, 60.0 + (el_s / 180.0) * 14.0)
+                    write_status(
+                        "downloading_engine",
+                        f"Strata 引擎装配中（{strata_build} · 已耗时 {_format_eta(el_s)}）{hint}",
+                        engine="strata",
+                        progress={"phase": "downloading_engine", "phase_label": "装配 Strata 引擎", "percent": round(min(95.0, 15.0 + el_s * 0.5), 1), "overall_percent": round(ov_pct, 1)},
+                    )
+                time.sleep(1.0)
+
+            if setup_rc is None:
                 try:
-                    with open(strata_setup_log, "r", encoding="utf-8", errors="replace") as rf:
-                        lines = [ln.strip() for ln in rf.read()[-2000:].splitlines() if ln.strip()]
-                        if lines:
-                            tail_ln = lines[-1][:140]
+                    setup_proc.terminate()
                 except Exception:
                     pass
-                hint = f" · {tail_ln}" if tail_ln else ""
-                ov_pct = min(74.0, 60.0 + (el_s / 180.0) * 14.0)
-                write_status(
-                    "downloading_engine",
-                    f"Strata 引擎装配中（{strata_build} · 已耗时 {_format_eta(el_s)}）{hint}",
-                    engine="strata",
-                    progress={"phase": "downloading_engine", "phase_label": "装配 Strata 引擎", "percent": round(min(95.0, 15.0 + el_s * 0.5), 1), "overall_percent": round(ov_pct, 1)},
-                )
-            time.sleep(1.0)
-
-        if setup_rc is None:
-            try:
-                setup_proc.terminate()
-            except Exception:
-                pass
-            return _fallback("Strata setup.py 装配超时 (>900s)", cleanup=True)
-        if setup_rc != 0:
-            tail = ""
-            try:
-                with open(strata_setup_log, "r", encoding="utf-8", errors="replace") as rf:
-                    lines = [ln.strip() for ln in rf.read()[-1500:].splitlines() if ln.strip()]
-                    tail = " | ".join(lines[-3:])[-400:]
-            except Exception:
-                pass
-            return _fallback(f"Strata setup.py 装配退出 (code={setup_rc}): {tail or '请检查 strata_setup.log'}", cleanup=True)
+                return _fallback("Strata setup.py 装配超时 (>900s)", cleanup=True)
+            if setup_rc != 0:
+                tail = ""
+                try:
+                    with open(strata_setup_log, "r", encoding="utf-8", errors="replace") as rf:
+                        lines = [ln.strip() for ln in rf.read()[-1500:].splitlines() if ln.strip()]
+                        tail = " | ".join(lines[-3:])[-400:]
+                except Exception:
+                    pass
+                return _fallback(f"Strata setup.py 装配退出 (code={setup_rc}): {tail or '请检查 strata_setup.log'}", cleanup=True)
 
         try:
             strata_np = max(1, min(int(CFG.get("n_parallel") or 1), 4))
@@ -1426,6 +1766,42 @@ def _run_strata_pro_beta(
                 pass
             return _fallback("Strata 服务在 480s 内未就绪", cleanup=True)
 
+        # 1-token warmup to pre-fault PLE mmap pages & allocate CUDA workspace before first real request
+        write_status(
+            "warming_up",
+            "Strata 引擎已载入，正在执行 1-token 内存热身（预热 PLE 映射与显存缓冲）...",
+            engine="strata",
+            strata_mode=eff_format,
+            strata_build=strata_build,
+            strata_drafting=eff_drafting,
+            strata_mtp_spec=eff_mtp_spec,
+            llama_pid=strata_proc.pid,
+            strata_pid=strata_proc.pid,
+            ctx_size=ctx_size,
+            cache_reuse_active=0,
+            n_parallel=strata_np,
+            progress={"phase": "warming_up", "phase_label": "Strata 内存热身", "percent": 50.0, "overall_percent": 96.0},
+        )
+        try:
+            s_warm_body = json.dumps({
+                "model": model_alias,
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1,
+                "temperature": 0.0,
+            }).encode("utf-8")
+            s_warm_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                data=s_warm_body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            if api_key:
+                s_warm_req.add_header("Authorization", f"Bearer {api_key}")
+            with urllib.request.urlopen(s_warm_req, timeout=90) as _sw_resp:
+                _sw_resp.read(256)
+        except Exception:
+            pass
+
         tunnel_url = ""
         tunnel_pid = None
         tunnel_warn = ""
@@ -1488,6 +1864,7 @@ def _run_strata_pro_beta(
             mtp_enabled=has_drafter,
             mtp_mode=active_mtp_mode,
             mtp_draft_max=(active_spec if has_drafter else 0),
+            cache_reuse_active=0,
             n_parallel=strata_np,
             progress={"phase": "ready", "phase_label": "服务就绪", "percent": 100.0, "overall_percent": 100.0},
         )
@@ -1506,7 +1883,7 @@ def main():
             write_status("failed", "未检测到 NVIDIA GPU，请勿在纯 CPU/TPU 节点部署大模型推理服务。", error="NO_GPU")
             return 1
 
-        llama_tag = str(CFG.get("llama_tag") or "b13098")
+        llama_tag = str(CFG.get("llama_tag") or "b13171")
         model_repo = str(CFG.get("model_repo") or "unsloth/Qwen4-35B-A3B-GGUF")
         quant = str(CFG.get("quant") or "UD-IQ2_XXS")
         download_patterns = CFG.get("download_patterns")
@@ -1567,6 +1944,8 @@ def main():
                 enable_vision=enable_vision,
                 mtp_draft_max=mtp_draft_max,
                 strata_format=str(CFG.get("strata_format") or "auto"),
+                qwen4_variant=str(CFG.get("qwen4_variant") or ""),
+                strata_pack_tier=str(CFG.get("strata_pack_tier") or "auto"),
                 fallback_note_out=strata_fallback_notes,
             )
             if strata_rc is not None:
@@ -1776,11 +2155,11 @@ def main():
         all_ggufs = []
         for root_d, _, fnames in os.walk(repo_model_dir):
             rel_dir = os.path.relpath(root_d, repo_model_dir).replace("\\", "/").lower()
-            if rel_dir == "mtp" or rel_dir.startswith("mtp/") or "/mtp/" in f"/{rel_dir}/":
+            if rel_dir in {"mtp", "ngram", "engram"} or rel_dir.startswith("mtp/") or "/mtp/" in f"/{rel_dir}/" or rel_dir.startswith("ngram/") or rel_dir.startswith("engram/"):
                 continue
             for fn in fnames:
                 low = fn.lower()
-                if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith("mtp-"):
+                if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith("mtp-") or "ngram" in low or "engram" in low:
                     continue
                 all_ggufs.append(os.path.join(root_d, fn))
         all_ggufs.sort()
@@ -1842,6 +2221,19 @@ def main():
         except Exception:
             help_text = ""
 
+        ple_file = _find_external_ple_file(repo_model_dir, model_file) if is_qwen4 else ""
+        if ple_file and help_text and ("--ple" not in help_text):
+            base1 = os.path.basename(model_file)
+            idx_tag = base1.lower().find("-00001-of-")
+            if idx_tag > 0:
+                link_s2 = os.path.join(os.path.dirname(model_file), base1[:idx_tag] + "-00002-of-00002.gguf")
+                if not os.path.exists(link_s2):
+                    try:
+                        os.symlink(ple_file, link_s2)
+                    except OSError:
+                        pass
+                ple_file = ""
+
         def _build_llama_cmd(use_mtp: bool, ubatch: int = 1024, eff_ctx: int = 0, use_ext_mtp: bool = True, eff_moe_mib: int = 0, eff_np: int = 1):
             use_ctx = int(eff_ctx or ctx_size)
             return _assemble_llama_cmd(
@@ -1870,6 +2262,7 @@ def main():
                 help_text=help_text,
                 lora_path=lora_path,
                 lora_scale=lora_scale,
+                ple_file=ple_file,
             )
 
         def _read_llama_log_tail(max_chars: int = 8000):

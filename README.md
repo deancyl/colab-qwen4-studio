@@ -42,7 +42,7 @@
 - **Free 模式**：仅调用 Free 账号、锁定 T4 GPU、单并发 `-np 1` 与低显存量化，零费用防误扣 CCU；支持多账号阶段级自动切换。
 - **Pro 模式**：仅调用 Pro 账号、支持 L4/A100/H100 + High-RAM 与 `1~4` 并发槽位（`-np`），内置闲置自动停机止费倒计时与全路径异常释放保护。
 - **在线算力卡沿用与零静默部署进度**：重启客户端或同卡热调参时自动核验远端规格与 GPU 真活，直接沿用未释放算力卡及 `/content` 已缓存引擎与模型；全链路实时显示下载 `GB / 百分比 / MB/s / 预计剩余时间` 与总进度条，`--no-warmup` 消除双重热身节省 ~3 分钟。
-- **T4 / L4 极致提速与一键微基准**：默认 **`llama.cpp b13098`** + 内置/可选外挂 **MTP 自投机解码**（草稿 KV 自动同步量化 + 底层 `--spec-draft-p-min 0.20` 无感早停）+ 非视觉 `--cache-reuse 256` 前缀复用 + 动态 MoE 专家缓存（`-cmoe / --moe-cache-mib` 解锁 4-bit `UD-Q4_K_XL`，且自动识别 2-bit 满显存档位跳过 `-cmoe` 防掉速）+ 四大一键预设（含 **「🚀 T4 2-bit 全显存极速」**）与 **「⚡ 一键实机微基准（Benchmark 横向对比）」**。
+- **T4 / L4 极致提速与一键微基准**：默认 **`llama.cpp b13171`** + 内置/可选外挂 **MTP 自投机解码**（草稿 KV 自动同步量化 + 底层 `--spec-draft-p-min 0.20` 无感早停）+ 非视觉 `--cache-reuse 256` 前缀复用 + 动态 MoE 专家缓存（`-cmoe / --moe-cache-mib` 解锁 4-bit `UD-Q4_K_XL`，且自动识别 2-bit 满显存档位跳过 `-cmoe` 防掉速）+ 四大一键预设（含 **「🚀 T4 2-bit 全显存极速」**）与 **「⚡ 一键实机微基准（Benchmark 横向对比）」**。
 
 ### 6. OpenAI / Codex / Claude Code / Ollama 多协议统一网关（默认 `http://127.0.0.1:18795`）
 - **OpenAI & Codex 原生**：`GET /v1/models`、`POST /v1/responses`（同步 + 标准 SSE，适配 Codex CLI/Desktop，自动透传 `reasoning.effort` 思考预算）、`POST /v1/chat/completions`（含非标准工具过滤、防双 Agent 抢权护栏与量化 `<tool_call>` 畸形 JSON 修复）、`POST /v1/completions`、`POST /v1/embeddings`

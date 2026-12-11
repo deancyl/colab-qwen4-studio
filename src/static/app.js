@@ -26,6 +26,7 @@
     activeScenario: "",
     qwen4Variant: "sc117",
     qwen35Variant: "official",
+    strataPackTier: "auto",
     externalMtpPresets: [],
     loraPresets: [],
     benchmarks: [],
@@ -53,6 +54,7 @@
     "gemma4-12b-qat": "Gemma 4 12B QAT",
     "qwen3.5-35b-a3b": "Qwen3.5-35B-A3B",
     "qwen4-35b-a3b": "Qwen4-35B-A3B",
+    "qwen4-35b-a3b-unbound": "Qwen4 Unbound v1.2",
     "qwen4-35b-a3b-sc117": "Qwen4-35B-A3B (SC117 无审查)",
     "qwen4-35b-a3b-openuncensored": "Qwen4-35B-A3B (OpenUncensored)",
     "qwen4-35b-a3b-atomicchat": "Qwen4-35B-A3B (AtomicChat)",
@@ -654,8 +656,16 @@
       wrapQ4.hidden = state.activeScenario !== "qwen4_fast_uncensored";
     }
     const activeQ4Var = getSelectedQwen4Variant();
+    const istaChip = $("#chip-qwen4-var-ista-gsq");
+    if (istaChip) {
+      istaChip.hidden = !isPro;
+    }
+    if (!isPro && activeQ4Var === "ista_gsq") {
+      setSelectedQwen4Variant("unbound");
+    }
+    const effQ4Var = getSelectedQwen4Variant();
     for (const radio of $$('input[name="qwen4-variant"]')) {
-      radio.checked = radio.value === activeQ4Var;
+      radio.checked = radio.value === effQ4Var;
     }
     const wrapQ35 = $("#wrap-qwen35-variant");
     if (wrapQ35) {
@@ -668,16 +678,21 @@
     const visNote = $("#simple-vision-note");
     if (visNote) {
       if (state.activeScenario === "code_vision_pro" && !isPro) {
-        visNote.textContent = visOn ? "（UD-Q3_K_XL 12.0G + 视觉全显存）" : "（已自动升官方 QAT 4-bit 无损版 13.3G）";
+        visNote.textContent = visOn ? "（支持发图/截屏，速度稳定）" : "（纯文本模式，质量自动升至最高）";
       } else if (state.activeScenario === "long_code_doc") {
-        visNote.textContent = "（163MB 超轻视觉 · 32K 长上下文）";
+        visNote.textContent = "（支持读图与长文档）";
       } else if (state.activeScenario === "qwen_agent_cn" && !isPro) {
-        visNote.textContent = visOn
-          ? (activeQ35Var === "heretic" ? "（同源 mmproj-Q8_0 0.57G + 内置 MTP 共存）" : "（省显存量化 + 视觉与 MTP 共存）")
-          : "（纯文本满速 · 留足 DeltaNet 显存安全垫）";
+        visNote.textContent = visOn ? "（支持看图，速度略降）" : "（纯文本更流畅）";
       } else {
-        visNote.textContent = "";
+        visNote.textContent = visOn ? "（支持看图）" : "";
       }
+    }
+    const wrapTier = $("#wrap-strata-pack-tier");
+    if (wrapTier) {
+      const showTier = state.activeScenario === "qwen4_fast_uncensored"
+        && activeQ4Var === "official"
+        && (isPro ? ($("#deploy-pro-engine")?.value === "strata") : Boolean($("#qwen4-strata-toggle")?.checked));
+      wrapTier.hidden = !showTier;
     }
     updateScenarioSummaryUI();
   }
@@ -689,42 +704,76 @@
     const repoVal = ($("#deploy-model-repo")?.value || "").trim();
     const preset = state.modelPresets.find((p) => p.repo_id.toLowerCase() === repoVal.toLowerCase());
     const modelName = preset ? preset.model_alias : (repoVal || "未选择模型");
-    const quant = $("#deploy-quant")?.value || "-";
     const ctx = Number($("#deploy-ctx")?.value || 16384);
     const visOn = Boolean($("#deploy-vision")?.checked);
-    const mtpN = Number($("#deploy-mtp")?.value || 0);
-    const extMtp = ($("#deploy-mtp-external")?.value || "").trim();
-    const loraVal = ($("#deploy-lora")?.value || "").trim();
-    const tunnelOn = Boolean($("#deploy-tunnel")?.checked);
-    const kv = $("#deploy-kv-cache")?.value || "q4_0";
-    const gpu = isPro ? ($("#deploy-gpu")?.value || "L4") : "Free T4 16GB";
-    const q4Hint = state.activeScenario === "qwen4_fast_uncensored" && state.qwen4Variant === "openuncensored"
-      ? "短剧批量写作建议在聊天栏选「⚡ 思考：快速直答」(中文拒答 12%)"
-      : "";
+    const gpuLabel = isPro ? `Pro ${$("#deploy-gpu")?.value || "L4"}` : "Free T4";
     const isQwen4RepoNow = repoVal.toLowerCase().includes("qwen4") || repoVal.toLowerCase().includes("qwen-4");
     const wantStrata = isPro
       ? ($("#deploy-pro-engine")?.value === "strata" && isQwen4RepoNow)
       : (state.activeScenario === "qwen4_fast_uncensored" && Boolean($("#qwen4-strata-toggle")?.checked));
-    const isOfficialQwen4Now = (
-      (state.activeScenario === "qwen4_fast_uncensored" && state.qwen4Variant === "official")
-      || repoVal.toLowerCase() === "unsloth/qwen4-35b-a3b-gguf"
-    ) && !loraVal;
-    const strataTag = !wantStrata
-      ? ""
-      : (isOfficialQwen4Now
-        ? `引擎 Strata (Beta · 原生 .strata ${isPro ? "Balanced/Ultra" : "Compact"} · MTP spec=2 · 异常同卡回退)`
-        : `引擎 Strata (Beta · GGUF 自动装配 · MTP spec=2 · 异常同卡回退)`);
+    const packTier = ($("#qwen4-strata-pack-tier")?.value || state.strataPackTier || "auto").toLowerCase();
+
+    let cfgTitle = modelName;
+    let estQuality = "★★★★☆";
+    let estSpeed = isPro ? "80–140 tok/s" : "45–60 tok/s";
+    let extraHint = "";
+
+    if (state.activeScenario === "code_vision_pro") {
+      cfgTitle = "全能编码与看图（Gemma 4 26B）";
+      estQuality = visOn && !isPro ? "★★★★★（均衡全能）" : "★★★★★（最高精度）";
+      estSpeed = isPro ? "90–140 tok/s" : "50–60 tok/s";
+    } else if (state.activeScenario === "long_code_doc") {
+      cfgTitle = "超长文档与源码（Gemma 4 12B）";
+      estQuality = "★★★★☆（长文最稳）";
+      estSpeed = isPro ? "110–160 tok/s" : "65–85 tok/s";
+    } else if (state.activeScenario === "qwen_agent_cn") {
+      const q35 = getSelectedQwen35Variant();
+      if (q35 === "heretic") {
+        cfgTitle = "Qwen3.5 Heretic-v2 无审查";
+        estQuality = "★★★★☆（拒答 14%）";
+        estSpeed = isPro ? "95–145 tok/s" : "实测 60–67 tok/s";
+      } else if (q35 === "hauhaucs") {
+        cfgTitle = "Qwen3.5 HauhauCS 零拒答";
+        estQuality = "★★★★☆（零拒答 0/465）";
+        estSpeed = isPro ? "80–120 tok/s" : "40–55 tok/s";
+      } else {
+        cfgTitle = "Qwen3.5 官方原版";
+        estQuality = "★★★★★（中文与编程最稳）";
+        estSpeed = isPro ? "95–145 tok/s" : "60–67 tok/s";
+      }
+    } else if (state.activeScenario === "qwen4_fast_uncensored") {
+      const q4 = getSelectedQwen4Variant();
+      if (q4 === "unbound") {
+        cfgTitle = "Qwen4 Unbound v1.2 无审查";
+        estQuality = "★★★★★（拒答 0.5% · 去 AI 味）";
+        estSpeed = isPro ? "95–150 tok/s" : (wantStrata ? "实测 29–38 tok/s（极速引擎）" : "实测 38–41 tok/s");
+      } else if (q4 === "openuncensored") {
+        cfgTitle = "Qwen4 OpenUncensored 短剧版";
+        estQuality = "★★★★☆（中文直答拒答 12%）";
+        estSpeed = isPro ? "90–140 tok/s" : "40–55 tok/s";
+        extraHint = "短剧建议在聊天栏选「快速直答」";
+      } else if (q4 === "ista_gsq" && isPro) {
+        cfgTitle = "Qwen4 ISTA 高精度原版（Pro 专享）";
+        estQuality = "★★★★★（100.2% 基准恢复 · 省 3G 显存）";
+        estSpeed = "90–145 tok/s";
+      } else if (q4 === "official") {
+        const isV3 = wantStrata && (packTier === "v3" || (packTier === "auto" && isPro));
+        cfgTitle = isV3 ? "Qwen4 官方原版（质量优先 v3）" : "Qwen4 官方原版";
+        estQuality = isV3 ? "★★★★★（高精度）" : "★★★★☆（标准对齐）";
+        estSpeed = isPro ? "95–150 tok/s" : (wantStrata ? (isV3 ? "35–55 tok/s（建议实测）" : "50–65 tok/s（极速引擎）") : "40–55 tok/s");
+      } else {
+        cfgTitle = "Qwen4 SC117 无审查";
+        estQuality = "★★★★☆（拒答 9.7% · 思考稳）";
+        estSpeed = isPro ? "90–140 tok/s" : "40–55 tok/s";
+      }
+    }
     const parts = [
-      `当前生效：${gpu}`,
-      `模型 ${modelName}`,
-      (wantStrata && isOfficialQwen4Now) ? `权重 ${isPro ? "原生 .strata (Balanced/Ultra)" : "原生 .strata (Compact 10.7G)"}` : `量化 ${quant}`,
-      strataTag,
-      visOn ? "视觉开" : "纯文本",
-      wantStrata ? "" : (mtpN > 0 ? (extMtp ? `MTP n=${mtpN} (外挂加速)` : `MTP n=${mtpN}`) : "标准解码"),
-      `上下文 ${Math.round(ctx / 1024)}K · KV=${kv}`,
-      loraVal ? "⚠️ 动态 LoRA（会降速 ~80%）" : "",
-      q4Hint,
-      tunnelOn ? "Cloudflared 隧道" : "WebSocket 实时流式热通道",
+      `当前配置：${gpuLabel} · ${cfgTitle}`,
+      `预计质量 ${estQuality}`,
+      `预计速度 ${estSpeed}`,
+      visOn ? "看图开" : "纯文本",
+      `${Math.round(ctx / 1024)}K 上下文`,
+      extraHint,
     ].filter(Boolean);
     bar.textContent = parts.join(" · ");
     syncDynamicModelLabels();
@@ -773,11 +822,11 @@
   function getSelectedQwen4Variant() {
     const checked = $('input[name="qwen4-variant"]:checked');
     const v = String(checked?.value || state.qwen4Variant || "sc117").trim().toLowerCase();
-    return ["sc117", "openuncensored", "official"].includes(v) ? v : "sc117";
+    return ["sc117", "openuncensored", "official", "unbound", "ista_gsq"].includes(v) ? v : "sc117";
   }
 
   function setSelectedQwen4Variant(variant) {
-    const v = ["sc117", "openuncensored", "official"].includes(String(variant || "").toLowerCase())
+    const v = ["sc117", "openuncensored", "official", "unbound", "ista_gsq"].includes(String(variant || "").toLowerCase())
       ? String(variant).toLowerCase()
       : "sc117";
     state.qwen4Variant = v;
@@ -874,7 +923,13 @@
       targetKv = isPro ? "q8_0" : "q4_0";
       targetSampling = "coding";
     } else if (sc.id === "qwen4_fast_uncensored") {
-      if (q4Var === "openuncensored") {
+      if (q4Var === "ista_gsq" && isPro) {
+        targetRepo = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF";
+        targetQuant = "GSQ-RCO-IQ3_XXS";
+      } else if (q4Var === "unbound") {
+        targetRepo = "nokeepai/Qwen4-35B-A3B-Unbound-GGUF";
+        targetQuant = isPro ? "IQ4_XS" : "IQ2_M";
+      } else if (q4Var === "openuncensored") {
         targetRepo = "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF";
         targetQuant = isPro ? "IQ3_XXS" : "IQ2_XS";
       } else if (q4Var === "official") {
@@ -888,7 +943,7 @@
       targetMtp = 3;
       targetMtpFile = "";
       targetKv = isPro ? "q8_0" : "q4_0";
-      targetSampling = "chat";
+      targetSampling = (q4Var === "ista_gsq" && isPro) ? "coding" : "chat";
       targetLora = "";
     }
 
@@ -1730,15 +1785,17 @@
     const strataSubTag = rt.strata_mode === "native_strata"
       ? `原生 .strata (${rt.strata_build || "Compact"})`
       : (rt.strata_mode === "gguf" ? "GGUF 自动装配" : "动态 MoE");
-    const engineDisplay = rt.engine === "strata" ? `Strata Beta · ${strataSubTag}` : (rt.llama_tag || "b13098");
+    const engineDisplay = rt.engine === "strata" ? `Strata Beta · ${strataSubTag}` : (rt.llama_tag || "b13171");
     const transportDisplay = rt.transport === "pro_ssh" ? "pro_ssh (Beta)" : (rt.transport || "-");
     const strataAccelTag = rt.engine === "strata"
       ? (
-        (rt.mtp_mode === "dflash2" || rt.strata_drafting === "dflash2")
-          ? "DFlash2 块并行"
-          : (rt.mtp_enabled
-            ? `MTP spec=${rt.mtp_draft_max || rt.strata_mtp_spec || 2}`
-            : "标准解码")
+        rt.strata_drafting === "off"
+          ? "标准解码"
+          : ((rt.mtp_mode === "dflash2" || rt.strata_drafting === "dflash2")
+            ? "DFlash2 块并行"
+            : (rt.mtp_enabled
+              ? `MTP spec=${rt.strata_mtp_spec || rt.mtp_draft_max || 2}`
+              : "标准解码"))
       )
       : mtpLabel;
     const pairs = [
@@ -1794,9 +1851,11 @@
       th.scope = "row";
       if (sn.engine === "strata") {
         const sBuild = sn.strata_build ? `Strata ${sn.strata_build}` : "Strata";
-        const sDraft = (sn.mtp_mode === "dflash2" || sn.strata_drafting === "dflash2")
-          ? "DFlash2"
-          : (sn.mtp_enabled ? `MTP${sn.mtp_draft_max || 2}` : "无草稿");
+        const sDraft = sn.strata_drafting === "off"
+          ? "无草稿"
+          : ((sn.mtp_mode === "dflash2" || sn.strata_drafting === "dflash2")
+            ? "DFlash2"
+            : (sn.mtp_enabled ? `MTP${sn.strata_mtp_spec || sn.mtp_draft_max || 2}` : "无草稿"));
         th.textContent = `${sBuild} · ${sn.kv_cache_type || "q4_0"} · ${sDraft}`;
       } else {
         const mtpPart = sn.mtp_enabled
@@ -3008,8 +3067,9 @@
             ? ($("#deploy-pro-engine")?.value || "llama.cpp")
             : ((state.activeScenario === "qwen4_fast_uncensored" && $("#qwen4-strata-toggle")?.checked) ? "strata" : "llama.cpp"),
           strata_format: "auto",
+          strata_pack_tier: ($("#qwen4-strata-pack-tier")?.value || state.strataPackTier || "auto"),
           strata_ple_mode: "mmap",
-          strata_drafting: "mtp",
+          strata_drafting: state.runtimeMode === "pro" ? "mtp" : "off",
           strata_mtp_spec: 2,
           enable_pro_ssh_tunnel: state.runtimeMode === "pro" ? Boolean($("#deploy-pro-ssh-tunnel")?.checked) : false,
           pro_idle_stop_minutes: Number($("#deploy-pro-idle").value || 30),
@@ -3082,6 +3142,10 @@
       });
     }
     $("#qwen4-strata-toggle")?.addEventListener("change", () => {
+      syncV004ControlsUI();
+    });
+    $("#qwen4-strata-pack-tier")?.addEventListener("change", () => {
+      state.strataPackTier = $("#qwen4-strata-pack-tier")?.value || "auto";
       updateScenarioSummaryUI();
     });
     $("#btn-switch-sc117-fast")?.addEventListener("click", () => {
@@ -3445,12 +3509,18 @@
     const savedRepoLow = String(state.config.default_model_repo || "").toLowerCase();
     const isLegacyHeretic = savedRepoLow.includes("heretic-v2-gguf");
     const savedSc = String(state.config.active_scenario || "");
-    const inferredQ4Var = savedRepoLow.includes("openuncensored")
-      ? "openuncensored"
-      : (savedRepoLow.includes("sc117")
-        ? "sc117"
-        : (savedRepoLow === "unsloth/qwen4-35b-a3b-gguf" ? "official" : (state.config.default_qwen4_variant || "sc117")));
+    const inferredQ4Var = savedRepoLow.includes("unbound")
+      ? "unbound"
+      : (savedRepoLow.includes("openuncensored")
+        ? "openuncensored"
+        : (savedRepoLow.includes("sc117")
+          ? "sc117"
+          : (savedRepoLow === "unsloth/qwen4-35b-a3b-gguf" ? "official" : (state.config.default_qwen4_variant || "sc117"))));
     setSelectedQwen4Variant(inferredQ4Var);
+    state.strataPackTier = String(state.config.default_strata_pack_tier || "auto").toLowerCase();
+    if ($("#qwen4-strata-pack-tier")) {
+      $("#qwen4-strata-pack-tier").value = ["auto", "v2", "v3"].includes(state.strataPackTier) ? state.strataPackTier : "auto";
+    }
     const inferredQ35Var = savedRepoLow.includes("hauhaucs")
       ? "hauhaucs"
       : (savedRepoLow.includes("native-mtp-preserved")
@@ -3469,6 +3539,7 @@
       "unsloth/qwen4-35b-a3b-gguf",
       "sc117/qwen4-35b-a3b-abliterated-ud-gguf",
       "bartowski/openuncensored_qwen4-35b-a3b-uncensored-gguf",
+      "nokeepai/qwen4-35b-a3b-unbound-gguf",
     ]);
     if (!isLegacyHeretic && savedSc && (state.scenarioPresets || []).some((x) => x.id === savedSc) && (!savedRepoLow || knownScenarioRepos.has(savedRepoLow))) {
       state.activeScenario = savedSc;

@@ -1904,7 +1904,7 @@ class TestCodingAgentsAndSpeedOptimizations(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             cfg = json.loads((TOOL_ROOT / "config" / "config.json").read_text(encoding="utf-8"))
-            self.assertEqual(cfg.get("llama_tag"), "b13098")
+            self.assertEqual(cfg.get("llama_tag"), "b13171")
 
             rm = RuntimeManager(adapter=FakeAdapter(), data_dir=tmp, cfg=cfg)
             plan = rm.validate_deploy_request(
@@ -2912,7 +2912,7 @@ class TestAuditVulnerabilityFixesV003(unittest.TestCase):
     def test_09_default_config_sync_preference_persistence_async_offload_and_shutdown_cleanup(self):
         import main as studio_main
 
-        self.assertEqual(studio_main.DEFAULT_CONFIG.get("llama_tag"), "b13098")
+        self.assertEqual(studio_main.DEFAULT_CONFIG.get("llama_tag"), "b13171")
         self.assertEqual(studio_main.DEFAULT_CONFIG.get("default_mtp_draft_max"), 3)
         self.assertEqual(studio_main.DEFAULT_CONFIG.get("default_kv_cache_type"), "q8_0")
         self.assertEqual(studio_main.DEFAULT_CONFIG.get("default_sampling_profile"), "chat")
@@ -3234,7 +3234,7 @@ class TestV004MemoryMoeMtpBenchmark(unittest.TestCase):
             self.assertEqual(p_free["cache_ram_mb"], 2048)
             self.assertEqual(p_free["cache_reuse"], 256)
             self.assertEqual(p_free["n_parallel"], 1)
-            self.assertEqual(p_free["llama_tag"], "b13098")
+            self.assertEqual(p_free["llama_tag"], "b13171")
 
             # Free T4 strictly rejects n_parallel > 1
             with self.assertRaises(ValueError):
@@ -3283,7 +3283,7 @@ class TestV004MemoryMoeMtpBenchmark(unittest.TestCase):
         )
         self.assertEqual(cmd[cmd.index("-np") + 1], "3")
 
-    def test_05_model_catalog_ud_q4_k_xl_external_mtp_presets_and_default_b13098(self):
+    def test_05_model_catalog_ud_q4_k_xl_external_mtp_presets_and_default_b13171(self):
         import main as studio_main
         from core.model_catalog import EXTERNAL_MTP_PRESETS, MODEL_PRESETS
 
@@ -3296,7 +3296,7 @@ class TestV004MemoryMoeMtpBenchmark(unittest.TestCase):
 
         disk_cfg = json.loads((TOOL_ROOT / "config" / "config.json").read_text(encoding="utf-8-sig"))
         for cfg_obj in (disk_cfg, studio_main.DEFAULT_CONFIG):
-            self.assertEqual(cfg_obj.get("llama_tag"), "b13098")
+            self.assertEqual(cfg_obj.get("llama_tag"), "b13171")
             self.assertEqual(cfg_obj.get("default_cache_reuse"), 256)
             self.assertFalse(bool(cfg_obj.get("default_moe_cache_enabled", True)))
             self.assertEqual(cfg_obj.get("default_n_parallel"), 1)
@@ -6117,7 +6117,7 @@ class StrataT4BetaTests(unittest.TestCase):
                 accounts=accounts,
             )
             self.assertEqual(plan_free_q4["engine"], "strata")
-            self.assertEqual(plan_free_q4["strata_drafting"], "mtp")
+            self.assertEqual(plan_free_q4["strata_drafting"], "off")
             self.assertEqual(plan_free_q4["strata_mtp_spec"], 2)
 
             # Free + Gemma 4 强制锁定 llama.cpp
@@ -6323,7 +6323,8 @@ class StrataT4BetaTests(unittest.TestCase):
             self.assertEqual(serve_env.get("STRATA_CUDA"), "12")
             ready_ev = [ex for st, _, ex in events if st == "ready"]
             self.assertTrue(ready_ev)
-            self.assertTrue(ready_ev[-1].get("mtp_enabled"))
+            self.assertFalse(ready_ev[-1].get("mtp_enabled"))
+            self.assertEqual(setup_cmd[setup_cmd.index("--mtp") + 1], "off")
             self.assertEqual(ready_ev[-1].get("strata_mode"), "gguf")
 
     def test_05_path_b_official_native_strata_routing_and_flow(self):
@@ -6842,8 +6843,8 @@ class StrataPleModeOptionsV015Tests(unittest.TestCase):
         self.assertNotIn('id="qwen4-strata-bf16-tc"', html)
         self.assertNotIn('id="qwen4-strata-drafting"', html)
         self.assertNotIn('id="qwen4-strata-mtp-spec"', html)
-        self.assertIn("MTP spec=2", html)
-        self.assertIn('strata_drafting: "mtp"', js)
+        self.assertIn("qwen4-strata-toggle", html)
+        self.assertIn('strata_drafting: state.runtimeMode === "pro" ? "mtp" : "off"', js)
         self.assertIn("strata_mtp_spec: 2", js)
         self.assertNotIn("strata_bf16_tc", js)
 
@@ -6959,7 +6960,7 @@ class StrataDFlash2AndTcV015Tests(unittest.TestCase):
                 "engine": "strata",
             }
             p_def = mgr.validate_deploy_request(dict(base), accounts=accs)
-            self.assertEqual(p_def["strata_drafting"], "mtp")
+            self.assertEqual(p_def["strata_drafting"], "off")
             self.assertEqual(p_def["strata_mtp_spec"], 2)
             self.assertNotIn("strata_bf16_tc", p_def)
 
@@ -7272,6 +7273,618 @@ class Qwen35MtpAndUncensoredV016Tests(unittest.TestCase):
             self.assertIn(val, html)
         self.assertIn("qwen35Variant", js)
         self.assertIn("qwen35_variant", js)
+
+
+class Qwen4UnboundAndStrataV3V017Tests(unittest.TestCase):
+    """Red-first TDD tests for v0.1.7: Unbound v1.2 (Strata + GGUF), Strata v2/v3 tier toggle, and jargon-free UI copy."""
+
+    def test_01_unbound_v12_scenario_and_catalog_resolution(self):
+        from core.model_catalog import (
+            DEFAULT_UNBOUND_GGUF_REPO,
+            SCENARIO_PRESETS,
+            build_codex_model_catalog,
+            resolve_scenario_deploy_config,
+        )
+
+        # Unbound v1.2 on Free T4
+        s_free = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", enable_vision=True, qwen4_variant="unbound")
+        self.assertEqual(s_free["qwen4_variant"], "unbound")
+        self.assertEqual(s_free["model_repo"], DEFAULT_UNBOUND_GGUF_REPO)
+        self.assertEqual(s_free["model_alias"], "qwen4-35b-a3b-unbound")
+        self.assertEqual(s_free["quant"], "IQ2_M")
+        self.assertEqual(s_free["mmproj_repo"], DEFAULT_UNBOUND_GGUF_REPO)
+        self.assertEqual(s_free["mmproj_file"], "mmproj-Q8_0.gguf")
+
+        # Unbound v1.2 on Pro L4/A100
+        s_pro = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="pro", enable_vision=True, qwen4_variant="unbound")
+        self.assertEqual(s_pro["quant"], "IQ4_XS")
+        self.assertEqual(s_pro["mmproj_file"], "mmproj-BF16.gguf")
+        self.assertEqual(s_pro["ctx_size"], 32768)
+
+        # Codex catalog contains qwen4-35b-a3b-unbound
+        codex_cat = build_codex_model_catalog()
+        slugs = [m.get("slug") for m in codex_cat.get("models", [])]
+        self.assertIn("qwen4-35b-a3b-unbound", slugs)
+
+        # Main scenario cards must stay jargon-free (no raw quantization/KV/mmap flags)
+        for sc in SCENARIO_PRESETS:
+            blob = f"{sc.get('title','')} {sc.get('subtitle','')} {sc.get('speed_hint','')} {sc.get('desc','')}"
+            for jargon in ("UD-Q3", "UD-IQ2", "KV=", "mmap", "QAT 4-bit", "LoRA"):
+                self.assertNotIn(jargon, blob, f"Scenario {sc['id']} leaked technical jargon: {jargon}")
+
+    def test_02_runtime_manager_unbound_native_strata_and_pack_tier(self):
+        from core.runtime_manager import RuntimeManager
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            # Unbound + Strata -> native_strata (zero conversion!)
+            plan_un = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free-1"],
+                    "model_repo": "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+                    "qwen4_variant": "unbound",
+                    "quant": "IQ2_M",
+                    "engine": "strata",
+                },
+                accounts=[{"account": "free-1", "tier": "free"}],
+            )
+            self.assertEqual(plan_un["engine"], "strata")
+            self.assertEqual(plan_un["strata_format"], "native_strata")
+            self.assertEqual(plan_un["strata_pack_tier"], "auto")
+
+            # Official + Strata with explicit v3 tier
+            plan_v3 = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free-1"],
+                    "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                    "qwen4_variant": "official",
+                    "quant": "UD-IQ2_XXS",
+                    "engine": "strata",
+                    "strata_pack_tier": "v3",
+                },
+                accounts=[{"account": "free-1", "tier": "free"}],
+            )
+            self.assertEqual(plan_v3["strata_format"], "native_strata")
+            self.assertEqual(plan_v3["strata_pack_tier"], "v3")
+
+            # Invalid strata_pack_tier must raise ValueError
+            with self.assertRaises(ValueError):
+                mgr.validate_deploy_request(
+                    {
+                        "mode": "free",
+                        "accounts": ["free-1"],
+                        "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                        "quant": "UD-IQ2_XXS",
+                        "engine": "strata",
+                        "strata_pack_tier": "v99",
+                    },
+                    accounts=[{"account": "free-1", "tier": "free"}],
+                )
+
+    def test_03_remote_worker_strata_native_spec_resolution(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script({"model_family": "qwen4"})
+        ns: Dict[str, Any] = {"__name__": "__test_qwen4_v017__"}
+        exec(compile(script, "<remote_worker_qwen4_v017>", "exec"), ns)
+        _resolve_strata_native_spec = ns["_resolve_strata_native_spec"]
+
+        # Free T4 Official auto -> v2 Compact.strata (10.7G safe)
+        sp_t4_auto = _resolve_strata_native_spec(15360, "UD-IQ2_XXS", "unsloth/Qwen4-35B-A3B-GGUF", "official", "auto")
+        self.assertEqual(sp_t4_auto["repo_id"], "strata-engine/Qwen4-35B-A3B-Strata")
+        self.assertEqual(sp_t4_auto["tier"], "Compact")
+        self.assertEqual(sp_t4_auto["remote_pack_file"], "Qwen4-35B-A3B-Compact.strata")
+        self.assertEqual(sp_t4_auto["remote_mtp_file"], "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata")
+
+        # Free T4 Official explicit v3 -> Compact-v3.strata (14.2G QAT)
+        sp_t4_v3 = _resolve_strata_native_spec(15360, "UD-IQ2_XXS", "unsloth/Qwen4-35B-A3B-GGUF", "official", "v3")
+        self.assertEqual(sp_t4_v3["remote_pack_file"], "Qwen4-35B-A3B-Compact-v3.strata")
+
+        # Pro L4 Official auto -> v3 Balanced-v3.strata (23.2G QAT) or Compact-v3 depending on quant
+        sp_l4_auto = _resolve_strata_native_spec(23034, "UD-IQ3_XXS", "unsloth/Qwen4-35B-A3B-GGUF", "official", "auto")
+        self.assertEqual(sp_l4_auto["tier"], "Balanced")
+        self.assertEqual(sp_l4_auto["remote_pack_file"], "Qwen4-35B-A3B-Balanced-v3.strata")
+
+        # Unbound v1.2 Free T4 -> nokeepai/Qwen4-35B-A3B-Unbound-Strata + Unbound-Compact.strata + Unbound-MTP.strata
+        sp_un_t4 = _resolve_strata_native_spec(15360, "IQ2_M", "nokeepai/Qwen4-35B-A3B-Unbound-GGUF", "unbound", "auto")
+        self.assertEqual(sp_un_t4["repo_id"], "nokeepai/Qwen4-35B-A3B-Unbound-Strata")
+        self.assertEqual(sp_un_t4["tier"], "Compact")
+        self.assertEqual(sp_un_t4["remote_pack_file"], "Qwen4-35B-A3B-Unbound-Compact.strata")
+        self.assertEqual(sp_un_t4["remote_mtp_file"], "Qwen4-35B-A3B-Unbound-MTP.strata")
+
+    def test_04_ui_unbound_and_strata_tier_wiring(self):
+        root = Path(__file__).resolve().parent.parent
+        html = (root / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js = (root / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('value="unbound"', html)
+        self.assertIn("qwen4-strata-pack-tier", html)
+        self.assertIn("strata_pack_tier", js)
+        self.assertIn("strataPackTier", js)
+
+    def test_05_custom_strata_pack_builds_direct_run_config_without_sha_collision(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script({"model_family": "qwen4"})
+        ns: Dict[str, Any] = {"__name__": "__test_qwen4_v017_custom__"}
+        exec(compile(script, "<remote_worker_qwen4_v017_custom>", "exec"), ns)
+        build_cfg = ns["_build_custom_strata_run_config"]
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path, cfg = build_cfg(
+                strata_home=td,
+                exe_path="/tmp/strata-q4-lite",
+                pack_path="/tmp/models/Qwen4-35B-A3B-Unbound-Compact.strata",
+                ple_path="/tmp/models/Qwen4-35B-A3B-PLE-Q4.gguf",
+                mtp_path="/tmp/models/Qwen4-35B-A3B-Unbound-MTP.strata",
+                vision_path="",
+                tokenizer_dir="/tmp/models/tokenizer",
+                model_alias="qwen4-35b-a3b-unbound",
+                ctx_size=16384,
+                kv_cache_type="q4_0",
+                strata_mtp_spec=2,
+                api_key="sec",
+            )
+            self.assertTrue(Path(cfg_path).is_file())
+            self.assertEqual(cfg["exe"], "/tmp/strata-q4-lite")
+            self.assertEqual(cfg["model"], "/tmp/models/Qwen4-35B-A3B-Unbound-Compact.strata")
+            self.assertEqual(cfg["qwen4_mtp"], "/tmp/models/Qwen4-35B-A3B-Unbound-MTP.strata")
+            self.assertIn("--model", cfg["args"])
+            self.assertIn("/tmp/models/Qwen4-35B-A3B-Unbound-Compact.strata", cfg["args"])
+            self.assertIn("--ple-gguf", cfg["args"])
+            self.assertIn("--max-ctx", cfg["args"])
+            self.assertNotIn("--kv", cfg["args"])
+            self.assertEqual(cfg["qwen4_mtp_mode"], "on")
+            self.assertEqual(cfg["qwen4_mtp_spec"], 2)
+            # Must be discoverable end-to-end by _locate_and_patch_strata_run_config
+            locate = ns["_locate_and_patch_strata_run_config"]
+            found_path, patched = locate(
+                td,
+                "qwen4-35b-a3b-unbound",
+                "sec-new",
+                prefer_substr=Path(cfg_path).name.lower(),
+                n_parallel=1,
+                strata_ple_mode="mmap",
+                strata_drafting="mtp",
+                strata_mtp_spec=2,
+            )
+            self.assertEqual(Path(found_path).resolve(), Path(cfg_path).resolve())
+            self.assertEqual(patched["api_key"], "sec-new")
+            self.assertEqual(patched["exe"], "/tmp/strata-q4-lite")
+            self.assertEqual(patched["model_name"], "qwen4-35b-a3b-compact")
+            self.assertIn("qwen4-35b-a3b-unbound", patched["aliases"])
+            self.assertEqual(patched["qwen4_mtp"], "/tmp/models/Qwen4-35B-A3B-Unbound-MTP.strata")
+
+
+class Qwen4AuditFixesV018Tests(unittest.TestCase):
+    """v0.1.8 Qwen4 优化与 /ponytail-audit 审计修复回归测试。"""
+
+    def _load_worker_ns(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script(cfg)
+        ns: Dict[str, Any] = {"__name__": "__test_qwen4_v018_audit__"}
+        exec(compile(script, "<remote_worker_qwen4_v018_audit>", "exec"), ns)
+        return ns
+
+    def test_01_free_t4_strata_defaults_off_and_setup_cmd_receives_mtp_off(self):
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            accs = [{"name": "free1", "tier": "FREE", "is_pro": False}]
+            plan = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free1"],
+                    "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                    "quant": "UD-IQ2_XXS",
+                    "engine": "strata",
+                },
+                accounts=accs,
+            )
+            self.assertEqual(plan["engine"], "strata")
+            self.assertEqual(plan["strata_drafting"], "off")
+
+            # Verify deploy-in-progress telemetry does not falsely report MTP enabled on Free T4 Strata
+            class HoldAdapter(FakeAdapter):
+                def list_accounts(self, refresh_usage: bool = False) -> Dict[str, Any]:
+                    return {"accounts": accs}
+
+                def create_runtime(self, **kwargs: Any) -> Dict[str, Any]:
+                    time.sleep(0.15)
+                    return {"ok": False, "error": "stop-after-init"}
+
+            mgr2 = RuntimeManager(adapter=HoldAdapter(), data_dir=Path(td), cfg={})
+            try:
+                res = mgr2.start_colab_deploy(
+                    {
+                        "mode": "free",
+                        "accounts": ["free1"],
+                        "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                        "quant": "UD-IQ2_XXS",
+                        "engine": "strata",
+                    }
+                )
+                st = res["status"]
+                self.assertEqual(st["engine"], "strata")
+                self.assertEqual(st["strata_drafting"], "off")
+                self.assertFalse(st["mtp_enabled"])
+                self.assertEqual(st["mtp_mode"], "off")
+                self.assertGreater(st["mtp_draft_max"], 0)
+            finally:
+                mgr2.shutdown()
+                if mgr2._deploy_thread:
+                    mgr2._deploy_thread.join(timeout=3.0)
+
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script({"engine": "strata", "strata_drafting": "off"})
+        self.assertIn('mtp_draft_max=(0 if strata_drafting == "off" else mtp_draft_max)', script)
+
+        ns = self._load_worker_ns({"engine": "strata", "strata_drafting": "off"})
+        cmd = ns["_build_strata_setup_cmd"](
+            bundled_py="/usr/bin/python3",
+            setup_py="/tmp/setup.py",
+            strata_format="native_strata",
+            model_build="Compact",
+            shard1="",
+            shard2="",
+            custom_label="",
+            ctx_size=16384,
+            kv_cache_type="q4_0",
+            enable_vision=False,
+            mtp_draft_max=0,
+            port=8081,
+            api_key="sec",
+            strata_data="/tmp/strata_data",
+            cuda_mode="cuda13",
+        )
+        self.assertIn("--mtp", cmd)
+        self.assertEqual(cmd[cmd.index("--mtp") + 1], "off")
+
+        js = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('strata_drafting: state.runtimeMode === "pro" ? "mtp" : "off"', js)
+        self.assertIn('rt.strata_drafting === "off"', js)
+        self.assertIn('MTP spec=${rt.strata_mtp_spec || rt.mtp_draft_max || 2}', js)
+        self.assertIn('sn.strata_drafting === "off"', js)
+
+    def test_02_pro_strata_defaults_to_mtp_and_preserves_qwen4_mtp_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            accs = [{"name": "pro1", "tier": "PRO", "is_pro": True}]
+            plan_l4 = mgr.validate_deploy_request(
+                {
+                    "mode": "pro",
+                    "gpu": "L4",
+                    "accounts": ["pro1"],
+                    "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                    "quant": "UD-IQ3_XXS",
+                    "engine": "strata",
+                },
+                accounts=accs,
+            )
+            self.assertEqual(plan_l4["engine"], "strata")
+            self.assertEqual(plan_l4["strata_drafting"], "mtp")
+
+            plan_a100 = mgr.validate_deploy_request(
+                {
+                    "mode": "pro",
+                    "gpu": "A100",
+                    "accounts": ["pro1"],
+                    "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                    "quant": "UD-Q4_K_XL",
+                    "engine": "strata",
+                },
+                accounts=accs,
+            )
+            self.assertEqual(plan_a100["strata_drafting"], "mtp")
+
+            ns = self._load_worker_ns({"engine": "strata"})
+            home = Path(td) / "strata_home"
+            home.mkdir(parents=True, exist_ok=True)
+            cfg_file = home / "strata-qwen4-35b-a3b-compact.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "exe": "component:strata-q4-lite/strata-q4-lite",
+                        "args": ["--model", "/m/Compact.strata", "--max-ctx", "16384"],
+                        "tokenizer": "/m/tokenizer",
+                        "model_name": "qwen4-35b-a3b-compact",
+                        "qwen4_mtp": "/m/Qwen4-35B-A3B-MTP.strata",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _, c_off = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b", "k", strata_drafting=""
+            )
+            self.assertEqual(c_off["drafting"], "off")
+            self.assertFalse(c_off["mtp"])
+            self.assertEqual(c_off["qwen4_mtp"], "/m/Qwen4-35B-A3B-MTP.strata")
+
+            _, c_mtp = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b", "k", strata_drafting="mtp", strata_mtp_spec=3
+            )
+            self.assertEqual(c_mtp["drafting"], "mtp")
+            self.assertTrue(c_mtp["mtp"])
+            self.assertEqual(c_mtp["qwen4_mtp"], "/m/Qwen4-35B-A3B-MTP.strata")
+            self.assertIn("--mtp", c_mtp["args"])
+
+    def test_03_detect_strata_active_drafter_off_ignores_mtp_off_and_stale_logs(self):
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata"})
+            detect = ns["_detect_strata_active_drafter"]
+
+            log_off = Path(td) / "off.log"
+            log_off.write_text(
+                "setup.py --family qwen4-35b-a3b --mtp off\n"
+                "[strata] engine started: strata-q4-lite --serve --model Compact.strata\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(detect([str(log_off)], "off", 2), ("off", 0))
+
+            log_stale = Path(td) / "stale.log"
+            log_stale.write_text(
+                "prev run: strata-q4-lite --mtp /m/MTP.strata --spec 2\n"
+                "new run: strata-q4-lite --serve --model Compact.strata\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(detect([str(log_stale)], "off", 2), ("off", 0))
+
+            # Even if requested_drafting is empty, empty fallback must be "off"
+            self.assertEqual(detect([str(log_stale)], "", 2), ("off", 0))
+
+            # Negative lookahead must not treat `--mtp off` as an active MTP path
+            log_mtp_off = Path(td) / "mtp_off_without.log"
+            log_mtp_off.write_text(
+                "setup.py --mtp off\nstarts without it\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(detect([str(log_mtp_off)], "mtp", 2), ("off", 0))
+
+    def test_04_spec_draft_p_min_isolated_by_model_family_and_default_b13171(self):
+        import main as studio_main
+        from core.model_catalog import DEFAULT_LLAMA_TAG
+
+        self.assertEqual(DEFAULT_LLAMA_TAG, "b13171")
+        self.assertEqual(studio_main.DEFAULT_CONFIG.get("llama_tag"), "b13171")
+        disk_cfg = json.loads((TOOL_ROOT / "config" / "config.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(disk_cfg.get("llama_tag"), "b13171")
+
+        ns = self._load_worker_ns({"model_family": "qwen4"})
+        assemble = ns["_assemble_llama_cmd"]
+        common = dict(
+            server_dir="/content/llama/llama-b13171",
+            model_file="/content/models/m.gguf",
+            use_ctx=16384,
+            ubatch=1024,
+            kv_cache_type="q4_0",
+            sampling_profile="chat",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=3,
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text="",
+        )
+        cmd_q4 = assemble(
+            **common,
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            external_mtp_path="",
+            model_family="qwen4",
+            builtin_mtp=True,
+        )
+        self.assertEqual(cmd_q4[cmd_q4.index("--spec-draft-p-min") + 1], "0.20")
+
+        # Explicit override & 0.0 disable still work as expected
+        cmd_q4_override = assemble(
+            **common,
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            external_mtp_path="",
+            model_family="qwen4",
+            builtin_mtp=True,
+            spec_draft_p_min=0.5,
+        )
+        self.assertEqual(cmd_q4_override[cmd_q4_override.index("--spec-draft-p-min") + 1], "0.50")
+
+        cmd_q4_zero = assemble(
+            **common,
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            external_mtp_path="",
+            model_family="qwen4",
+            builtin_mtp=True,
+            spec_draft_p_min=0.0,
+        )
+        self.assertNotIn("--spec-draft-p-min", cmd_q4_zero)
+
+        cmd_g4 = assemble(
+            **common,
+            model_alias="gemma-4-26b",
+            is_qwen4=False,
+            external_mtp_path="/content/models/gemma4-draft.gguf",
+            model_family="gemma4",
+            builtin_mtp=False,
+        )
+        self.assertEqual(cmd_g4[cmd_g4.index("--spec-draft-p-min") + 1], "0.20")
+
+        cmd_q35 = assemble(
+            **common,
+            model_alias="qwen3.5-35b-a3b",
+            is_qwen4=False,
+            external_mtp_path="",
+            model_family="qwen3.5",
+            builtin_mtp=True,
+        )
+        self.assertEqual(cmd_q35[cmd_q35.index("--spec-draft-p-min") + 1], "0.20")
+
+    def test_05_spec_draft_p_min_boundary_clamping_invalid_fallback_and_help_gate(self):
+        ns = self._load_worker_ns({"model_family": "qwen4"})
+        assemble = ns["_assemble_llama_cmd"]
+        base = dict(
+            server_dir="/content/llama/llama-b13171",
+            model_file="/content/models/m.gguf",
+            model_alias="qwen4-35b-a3b",
+            is_qwen4=True,
+            model_family="qwen4",
+            builtin_mtp=True,
+            external_mtp_path="",
+            use_ctx=16384,
+            ubatch=1024,
+            kv_cache_type="q4_0",
+            sampling_profile="chat",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=3,
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text="",
+        )
+
+        # Negative and sub-cent values that round to 0.00 must omit the flag
+        for zeroish in (-0.2, 0.004):
+            cmd = assemble(**base, spec_draft_p_min=zeroish)
+            self.assertNotIn("--spec-draft-p-min", cmd)
+
+        # Upper bound clamp to 0.95
+        cmd_hi = assemble(**base, spec_draft_p_min=1.5)
+        self.assertEqual(cmd_hi[cmd_hi.index("--spec-draft-p-min") + 1], "0.95")
+
+        # Empty/invalid/NaN inputs must safely fall back to default 0.20 instead of crashing
+        for bad in ("", "   ", "not-a-number", float("nan")):
+            cmd_bad = assemble(**base, spec_draft_p_min=bad)
+            self.assertEqual(cmd_bad[cmd_bad.index("--spec-draft-p-min") + 1], "0.20")
+
+        # When llama-server --help lacks --spec-draft-p-min, omit it while keeping --spec-type
+        cmd_no_flag = assemble(
+            **{**base, "help_text": "--spec-type --cache-type-k-draft --cache-type-v-draft"}
+        )
+        self.assertIn("--spec-type", cmd_no_flag)
+        self.assertNotIn("--spec-draft-p-min", cmd_no_flag)
+
+
+class Qwen4IstaProAndStrataWarmupV017Tests(unittest.TestCase):
+    """Regression tests for Pro ISTA-DASLab GSQ-RCO-IQ3_XXS, llama.cpp --ple/ngram, and Strata warmup + cache_reuse telemetry."""
+
+    def test_01_parse_gguf_siblings_recognizes_ngram_and_attaches_pattern(self) -> None:
+        from core.model_catalog import parse_gguf_siblings
+
+        parsed = parse_gguf_siblings(
+            "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+            [
+                "GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+                "GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+                "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+                "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                "mmproj-Qwen4-35B-A3B-BF16.gguf",
+            ],
+        )
+        q_ids = [q["id"] for q in parsed["quants"]]
+        self.assertEqual(q_ids, ["GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS"])
+        self.assertIn("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", parsed.get("ngram_files", []))
+        iq3 = next(q for q in parsed["quants"] if q["id"] == "GSQ-RCO-IQ3_XXS")
+        self.assertIn("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", iq3["patterns"])
+
+    def test_02_resolve_scenario_ista_gsq_pro_only_and_free_fallback(self) -> None:
+        from core.model_catalog import DEFAULT_ISTA_GGUF_REPO, resolve_scenario_deploy_config
+
+        pro_cfg = resolve_scenario_deploy_config(
+            "qwen4_fast_uncensored",
+            mode="pro",
+            qwen4_variant="ista_gsq",
+            enable_vision=True,
+        )
+        self.assertEqual(pro_cfg["qwen4_variant"], "ista_gsq")
+        self.assertEqual(pro_cfg["model_repo"], DEFAULT_ISTA_GGUF_REPO)
+        self.assertEqual(pro_cfg["quant"], "GSQ-RCO-IQ3_XXS")
+        self.assertEqual(pro_cfg["model_alias"], "qwen4-35b-a3b-ista")
+        self.assertIn("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", pro_cfg.get("download_patterns", []))
+
+        # Free mode must safely fall back away from ista_gsq to avoid 20.3 GiB ngram thrashing on 12.7 GB T4 RAM
+        free_cfg = resolve_scenario_deploy_config(
+            "qwen4_fast_uncensored",
+            mode="free",
+            qwen4_variant="ista_gsq",
+            enable_vision=False,
+        )
+        self.assertNotEqual(free_cfg["qwen4_variant"], "ista_gsq")
+
+    def test_03_worker_resolve_shards_and_assemble_llama_cmd_with_ple(self) -> None:
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        src = build_remote_worker_script({"model_repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"})
+        ns = {}
+        exec(compile(src, "<remote_worker>", "exec"), ns)
+        resolve_shards = ns["_resolve_gguf_shards"]
+        find_ple = ns["_find_external_ple_file"]
+        assemble = ns["_assemble_llama_cmd"]
+
+        with tempfile.TemporaryDirectory() as td:
+            m1 = Path(td) / "GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+            m1.write_bytes(b"gguf1")
+            ng_dir = Path(td) / "ngram"
+            ng_dir.mkdir(parents=True, exist_ok=True)
+            ng_q8 = ng_dir / "Qwen4-35B-A3B-ngram-Q8_0.gguf"
+            ng_bf16 = ng_dir / "Qwen4-35B-A3B-ngram-BF16.gguf"
+            ng_q8.write_bytes(b"ngram-q8")
+            ng_bf16.write_bytes(b"ngram-bf16")
+
+            s1, s2 = resolve_shards(td, "GSQ-RCO-IQ3_XXS")
+            self.assertEqual(Path(s1), m1)
+            self.assertEqual(Path(s2), ng_q8)
+
+            ple = find_ple(td, str(m1))
+            self.assertEqual(Path(ple), ng_q8)
+
+            cmd = assemble(
+                server_dir="/content/llama",
+                model_file=str(m1),
+                model_alias="qwen4-35b-a3b-ista",
+                is_qwen4=True,
+                model_family="qwen4",
+                builtin_mtp=True,
+                use_ctx=32768,
+                ubatch=1024,
+                kv_cache_type="q8_0",
+                sampling_profile="coding",
+                cache_ram_mb=2048,
+                cache_reuse=256,
+                n_parallel=1,
+                use_mtp=True,
+                mtp_draft_max=3,
+                external_mtp_path="",
+                moe_cache_mib=0,
+                moe_cache_cpu_share=0.0,
+                port=8081,
+                enable_vision=False,
+                mmproj_file="",
+                api_key="sec",
+                help_text="--ple --spec-type --spec-draft-p-min --cache-reuse",
+                ple_file=str(ng_q8),
+            )
+            self.assertIn("--ple", cmd)
+            self.assertEqual(cmd[cmd.index("--ple") + 1], str(ng_q8))
+
+    def test_04_strata_worker_has_warmup_and_zero_cache_reuse_active(self) -> None:
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        src = build_remote_worker_script({"engine": "strata", "model_alias": "qwen4-35b-a3b-unbound"})
+        self.assertIn("Strata 引擎已载入，正在执行 1-token 内存热身", src)
+        self.assertIn("cache_reuse_active=0", src)
 
 
 if __name__ == "__main__":
