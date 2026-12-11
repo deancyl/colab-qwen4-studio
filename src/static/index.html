@@ -261,6 +261,33 @@
               </label>
             </div>
 
+            <fieldset id="wrap-qwen35-variant" class="qwen4-variant-group" hidden>
+              <legend>Qwen3.5-35B-A3B 版本（llama.cpp b13098 原生 MTP 加速 · 视觉共存）</legend>
+              <div class="qwen4-variant-options">
+                <label class="variant-radio-chip" for="qwen35-var-official">
+                  <input id="qwen35-var-official" type="radio" name="qwen35-variant" value="official" checked>
+                  <span class="variant-radio-copy">
+                    <strong>🛡️ 官方原版 MTP（默认 · 综合最稳）</strong>
+                    <small>Unsloth 35.5B 内置 MTP · 纯文本 UD-Q2_K_XL / 看图 UD-IQ2_M</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="qwen35-var-heretic">
+                  <input id="qwen35-var-heretic" type="radio" name="qwen35-variant" value="heretic">
+                  <span class="variant-radio-copy">
+                    <strong>🔓 Heretic-v2 无审查（原生 MTP 推荐）</strong>
+                    <small>完整保留 785 个 MTP 张量 · 拒答率 14% · 同源视觉不偷换</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="qwen35-var-hauhaucs">
+                  <input id="qwen35-var-hauhaucs" type="radio" name="qwen35-variant" value="hauhaucs">
+                  <span class="variant-radio-copy">
+                    <strong>🧪 HauhauCS 零拒答（外挂 MTP 实验版）</strong>
+                    <small>0/465 拒答 · 跨仓外挂官方基座 MTP-ONLY（多占 ~0.9G 显存，建议测速）</small>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
             <fieldset id="wrap-qwen4-variant" class="qwen4-variant-group" hidden>
               <legend>Qwen4 版本（原位融合 · 内置 MTP · 零动态 LoRA 掉速）</legend>
               <div class="qwen4-variant-options">

@@ -128,6 +128,7 @@ def _assemble_llama_cmd(
     lora_scale=1.0,
     spec_draft_p_min=0.2,
     model_family="",
+    builtin_mtp=False,
 ):
     fam = str(model_family or ("qwen4" if is_qwen4 else "generic")).strip().lower()
     is_q4 = bool(is_qwen4 or fam == "qwen4")
@@ -202,7 +203,7 @@ def _assemble_llama_cmd(
         c.append("--swa-full")
     if int(cache_reuse or 0) > 0 and (not has_vision_active) and ((not help_text) or ("--cache-reuse" in help_text)):
         c.extend(["--cache-reuse", str(int(cache_reuse))])
-    mtp_capable = bool(is_q4 or external_mtp_path)
+    mtp_capable = bool(is_q4 or builtin_mtp or external_mtp_path)
     if use_mtp and mtp_capable and int(mtp_draft_max or 0) > 0 and ((not help_text) or ("--spec-type" in help_text)):
         c.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", str(int(mtp_draft_max))])
         eff_p_min = max(0.0, min(float(spec_draft_p_min if spec_draft_p_min is not None else 0.2), 0.95))
@@ -276,7 +277,7 @@ def write_status(stage, message, **extra):
         "quant": CFG.get("quant", "UD-IQ2_XXS"),
         "ctx_size": int(CFG.get("ctx_size", 8192)),
         "enable_vision": bool(CFG.get("enable_vision", False)),
-        "mtp_draft_max": int(CFG.get("mtp_draft_max", 3 if CFG.get("is_qwen4", True) else 0)),
+        "mtp_draft_max": int(CFG.get("mtp_draft_max", 3 if (CFG.get("builtin_mtp") or CFG.get("is_qwen4", True)) else 0)),
         "mtp_model_file": str(CFG.get("mtp_model_file") or ""),
         "lora_file": str(CFG.get("lora_file") or ""),
         "kv_cache_type": str(CFG.get("kv_cache_type") or "q8_0"),
@@ -1518,13 +1519,14 @@ def main():
             low_mr = model_repo.lower()
             model_family = "qwen4" if ("qwen4" in low_mr or "qwen-4" in low_mr) else ("gemma4" if ("gemma-4" in low_mr or "gemma4" in low_mr) else ("qwen3.5" if ("qwen3.5" in low_mr or "qwen-3.5" in low_mr) else "generic"))
         is_qwen4 = bool(CFG.get("is_qwen4", model_family == "qwen4"))
+        builtin_mtp = bool(CFG.get("builtin_mtp", is_qwen4))
         ctx_size = int(CFG.get("ctx_size") or 8192)
         port = int(CFG.get("llama_port") or 8081)
         api_key = str(CFG.get("api_key") or "")
         enable_vision = bool(CFG.get("enable_vision", False))
         enable_tunnel = bool(CFG.get("enable_tunnel", False))
         model_alias = str(CFG.get("model_alias") or "qwen4-35b-a3b")
-        mtp_draft_max = max(0, min(int(CFG.get("mtp_draft_max", 3 if is_qwen4 else 0)), 4))
+        mtp_draft_max = max(0, min(int(CFG.get("mtp_draft_max", 3 if builtin_mtp else 0)), 4))
         mtp_model_repo = str(CFG.get("mtp_model_repo") or model_repo or "unsloth/Qwen4-35B-A3B-GGUF").strip()
         mtp_model_file = str(CFG.get("mtp_model_file") or "").strip().replace("\\", "/")
         lora_repo = str(CFG.get("lora_repo") or "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF").strip()
@@ -1848,6 +1850,7 @@ def main():
                 model_alias=model_alias,
                 is_qwen4=is_qwen4,
                 model_family=model_family,
+                builtin_mtp=builtin_mtp,
                 use_ctx=use_ctx,
                 ubatch=ubatch,
                 kv_cache_type=kv_cache_type,
@@ -1942,7 +1945,7 @@ def main():
 
         # Proactive VRAM protection on 16GB T4 when vision + large ctx are enabled together
         init_ubatch = 512 if (stats["vram_total_mb"] and stats["vram_total_mb"] <= 16500 and enable_vision and ctx_size >= 16384) else 1024
-        want_mtp = bool(mtp_draft_max > 0 and (is_qwen4 or bool(external_mtp_path)))
+        want_mtp = bool(mtp_draft_max > 0 and (is_qwen4 or builtin_mtp or bool(external_mtp_path)))
         mtp_enabled = want_mtp
         use_ext_mtp = bool(want_mtp and external_mtp_path)
         mtp_fallback_warn = mtp_missing_warn

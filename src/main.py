@@ -105,6 +105,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "preferred_mode": "free",
     "active_scenario": DEFAULT_SCENARIO_ID,
     "default_qwen4_variant": "sc117",
+    "default_qwen35_variant": "official",
     "default_model_repo": DEFAULT_MODEL_REPO,
     "default_quant_free": "UD-IQ2_XXS",
     "default_quant_pro": "UD-IQ3_XXS",

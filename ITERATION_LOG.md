@@ -1,5 +1,22 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.1.6 (2026-12-11) — Qwen3.5-35B-A3B 原版内置 MTP + 无审查三版本高速方案（基于深度源码核查）
+- **源码级纠偏与架构决策**：
+  - 实查 `llama.cpp@b13098` `server-context.cpp`（L1251–1450）及 PR #22673 / Issue #22867（已修复），确认 `--mmproj` 与 `--spec-type draft-mtp` 原生共存（开看图仅关闭 `ctx_shift` 与 `n_cache_reuse`），**未设置虚假硬互斥**；
+  - 实查 `Niko1221/Strata` `engine/src/qwen35/q36_engine.cu`，确认 Strata 无 2-bit/IQ3 kernel 且需 32 GB 系统 RAM，Free T4 上彻底锁定 `llama.cpp b13098`；
+  - 实查 HF API 确认 `mradermacher/Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved-GGUF` 静态仓自带 `mmproj-Q8_0.gguf`（0.57 GiB），Heretic-v2 开看图直接跨仓挂载同源视觉，严禁偷换模型。
+- **三版本高速方案与显存安全垫**（`src/core/model_catalog.py`）：
+  - **官方原版 MTP（默认）**：`unsloth/Qwen3.5-35B-A3B-MTP-GGUF`（35.51B 内置 MTP），Free T4 纯文本默认 `UD-Q2_K_XL`（11.71 GiB）、开看图自动切 `UD-IQ2_M`（11.07 GiB）+ `mmproj-F16.gguf`（0.84 GiB），Pro L4 用 `UD-IQ4_XS`（16.93 GiB）；`UD-IQ3_XXS`（13.10 GiB）保留为高级可选档供实机 A/B；
+  - **Heretic-v2 无审查（原生 MTP 推荐）**：Free T4 用 `mradermacher/...-heretic-v2-Native-MTP-Preserved-i1-GGUF` `i1-Q2_K`（12.34 GiB，保留全部 785 个原生 MTP 张量）+ 跨仓静态 `mmproj-Q8_0.gguf`（0.57 GiB）；Pro L4 用 `llmfan46/...-GGUF` `Q3_K_M`（16.08 GiB）+ `mmproj-BF16.gguf`；
+  - **HauhauCS 零拒答（外挂 MTP-ONLY 实验版）**：`HauhauCS/Qwen3.5-35B-A3B-Uncensored-HauhauCS-Aggressive`（`IQ2_M` / `IQ4_XS`）+ 跨仓外挂 `a4lg/Qwen3.5-35B-A3B-MTP-ONLY-GGUF`（`Q4_K_M`, 1.51 GiB）；
+  - 新增 `repo_has_builtin_mtp()`、`EXTERNAL_MTP_PRESETS` 外挂项、`parse_gguf_siblings()` 对 `mtp-only` 文件名识别，以及 `CODEX_MODEL_CATALOG` 新条目。
+- **解耦 `builtin_mtp` 与修复跨仓外挂 MTP 隐坑**（`runtime_manager.py` / `remote_qwen4_worker.py` / `main.py` / `studio_router.py`）：
+  - 全链路以 `builtin_mtp` 解耦原先写死的 `is_qwen4` MTP 判定，同时严守 `--swa-full` / `--lazy-mode on` / `-ot per_layer_token_embd=CPU` 与 Strata 门禁仅限 `is_qwen4`；
+  - 修复 `runtime_manager.py` 跨仓外挂 MTP 校验优先读 `preset.get("default_mtp_repo")`，防止 `HauhauCS` 误去自身仓下载 `a4lg` 草案头；
+  - 持久化 `default_qwen35_variant` 与前端三态一致。
+- **WebUI 三版本选择器**（`src/static/index.html` / `src/static/app.js`）：新增 `#wrap-qwen35-variant` 单选卡片组（仅在 `qwen_agent_cn` 场景可见），同步生效摘要与跨仓外挂 MTP 下拉项。
+- 新增 `Qwen35MtpAndUncensoredV016Tests`（4 项红灯先验 TDD），全量回归 **144/144 全通过**（`compileall` & `node --check` 零告警）。
+
 ## v0.1.5 (2026-12-10) — Strata T4 实机收口（锁定最优 MTP spec=2 + 进度活性超时 + 清理无效开关）
 - **同卡严格 A/B 实测收口（Tesla T4 15G · 100% 专家全显存）**：
   - 实机验证 `MTP spec=2`（冷 28.6~30.1 / 热 34.8~42.1 tok/s · 接受率 71.1~72.6%）全面击败 `MTP spec=3`（24.2~26.8 t/s）、`MTP spec=4`（21.9~25.2 t/s）与 `DFlash2`（21.3~26.7 t/s · 接受率仅 42.1%）；并实测核验 `strata-q4-lite` 二进制符号表不含 `STRATA_BF16_TC`；

@@ -28,7 +28,28 @@ DEFAULT_LORA_REPO = "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF"
 DEFAULT_SC117_REPO = "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
 DEFAULT_OPENUNCENSORED_GGUF_REPO = "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF"
 DEFAULT_QWEN4_VARIANT = "sc117"
+DEFAULT_QWEN35_MTP_REPO = "unsloth/Qwen3.5-35B-A3B-MTP-GGUF"
+DEFAULT_QWEN35_HERETIC_I1_REPO = "mradermacher/Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved-i1-GGUF"
+DEFAULT_QWEN35_HERETIC_STATIC_REPO = "mradermacher/Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved-GGUF"
+DEFAULT_QWEN35_HERETIC_PRO_REPO = "llmfan46/Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved-GGUF"
+DEFAULT_QWEN35_HAUHAUCS_REPO = "HauhauCS/Qwen3.5-35B-A3B-Uncensored-HauhauCS-Aggressive"
+DEFAULT_QWEN35_EXTERNAL_MTP_REPO = "a4lg/Qwen3.5-35B-A3B-MTP-ONLY-GGUF"
+DEFAULT_QWEN35_EXTERNAL_MTP_FILE = "Qwen3.5-35B-A3B-MTP-ONLY-Q4_K_M.gguf"
+DEFAULT_QWEN35_VARIANT = "official"
 DEFAULT_SCENARIO_ID = "code_vision_pro"
+
+
+def repo_has_builtin_mtp(repo_id: str) -> bool:
+    """Detect whether a HuggingFace GGUF repo embeds native MTP draft tensors inside the main model."""
+    low = (repo_id or "").strip().lower()
+    if not low or "mtp-only" in low:
+        return False
+    fam = detect_model_family(low)
+    if fam == "qwen4":
+        return True
+    if fam == "qwen3.5":
+        return ("native-mtp" in low) or ("mtp-gguf" in low) or ("-mtp-" in low)
+    return False
 
 
 def detect_model_family(repo_id: str) -> str:
@@ -102,6 +123,12 @@ EXTERNAL_MTP_PRESETS: List[Dict[str, str]] = [
         "repo": DEFAULT_MTP_REPO,
         "file": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
         "label": "Qwen4 外挂官方 MTP Q8_0（1.87 GiB · 最高接受率 1.63x · Pro 推荐）",
+    },
+    {
+        "id": "qwen35-mtp-only-q4km",
+        "repo": DEFAULT_QWEN35_EXTERNAL_MTP_REPO,
+        "file": DEFAULT_QWEN35_EXTERNAL_MTP_FILE,
+        "label": "Qwen3.5 外挂 MTP-ONLY Q4_K_M（1.51 GiB · 补齐 HauhauCS 等无内置 MTP 仓 · 实验版）",
     },
 ]
 
@@ -345,23 +372,85 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
     },
     {
         "id": "qwen35-35b-a3b",
-        "label": "Qwen3.5-35B-A3B MoE (Unsloth GGUF · 3-bit 全显存 · SWE-bench 69.2%)",
-        "repo_id": "unsloth/Qwen3.5-35B-A3B-GGUF",
+        "label": "Qwen3.5-35B-A3B 官方内置 MTP (Unsloth MTP-GGUF · 35.51B · SWE-bench 69.2%)",
+        "repo_id": DEFAULT_QWEN35_MTP_REPO,
         "model_alias": "qwen3.5-35b-a3b",
         "family": "qwen3.5",
         "is_qwen4": False,
-        "default_quant_free": "UD-IQ3_XXS",
+        "builtin_mtp": True,
+        "default_quant_free": "UD-Q2_K_XL",
         "default_quant_pro": "UD-IQ4_XS",
-        "default_mtp_draft_max": 0,
+        "default_mtp_draft_max": 3,
         "quants": [
-            {"id": "UD-IQ3_XXS", "label": "UD-IQ3_XXS (12.18 GiB · Free T4 全显存+视觉推荐)", "patterns": ["*UD-IQ3_XXS*.gguf"]},
-            {"id": "UD-IQ3_S", "label": "UD-IQ3_S (12.65 GiB · Free T4 高精度)", "patterns": ["*UD-IQ3_S*.gguf"]},
-            {"id": "UD-IQ4_XS", "label": "UD-IQ4_XS (16.29 GiB · Pro L4 推荐)", "patterns": ["*UD-IQ4_XS*.gguf"]},
-            {"id": "UD-Q4_K_XL", "label": "UD-Q4_K_XL (20.71 GiB · Pro/A100 推荐)", "patterns": ["*UD-Q4_K_XL*.gguf"]},
+            {"id": "UD-Q2_K_XL", "label": "UD-Q2_K_XL (11.71 GiB · Free T4 纯文本+内置 MTP 稳健默认)", "patterns": ["*UD-Q2_K_XL*.gguf"]},
+            {"id": "UD-IQ2_M", "label": "UD-IQ2_M (11.07 GiB · Free T4 看图+内置 MTP 共存推荐)", "patterns": ["*UD-IQ2_M*.gguf"]},
+            {"id": "UD-IQ3_XXS", "label": "UD-IQ3_XXS (13.10 GiB · Free T4 高精度贴边 A/B 档)", "patterns": ["*UD-IQ3_XXS*.gguf"]},
+            {"id": "UD-IQ4_XS", "label": "UD-IQ4_XS (16.93 GiB · Pro L4 推荐)", "patterns": ["*UD-IQ4_XS*.gguf"]},
+            {"id": "UD-Q4_K_XL", "label": "UD-Q4_K_XL (21.50 GiB · Pro/A100 推荐)", "patterns": ["*UD-Q4_K_XL*.gguf"]},
         ],
-        "mmproj_repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
+        "mmproj_repo": DEFAULT_QWEN35_MTP_REPO,
         "mmproj_file": "mmproj-F16.gguf",
-        "notes": "无 Qwen4 的 20B N-gram 内存黑洞，Free T4 可用 3-bit 全显存运行 + 原生视觉，中文与 Codex/Claude Code Agent 工具调用极稳。",
+        "notes": "Unsloth 官方内置 MTP 版（35.51B），llama.cpp b13098 原生支持 draft-mtp 投机加速且与视觉 --mmproj 共存，无 Qwen4 大表内存瓶颈。",
+    },
+    {
+        "id": "qwen35-35b-a3b-heretic",
+        "label": "Qwen3.5-35B-A3B Heretic-v2 无审查 (原生内置 MTP 完整保留 · 14% 拒答)",
+        "repo_id": DEFAULT_QWEN35_HERETIC_I1_REPO,
+        "model_alias": "qwen3.5-35b-a3b-heretic",
+        "family": "qwen3.5",
+        "is_qwen4": False,
+        "builtin_mtp": True,
+        "default_quant_free": "i1-Q2_K",
+        "default_quant_pro": "i1-Q2_K",
+        "default_mtp_draft_max": 3,
+        "quants": [
+            {"id": "i1-Q2_K", "label": "i1-Q2_K (12.34 GiB · Free T4 原生 MTP 完整保留)", "patterns": ["*i1-Q2_K*.gguf"]},
+            {"id": "i1-IQ2_M", "label": "i1-IQ2_M (11.5 GiB · Free T4 轻量档)", "patterns": ["*i1-IQ2_M*.gguf"]},
+        ],
+        "mmproj_repo": DEFAULT_QWEN35_HERETIC_STATIC_REPO,
+        "mmproj_file": "Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved.mmproj-Q8_0.gguf",
+        "notes": "完整保留 785 个原生 MTP 张量（35.51B，KL=0.0487，拒答率 14% vs 原版 92%），开看图自动跨仓挂载同源 mmproj-Q8_0（0.57 GiB），绝不偷换模型。",
+    },
+    {
+        "id": "qwen35-35b-a3b-heretic-pro",
+        "label": "Qwen3.5-35B-A3B Heretic-v2 无审查 Pro (llmfan46 原生 MTP 高精度)",
+        "repo_id": DEFAULT_QWEN35_HERETIC_PRO_REPO,
+        "model_alias": "qwen3.5-35b-a3b-heretic",
+        "family": "qwen3.5",
+        "is_qwen4": False,
+        "builtin_mtp": True,
+        "default_quant_free": "Q3_K_M",
+        "default_quant_pro": "Q3_K_M",
+        "default_mtp_draft_max": 3,
+        "quants": [
+            {"id": "Q3_K_M", "label": "Q3_K_M (16.08 GiB · Pro L4 推荐)", "patterns": ["*Q3_K_M*.gguf"]},
+            {"id": "Q4_K_S", "label": "Q4_K_S (19.03 GiB · Pro L4/A100 高精度)", "patterns": ["*Q4_K_S*.gguf"]},
+        ],
+        "mmproj_repo": DEFAULT_QWEN35_HERETIC_PRO_REPO,
+        "mmproj_file": "mmproj-BF16.gguf",
+        "notes": "llmfan46 原生 MTP 保留版，适配 Pro L4 24GB 显存。",
+    },
+    {
+        "id": "qwen35-35b-a3b-hauhaucs",
+        "label": "Qwen3.5-35B-A3B HauhauCS 零拒答 (外挂 MTP-ONLY 实验版 · 0/465 拒答)",
+        "repo_id": DEFAULT_QWEN35_HAUHAUCS_REPO,
+        "model_alias": "qwen3.5-35b-a3b-hauhaucs",
+        "family": "qwen3.5",
+        "is_qwen4": False,
+        "builtin_mtp": False,
+        "default_quant_free": "IQ2_M",
+        "default_quant_pro": "IQ4_XS",
+        "default_mtp_draft_max": 3,
+        "default_mtp_repo": DEFAULT_QWEN35_EXTERNAL_MTP_REPO,
+        "default_mtp_file_free": DEFAULT_QWEN35_EXTERNAL_MTP_FILE,
+        "default_mtp_file_pro": DEFAULT_QWEN35_EXTERNAL_MTP_FILE,
+        "quants": [
+            {"id": "IQ2_M", "label": "IQ2_M (10.74 GiB · Free T4 + 外挂 MTP-ONLY 1.51 GiB)", "patterns": ["*IQ2_M*.gguf"]},
+            {"id": "IQ4_XS", "label": "IQ4_XS (17.37 GiB · Pro L4 + 外挂 MTP-ONLY)", "patterns": ["*IQ4_XS*.gguf"]},
+        ],
+        "mmproj_repo": DEFAULT_QWEN35_HAUHAUCS_REPO,
+        "mmproj_file": "mmproj-Qwen3.5-35B-A3B-Uncensored-HauhauCS-Aggressive-f16.gguf",
+        "notes": "社区高下载 Aggressive 零拒答版（0/465 拒答，34.66B 无原生 MTP），跨仓外挂 a4lg MTP-ONLY Q4_K_M；外挂草案头源自官方基座且多占约 0.8~1.0G 显存，建议实机测速验证。",
     },
 ]
 
@@ -392,15 +481,16 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
     },
     {
         "id": "qwen_agent_cn",
-        "badge": "Agent 专精",
+        "badge": "MTP / 无审查",
         "icon": "🛠️",
         "title": "中文 / Codex & Claude 专精",
-        "subtitle": "Qwen3.5-35B-A3B · 3-bit 全显存 + 原生视觉",
-        "speed_hint": "55–75 tok/s · SWE-bench 69.2%",
-        "desc": "无 Qwen4 20B 大表爆内存问题，保留 Qwen 系顶尖中文理解与编码 Agent 工具调用稳定性。",
-        "default_vision": True,
+        "subtitle": "Qwen3.5-35B-A3B · 原生 MTP 加速 + 原版 / 无审查三选一",
+        "speed_hint": "内置 MTP n=3 · 纯文本 / 视觉共存",
+        "desc": "无 Qwen4 大表内存瓶颈：官方原版与 Heretic-v2 均内置原生 MTP 投机加速，HauhauCS 零拒答版支持外挂 MTP-ONLY。",
+        "default_vision": False,
         "supports_vision": True,
-        "supports_uncensored": False,
+        "supports_uncensored": True,
+        "default_qwen35_variant": DEFAULT_QWEN35_VARIANT,
     },
     {
         "id": "qwen4_fast_uncensored",
@@ -425,6 +515,7 @@ def resolve_scenario_deploy_config(
     enable_vision: Optional[bool] = None,
     uncensored: Optional[bool] = None,
     qwen4_variant: str = "",
+    qwen35_variant: str = "",
 ) -> Dict[str, Any]:
     """Resolve a user-facing 1-click scenario card into an exact, validated deploy parameter dict."""
     sid = (scenario_id or DEFAULT_SCENARIO_ID).strip().lower()
@@ -457,19 +548,60 @@ def resolve_scenario_deploy_config(
         }
 
     if sid == "qwen_agent_cn":
-        vis = True if enable_vision is None else bool(enable_vision)
+        vis = False if enable_vision is None else bool(enable_vision)
+        var35 = str(qwen35_variant or "").strip().lower()
+        if var35 not in {"official", "heretic", "hauhaucs"}:
+            var35 = "heretic" if uncensored is True else DEFAULT_QWEN35_VARIANT
+
+        if var35 == "heretic":
+            if is_pro:
+                q35_repo = DEFAULT_QWEN35_HERETIC_PRO_REPO
+                q35_quant = "Q3_K_M"
+                q35_mm_repo = DEFAULT_QWEN35_HERETIC_PRO_REPO
+                q35_mm_file = "mmproj-BF16.gguf"
+            else:
+                q35_repo = DEFAULT_QWEN35_HERETIC_I1_REPO
+                q35_quant = "i1-Q2_K"
+                q35_mm_repo = DEFAULT_QWEN35_HERETIC_STATIC_REPO
+                q35_mm_file = "Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved.mmproj-Q8_0.gguf"
+            q35_alias = "qwen3.5-35b-a3b-heretic"
+            q35_builtin_mtp = True
+            q35_mtp_repo = ""
+            q35_mtp_file = ""
+        elif var35 == "hauhaucs":
+            q35_repo = DEFAULT_QWEN35_HAUHAUCS_REPO
+            q35_alias = "qwen3.5-35b-a3b-hauhaucs"
+            q35_quant = "IQ4_XS" if is_pro else "IQ2_M"
+            q35_mm_repo = DEFAULT_QWEN35_HAUHAUCS_REPO
+            q35_mm_file = "mmproj-Qwen3.5-35B-A3B-Uncensored-HauhauCS-Aggressive-f16.gguf"
+            q35_builtin_mtp = False
+            q35_mtp_repo = DEFAULT_QWEN35_EXTERNAL_MTP_REPO
+            q35_mtp_file = DEFAULT_QWEN35_EXTERNAL_MTP_FILE
+        else:
+            var35 = "official"
+            q35_repo = DEFAULT_QWEN35_MTP_REPO
+            q35_alias = "qwen3.5-35b-a3b"
+            q35_quant = "UD-IQ4_XS" if is_pro else ("UD-IQ2_M" if vis else "UD-Q2_K_XL")
+            q35_mm_repo = DEFAULT_QWEN35_MTP_REPO
+            q35_mm_file = "mmproj-F16.gguf"
+            q35_builtin_mtp = True
+            q35_mtp_repo = ""
+            q35_mtp_file = ""
+
         return {
             "scenario_id": "qwen_agent_cn",
-            "model_repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
-            "model_alias": "qwen3.5-35b-a3b",
-            "quant": "UD-IQ4_XS" if is_pro else "UD-IQ3_XXS",
+            "qwen35_variant": var35,
+            "model_repo": q35_repo,
+            "model_alias": q35_alias,
+            "quant": q35_quant,
             "ctx_size": 32768 if is_pro else 16384,
             "enable_vision": vis,
-            "mmproj_repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
-            "mmproj_file": "mmproj-F16.gguf",
-            "mtp_draft_max": 0,
-            "mtp_model_repo": "",
-            "mtp_model_file": "",
+            "mmproj_repo": q35_mm_repo,
+            "mmproj_file": q35_mm_file,
+            "builtin_mtp": q35_builtin_mtp,
+            "mtp_draft_max": 3,
+            "mtp_model_repo": q35_mtp_repo,
+            "mtp_model_file": q35_mtp_file,
             "kv_cache_type": "q8_0" if is_pro else "q4_0",
             "sampling_profile": "coding",
             "cache_reuse": 256,
@@ -656,7 +788,7 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
         if "lora" in base_low or "lora" in dir_parts_low:
             lora_files.append(norm_fn)
             continue
-        if "mtp" in dir_parts_low or base_low.startswith("mtp-"):
+        if "mtp" in dir_parts_low or base_low.startswith("mtp-") or "mtp-only" in base_low:
             mtp_files.append(norm_fn)
             continue
 
@@ -837,7 +969,9 @@ def build_codex_model_catalog() -> Dict[str, Any]:
         ("gemma4-26b-a4b", "Gemma 4 26B-A4B (Colab Free/Pro)", "Google", 1000, 16384, ["text", "image"], "Colab Studio 主力推荐：Gemma 4 26B-A4B MoE（3.8B 激活 + MTP + 看图，Free T4 16K 紧凑配置）"),
         ("gemma4-26b-a4b-qat", "Gemma 4 26B-A4B QAT (Colab Free/Pro)", "Google", 990, 16384, ["text", "image"], "Gemma 4 26B-A4B 官方 QAT 4-bit 无损版（Free T4 16K 紧凑配置）"),
         ("gemma4-12b-qat", "Gemma 4 12B QAT (Colab 32K Long)", "Google", 980, 32768, ["text", "image"], "Gemma 4 12B QAT 长上下文专精（Free T4 原生 32K + 3.1× MTP）"),
-        ("qwen3.5-35b-a3b", "Qwen3.5-35B-A3B (Colab Free/Pro)", "Qwen", 970, 16384, ["text", "image"], "Qwen3.5-35B-A3B MoE（Free T4 16K 紧凑配置，编码与中文专精）"),
+        ("qwen3.5-35b-a3b", "Qwen3.5-35B-A3B MTP (Colab Free/Pro)", "Qwen", 970, 16384, ["text", "image"], "Qwen3.5-35B-A3B 官方内置 MTP 版（Free T4 16K 紧凑配置，编码与中文专精）"),
+        ("qwen3.5-35b-a3b-heretic", "Qwen3.5-35B-A3B Heretic-v2 (无审查原生 MTP)", "Qwen", 968, 16384, ["text", "image"], "Qwen3.5-35B-A3B Heretic-v2 原生 MTP 无审查版（Free T4 16K 紧凑配置）"),
+        ("qwen3.5-35b-a3b-hauhaucs", "Qwen3.5-35B-A3B HauhauCS (零拒答实验版)", "Qwen", 965, 16384, ["text", "image"], "Qwen3.5-35B-A3B HauhauCS 零拒答版 + 外挂 MTP-ONLY（Free T4 16K 紧凑配置）"),
         ("qwen4-35b-a3b", "Qwen4-35B-A3B (Colab Free/Pro)", "Qwen", 960, 16384, ["text", "image"], "Qwen4-35B-A3B 官方原版（Free T4 16K 紧凑配置）"),
         ("qwen4-35b-a3b-sc117", "Qwen4-35B-A3B SC117 (无审查满速)", "Qwen", 955, 16384, ["text", "image"], "Qwen4-35B-A3B SC117 原位融合无审查版（Free T4 16K 紧凑配置）"),
         ("qwen4-35b-a3b-openuncensored", "Qwen4-35B-A3B OpenUncensored (短剧)", "Qwen", 950, 16384, ["text", "image"], "Qwen4-35B-A3B OpenUncensored 原位融合版（Free T4 16K 紧凑配置）"),

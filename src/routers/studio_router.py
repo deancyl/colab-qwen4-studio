@@ -137,6 +137,7 @@ def create_studio_router(
         "preferred_mode",
         "active_scenario",
         "default_qwen4_variant",
+        "default_qwen35_variant",
         "default_model_repo",
         "default_quant_free",
         "default_quant_pro",
@@ -260,6 +261,7 @@ def create_studio_router(
                 "preferred_mode": str(cfg.get("preferred_mode") or "free"),
                 "active_scenario": str(cfg.get("active_scenario") or DEFAULT_SCENARIO_ID),
                 "default_qwen4_variant": str(cfg.get("default_qwen4_variant") or "sc117"),
+                "default_qwen35_variant": str(cfg.get("default_qwen35_variant") or "official"),
                 "default_model_repo": str(cfg.get("default_model_repo") or DEFAULT_MODEL_REPO),
                 "default_quant_free": str(cfg.get("default_quant_free") or "UD-IQ2_XXS"),
                 "default_quant_pro": str(cfg.get("default_quant_pro") or "UD-IQ3_XXS"),
@@ -471,6 +473,8 @@ def create_studio_router(
                     updates["active_scenario"] = str(st.get("scenario_id") or p.get("scenario_id") or "")
                 if st.get("qwen4_variant") or p.get("qwen4_variant"):
                     updates["default_qwen4_variant"] = str(st.get("qwen4_variant") or p.get("qwen4_variant") or "sc117")
+                if st.get("qwen35_variant") or p.get("qwen35_variant"):
+                    updates["default_qwen35_variant"] = str(st.get("qwen35_variant") or p.get("qwen35_variant") or "official")
                 _persist_local_cfg(updates)
             return res
         except (ValueError, RuntimeError, BridgeAdapterError) as exc:

@@ -4413,11 +4413,12 @@ class TestMultiModelAndGemma4MtpV005(unittest.TestCase):
         self.assertEqual(s2["kv_cache_type"], "q8_0")
         self.assertIn("mtp-gemma-4-12B", s2["mtp_model_file"])
 
-        # Scenario 3: qwen_agent_cn -> Qwen3.5-35B-A3B UD-IQ3_XXS
+        # Scenario 3: qwen_agent_cn -> Qwen3.5-35B-A3B Official Built-in MTP (v0.1.6: vision uses UD-IQ2_M + MTP ON)
         s3 = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", enable_vision=True)
-        self.assertEqual(s3["model_repo"], "unsloth/Qwen3.5-35B-A3B-GGUF")
-        self.assertEqual(s3["quant"], "UD-IQ3_XXS")
-        self.assertEqual(s3["mtp_draft_max"], 0)
+        self.assertEqual(s3["model_repo"], "unsloth/Qwen3.5-35B-A3B-MTP-GGUF")
+        self.assertEqual(s3["quant"], "UD-IQ2_M")
+        self.assertTrue(s3["builtin_mtp"])
+        self.assertEqual(s3["mtp_draft_max"], 3)
 
         # Scenario 4: qwen4_fast_uncensored -> fused SC117 (default) / OpenUncensored / official, zero LoRA slowdown
         s4_default = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", enable_vision=False)
@@ -7074,6 +7075,203 @@ class StrataDFlash2AndTcV015Tests(unittest.TestCase):
             self.assertTrue(st["ready"])
             self.assertEqual(st["stage"], "ready")
             self.assertGreaterEqual(calls["n"], 8)
+
+
+class Qwen35MtpAndUncensoredV016Tests(unittest.TestCase):
+    """Red-first TDD tests for v0.1.6: Qwen3.5-35B-A3B Official MTP + Heretic-v2 Native MTP + HauhauCS External MTP."""
+
+    def test_01_qwen35_three_variants_free_and_pro_resolution(self):
+        from core.model_catalog import resolve_scenario_deploy_config
+
+        # 1) Official Built-in MTP: default vision=False -> UD-Q2_K_XL, builtin_mtp=True, mtp_draft_max=3
+        s_off_free = resolve_scenario_deploy_config("qwen_agent_cn", mode="free")
+        self.assertEqual(s_off_free["qwen35_variant"], "official")
+        self.assertEqual(s_off_free["model_repo"], "unsloth/Qwen3.5-35B-A3B-MTP-GGUF")
+        self.assertEqual(s_off_free["quant"], "UD-Q2_K_XL")
+        self.assertFalse(s_off_free["enable_vision"])
+        self.assertTrue(s_off_free["builtin_mtp"])
+        self.assertEqual(s_off_free["mtp_draft_max"], 3)
+        self.assertEqual(s_off_free["mtp_model_file"], "")
+
+        # Official Free + Vision: UD-IQ2_M + mmproj-F16, MTP stays ON (no fake mutex)
+        s_off_vis = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", enable_vision=True, qwen35_variant="official")
+        self.assertEqual(s_off_vis["model_repo"], "unsloth/Qwen3.5-35B-A3B-MTP-GGUF")
+        self.assertEqual(s_off_vis["quant"], "UD-IQ2_M")
+        self.assertTrue(s_off_vis["enable_vision"])
+        self.assertEqual(s_off_vis["mmproj_file"], "mmproj-F16.gguf")
+        self.assertTrue(s_off_vis["builtin_mtp"])
+        self.assertEqual(s_off_vis["mtp_draft_max"], 3)
+
+        # Official Pro -> UD-IQ4_XS
+        s_off_pro = resolve_scenario_deploy_config("qwen_agent_cn", mode="pro", qwen35_variant="official")
+        self.assertEqual(s_off_pro["quant"], "UD-IQ4_XS")
+        self.assertEqual(s_off_pro["ctx_size"], 32768)
+        self.assertEqual(s_off_pro["mtp_draft_max"], 3)
+
+        # 2) Heretic-v2 Native MTP: Free i1-Q2_K, Vision uses cross-repo static mmproj-Q8_0 (NEVER substitutes HauhauCS!)
+        s_her_vis = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", enable_vision=True, qwen35_variant="heretic")
+        self.assertEqual(s_her_vis["qwen35_variant"], "heretic")
+        self.assertEqual(s_her_vis["model_repo"], "mradermacher/Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved-i1-GGUF")
+        self.assertEqual(s_her_vis["model_alias"], "qwen3.5-35b-a3b-heretic")
+        self.assertEqual(s_her_vis["quant"], "i1-Q2_K")
+        self.assertEqual(s_her_vis["mmproj_repo"], "mradermacher/Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved-GGUF")
+        self.assertIn("mmproj-Q8_0.gguf", s_her_vis["mmproj_file"])
+        self.assertTrue(s_her_vis["builtin_mtp"])
+        self.assertEqual(s_her_vis["mtp_draft_max"], 3)
+
+        # Heretic-v2 Pro -> llmfan46 Q3_K_M + mmproj-BF16
+        s_her_pro = resolve_scenario_deploy_config("qwen_agent_cn", mode="pro", enable_vision=True, qwen35_variant="heretic")
+        self.assertEqual(s_her_pro["model_repo"], "llmfan46/Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved-GGUF")
+        self.assertEqual(s_her_pro["quant"], "Q3_K_M")
+        self.assertEqual(s_her_pro["mmproj_file"], "mmproj-BF16.gguf")
+        self.assertTrue(s_her_pro["builtin_mtp"])
+
+        # 3) HauhauCS Aggressive + external a4lg MTP-ONLY
+        s_hau_free = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", enable_vision=False, qwen35_variant="hauhaucs")
+        self.assertEqual(s_hau_free["qwen35_variant"], "hauhaucs")
+        self.assertEqual(s_hau_free["model_repo"], "HauhauCS/Qwen3.5-35B-A3B-Uncensored-HauhauCS-Aggressive")
+        self.assertEqual(s_hau_free["quant"], "IQ2_M")
+        self.assertFalse(s_hau_free["builtin_mtp"])
+        self.assertEqual(s_hau_free["mtp_draft_max"], 3)
+        self.assertEqual(s_hau_free["mtp_model_repo"], "a4lg/Qwen3.5-35B-A3B-MTP-ONLY-GGUF")
+        self.assertEqual(s_hau_free["mtp_model_file"], "Qwen3.5-35B-A3B-MTP-ONLY-Q4_K_M.gguf")
+
+        s_hau_pro = resolve_scenario_deploy_config("qwen_agent_cn", mode="pro", qwen35_variant="hauhaucs")
+        self.assertEqual(s_hau_pro["quant"], "IQ4_XS")
+        self.assertEqual(s_hau_pro["mtp_model_repo"], "a4lg/Qwen3.5-35B-A3B-MTP-ONLY-GGUF")
+
+    def test_02_runtime_manager_builtin_mtp_and_cross_repo_external_mtp(self):
+        from core.model_catalog import parse_gguf_siblings, repo_has_builtin_mtp
+
+        self.assertTrue(repo_has_builtin_mtp("unsloth/Qwen3.5-35B-A3B-MTP-GGUF"))
+        self.assertTrue(repo_has_builtin_mtp("mradermacher/Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved-i1-GGUF"))
+        self.assertFalse(repo_has_builtin_mtp("HauhauCS/Qwen3.5-35B-A3B-Uncensored-HauhauCS-Aggressive"))
+
+        # parse_gguf_siblings should classify a4lg MTP-ONLY file as mtp_files, not main quant
+        parsed = parse_gguf_siblings(
+            "a4lg/Qwen3.5-35B-A3B-MTP-ONLY-GGUF",
+            ["Qwen3.5-35B-A3B-MTP-ONLY-Q4_K_M.gguf", "Qwen3.5-35B-A3B-MTP-ONLY-Q8_0.gguf"],
+        )
+        self.assertEqual(len(parsed["mtp_files"]), 2)
+        self.assertEqual(len(parsed["quants"]), 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            accounts = [{"account": "free-1", "tier": "free"}]
+
+            # Built-in MTP Qwen3.5: builtin_mtp=True, mtp_draft_max=3, no external file required, strata rejected on Free T4
+            plan_off = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free-1"],
+                    "model_repo": "unsloth/Qwen3.5-35B-A3B-MTP-GGUF",
+                    "quant": "UD-Q2_K_XL",
+                    "engine": "strata",
+                },
+                accounts=accounts,
+            )
+            self.assertTrue(plan_off["builtin_mtp"])
+            self.assertEqual(plan_off["mtp_draft_max"], 3)
+            self.assertEqual(plan_off["mtp_model_file"], "")
+            self.assertEqual(plan_off["engine"], "llama.cpp")
+
+            # Cross-repo external MTP for HauhauCS: must resolve mtp_model_repo to a4lg, NOT HauhauCS
+            plan_hau = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free-1"],
+                    "model_repo": "HauhauCS/Qwen3.5-35B-A3B-Uncensored-HauhauCS-Aggressive",
+                    "quant": "IQ2_M",
+                },
+                accounts=accounts,
+            )
+            self.assertFalse(plan_hau["builtin_mtp"])
+            self.assertEqual(plan_hau["mtp_draft_max"], 3)
+            self.assertEqual(plan_hau["mtp_model_repo"], "a4lg/Qwen3.5-35B-A3B-MTP-ONLY-GGUF")
+            self.assertEqual(plan_hau["mtp_model_file"], "Qwen3.5-35B-A3B-MTP-ONLY-Q4_K_M.gguf")
+
+    def test_03_build_llama_cmd_qwen35_builtin_and_external_mtp(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script({"model_family": "qwen3.5", "builtin_mtp": True})
+        ns: Dict[str, Any] = {"__name__": "__test_qwen35_v016__"}
+        exec(compile(script, "<remote_worker_qwen35_v016>", "exec"), ns)
+        assemble = ns["_assemble_llama_cmd"]
+
+        # Qwen3.5 Built-in MTP + Vision: both --spec-type draft-mtp and --mmproj emitted, NO --swa-full / --lazy-mode / --cache-reuse
+        cmd_builtin = assemble(
+            server_dir="/tmp/llama",
+            model_file="/tmp/qwen35.gguf",
+            model_alias="qwen3.5-35b-a3b",
+            is_qwen4=False,
+            model_family="qwen3.5",
+            builtin_mtp=True,
+            use_ctx=16384,
+            ubatch=512,
+            kv_cache_type="q4_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=3,
+            external_mtp_path="",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=True,
+            mmproj_file="/tmp/mmproj.gguf",
+            api_key="k",
+        )
+        self.assertIn("--spec-type", cmd_builtin)
+        self.assertIn("draft-mtp", cmd_builtin)
+        self.assertIn("--mmproj", cmd_builtin)
+        self.assertNotIn("--swa-full", cmd_builtin)
+        self.assertNotIn("--lazy-mode", cmd_builtin)
+        self.assertNotIn("--cache-reuse", cmd_builtin)
+        self.assertNotIn("-md", cmd_builtin)
+
+        # Qwen3.5 External MTP-ONLY (-md + -ngld 99)
+        cmd_ext = assemble(
+            server_dir="/tmp/llama",
+            model_file="/tmp/hauhaucs.gguf",
+            model_alias="qwen3.5-35b-a3b-hauhaucs",
+            is_qwen4=False,
+            model_family="qwen3.5",
+            builtin_mtp=False,
+            use_ctx=16384,
+            ubatch=1024,
+            kv_cache_type="q4_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=3,
+            external_mtp_path="/tmp/mtp-only.gguf",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="k",
+        )
+        self.assertIn("--spec-type", cmd_ext)
+        self.assertIn("-md", cmd_ext)
+        self.assertIn("/tmp/mtp-only.gguf", cmd_ext)
+        self.assertIn("-ngld", cmd_ext)
+        self.assertIn("--cache-reuse", cmd_ext)
+        self.assertNotIn("--swa-full", cmd_ext)
+
+    def test_04_ui_qwen35_variant_selector_wiring(self):
+        root = Path(__file__).resolve().parent.parent
+        html = (root / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js = (root / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("wrap-qwen35-variant", html)
+        for val in ('value="official"', 'value="heretic"', 'value="hauhaucs"'):
+            self.assertIn(val, html)
+        self.assertIn("qwen35Variant", js)
+        self.assertIn("qwen35_variant", js)
 
 
 if __name__ == "__main__":

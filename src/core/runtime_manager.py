@@ -24,6 +24,7 @@ try:
         get_preset_by_repo,
         is_compatible_external_mtp,
         normalize_hf_repo_id,
+        repo_has_builtin_mtp,
         resolve_quant_patterns,
     )
     from .pro_ssh_tunnel import ProSshTunnelManager
@@ -42,6 +43,7 @@ except (ImportError, ValueError):
         get_preset_by_repo,
         is_compatible_external_mtp,
         normalize_hf_repo_id,
+        repo_has_builtin_mtp,
         resolve_quant_patterns,
     )
     from core.pro_ssh_tunnel import ProSshTunnelManager  # type: ignore
@@ -487,7 +489,14 @@ class RuntimeManager:
         is_qwen4 = bool(payload.get("is_qwen4", model_family == "qwen4"))
         if is_qwen4 and model_family != "qwen4":
             model_family = "qwen4"
+        default_builtin_mtp = bool(
+            preset.get("builtin_mtp")
+            if (preset and preset.get("builtin_mtp") is not None)
+            else (is_qwen4 or repo_has_builtin_mtp(model_repo))
+        )
+        builtin_mtp = bool(payload.get("builtin_mtp", default_builtin_mtp))
         scenario_id = str(payload.get("scenario_id") or "").strip().lower()
+        qwen35_variant = str(payload.get("qwen35_variant") or "").strip().lower()
 
         def _opt_int(raw_val: Any, default_val: int) -> int:
             if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
@@ -541,7 +550,7 @@ class RuntimeManager:
 
         if preset and preset.get("default_mtp_draft_max") is not None:
             default_mtp = int(preset["default_mtp_draft_max"])
-        elif is_qwen4:
+        elif builtin_mtp:
             default_mtp = int(self.cfg.get("default_mtp_draft_max") if self.cfg.get("default_mtp_draft_max") is not None else 3)
         elif model_family == "gemma4":
             default_mtp = 4
@@ -553,7 +562,7 @@ class RuntimeManager:
         mtp_auto_corrected = False
         if raw_mtp_file is None or (isinstance(raw_mtp_file, str) and not raw_mtp_file.strip()):
             auto_mtp_file = ""
-            if mtp_draft_max > 0 and preset and (not is_qwen4):
+            if mtp_draft_max > 0 and preset and (not builtin_mtp):
                 auto_mtp_file = str(
                     preset.get("default_mtp_file_pro" if mode == "pro" else "default_mtp_file_free") or ""
                 ).strip()
@@ -561,7 +570,7 @@ class RuntimeManager:
         else:
             mtp_model_file = str(raw_mtp_file).strip().replace("\\", "/")
             if mtp_model_file and not is_compatible_external_mtp(model_repo, model_family, mtp_model_file):
-                if mtp_draft_max > 0 and preset and (not is_qwen4):
+                if mtp_draft_max > 0 and preset and (not builtin_mtp):
                     mtp_model_file = str(
                         preset.get("default_mtp_file_pro" if mode == "pro" else "default_mtp_file_free") or ""
                     ).strip()
@@ -572,7 +581,11 @@ class RuntimeManager:
         if mtp_model_file:
             if ".." in mtp_model_file or mtp_model_file.startswith("/") or not _MTP_FILE_RE.fullmatch(mtp_model_file):
                 raise ValueError(f"非法的外挂 MTP 模型文件路径: {mtp_model_file}")
-            default_mtp_repo_for_model = model_repo if (not is_qwen4) else DEFAULT_MTP_REPO
+            default_mtp_repo_for_model = (
+                str(preset.get("default_mtp_repo") or "").strip()
+                if (preset and preset.get("default_mtp_repo"))
+                else (model_repo if (not is_qwen4) else DEFAULT_MTP_REPO)
+            )
             raw_mtp_repo = (
                 default_mtp_repo_for_model
                 if mtp_auto_corrected
@@ -686,8 +699,10 @@ class RuntimeManager:
             "mmproj_file": mmproj_file,
             "model_family": model_family,
             "is_qwen4": is_qwen4,
+            "builtin_mtp": builtin_mtp,
             "scenario_id": scenario_id,
             "qwen4_variant": qwen4_variant,
+            "qwen35_variant": qwen35_variant,
             "ctx_size": ctx_size,
             "enable_vision": enable_vision,
             "enable_tunnel": bool(payload.get("enable_tunnel", self.cfg.get("default_enable_tunnel", False))),
@@ -849,9 +864,10 @@ class RuntimeManager:
                 "model_family": plan["model_family"],
                 "scenario_id": plan["scenario_id"],
                 "qwen4_variant": plan.get("qwen4_variant") or "",
+                "qwen35_variant": plan.get("qwen35_variant") or "",
                 "llama_tag": plan["llama_tag"],
-                "mtp_enabled": bool(plan["mtp_draft_max"] > 0 and (plan["is_qwen4"] or bool(plan["mtp_model_file"]))),
-                "mtp_mode": ("external" if plan["mtp_model_file"] else "builtin") if (plan["mtp_draft_max"] > 0 and (plan["is_qwen4"] or bool(plan["mtp_model_file"]))) else "off",
+                "mtp_enabled": bool(plan["mtp_draft_max"] > 0 and (plan.get("builtin_mtp", plan["is_qwen4"]) or bool(plan["mtp_model_file"]))),
+                "mtp_mode": ("external" if plan["mtp_model_file"] else "builtin") if (plan["mtp_draft_max"] > 0 and (plan.get("builtin_mtp", plan["is_qwen4"]) or bool(plan["mtp_model_file"]))) else "off",
                 "mtp_draft_max": plan["mtp_draft_max"],
                 "mtp_model_repo": plan["mtp_model_repo"],
                 "mtp_model_file": plan["mtp_model_file"],
@@ -1052,6 +1068,7 @@ class RuntimeManager:
             "mmproj_file": plan["mmproj_file"],
             "model_family": plan["model_family"],
             "is_qwen4": plan["is_qwen4"],
+            "builtin_mtp": bool(plan.get("builtin_mtp", plan["is_qwen4"])),
             "ctx_size": plan["ctx_size"],
             "enable_vision": plan["enable_vision"],
             "enable_tunnel": plan["enable_tunnel"],
