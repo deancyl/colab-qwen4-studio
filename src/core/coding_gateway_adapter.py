@@ -202,6 +202,7 @@ def resolve_thinking_params(
     text: str = "",
     *,
     has_attachments: bool = False,
+    model_name: str = "",
 ) -> Dict[str, Any]:
     """Resolve per-request llama-server thinking controls without ever degrading coding/math quality.
 
@@ -209,24 +210,35 @@ def resolve_thinking_params(
     family honors per-request fast/deep thinking toggles reliably.
     """
     m = str(mode or "auto").strip().lower()
+    mlow = str(model_name or "").strip().lower()
+    is_inkling = "inkling" in mlow
+    is_lfm2 = ("lfm2" in mlow) or ("lfm-2" in mlow) or ("lfm_2" in mlow)
+
     if m in {"deep", "high", "on", "thinking"}:
+        want_deep = True
+    elif m in {"fast", "off", "none", "direct"}:
+        want_deep = False
+    else:
+        # Auto mode: strictly bias toward FULL unlimited thinking for coding, math, attachments, multi-line, or substantive queries
+        cleaned = str(text or "").strip()
+        want_deep = bool(
+            has_attachments
+            or len(cleaned) >= 48
+            or "\n" in cleaned
+            or bool(_DEEP_CODE_MATH_RE.search(cleaned))
+        )
+
+    if is_inkling:
         return {
-            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"},
-            "reasoning_budget_tokens": -1,
+            "chat_template_kwargs": {"reasoning_effort": "high" if want_deep else "none"},
+            "reasoning_budget_tokens": -1 if want_deep else 0,
         }
-    if m in {"fast", "off", "none", "direct"}:
+    if is_lfm2:
         return {
-            "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
-            "reasoning_budget_tokens": 0,
+            "chat_template_kwargs": {},
+            "reasoning_budget_tokens": -1 if want_deep else 0,
         }
-    # Auto mode: strictly bias toward FULL unlimited thinking for coding, math, attachments, multi-line, or substantive queries
-    cleaned = str(text or "").strip()
-    if (
-        has_attachments
-        or len(cleaned) >= 48
-        or "\n" in cleaned
-        or bool(_DEEP_CODE_MATH_RE.search(cleaned))
-    ):
+    if want_deep:
         return {
             "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "high"},
             "reasoning_budget_tokens": -1,
@@ -237,10 +249,79 @@ def resolve_thinking_params(
     }
 
 
-def map_reasoning_effort_to_llama(effort: str, *, ctx_size: Optional[int] = None) -> Dict[str, Any]:
+def map_reasoning_effort_to_llama(
+    effort: str,
+    *,
+    ctx_size: Optional[int] = None,
+    model_name: str = "",
+) -> Dict[str, Any]:
     """Map OpenAI/Codex reasoning.effort levels to llama-server per-request thinking & budget."""
     e = str(effort or "").strip().lower()
     eff_ctx = int(ctx_size) if ctx_size is not None and int(ctx_size) > 0 else 0
+    mlow = str(model_name or "").strip().lower()
+    is_gpt_oss = ("gpt-oss" in mlow) or ("gpt_oss" in mlow)
+    is_inkling = "inkling" in mlow
+    is_lfm2 = ("lfm2" in mlow) or ("lfm-2" in mlow) or ("lfm_2" in mlow)
+
+    if is_inkling:
+        if e in {"none", "off", "disabled", "fast"}:
+            return {
+                "chat_template_kwargs": {"reasoning_effort": "none"},
+                "reasoning_budget_tokens": 0,
+            }
+        if e in {"minimal", "low"}:
+            return {
+                "chat_template_kwargs": {"reasoning_effort": "low"},
+                "reasoning_budget_tokens": 512,
+            }
+        if e == "medium":
+            budget = 1536 if (eff_ctx and eff_ctx <= 20480) else 2048
+            return {
+                "chat_template_kwargs": {"reasoning_effort": "medium"},
+                "reasoning_budget_tokens": budget,
+            }
+        if e in {"high", "xhigh", "max"}:
+            budget = 2560 if (eff_ctx and eff_ctx <= 20480) else (4096 if (eff_ctx and eff_ctx < 49152) else -1)
+            return {
+                "chat_template_kwargs": {"reasoning_effort": "high"},
+                "reasoning_budget_tokens": budget,
+            }
+        return {}
+
+    if is_lfm2:
+        if e in {"none", "off", "disabled", "fast"}:
+            return {"reasoning_budget_tokens": 0}
+        if e in {"minimal", "low"}:
+            return {"reasoning_budget_tokens": 512}
+        if e == "medium":
+            budget = 1536 if (eff_ctx and eff_ctx <= 20480) else 2048
+            return {"reasoning_budget_tokens": budget}
+        if e in {"high", "xhigh", "max"}:
+            budget = 2560 if (eff_ctx and eff_ctx <= 20480) else (4096 if (eff_ctx and eff_ctx < 49152) else -1)
+            return {"reasoning_budget_tokens": budget}
+        return {}
+
+    if is_gpt_oss:
+        # GPT-OSS Harmony template only supports low / medium / high (cannot disable thinking via "off")
+        if e in {"none", "off", "disabled", "minimal", "low"}:
+            return {
+                "chat_template_kwargs": {"reasoning_effort": "low"},
+                "reasoning_budget_tokens": 512,
+            }
+        if e == "medium":
+            budget = 1536 if (eff_ctx and eff_ctx <= 20480) else 2048
+            return {
+                "chat_template_kwargs": {"reasoning_effort": "medium"},
+                "reasoning_budget_tokens": budget,
+            }
+        if e in {"high", "xhigh", "max"}:
+            budget = 2560 if (eff_ctx and eff_ctx <= 20480) else (4096 if (eff_ctx and eff_ctx < 49152) else -1)
+            return {
+                "chat_template_kwargs": {"reasoning_effort": "high"},
+                "reasoning_budget_tokens": budget,
+            }
+        return {}
+
     if e in {"none", "off", "disabled"}:
         return {
             "chat_template_kwargs": {"enable_thinking": False, "reasoning_effort": "off"},
@@ -404,11 +485,16 @@ def apply_agent_coding_defaults(
         if not effort_raw and isinstance(reasoning_obj, dict):
             effort_raw = reasoning_obj.get("effort")
         if effort_raw:
-            mapped = map_reasoning_effort_to_llama(str(effort_raw), ctx_size=eff_ctx)
+            mapped = map_reasoning_effort_to_llama(
+                str(effort_raw),
+                ctx_size=eff_ctx,
+                model_name=str(out.get("model") or ""),
+            )
             if mapped:
                 ctk = dict(out.get("chat_template_kwargs") or {}) if isinstance(out.get("chat_template_kwargs"), dict) else {}
                 ctk.update(mapped.get("chat_template_kwargs") or {})
-                out["chat_template_kwargs"] = ctk
+                if ctk:
+                    out["chat_template_kwargs"] = ctk
                 if "reasoning_budget_tokens" in mapped:
                     out["reasoning_budget_tokens"] = mapped["reasoning_budget_tokens"]
 
@@ -1037,11 +1123,16 @@ def responses_req_to_chat_req(
     reasoning_obj = payload.get("reasoning") if isinstance(payload.get("reasoning"), dict) else {}
     effort = str(reasoning_obj.get("effort") or payload.get("reasoning_effort") or "").strip()
     if effort:
-        mapped = map_reasoning_effort_to_llama(effort, ctx_size=ctx_size)
+        mapped = map_reasoning_effort_to_llama(
+            effort,
+            ctx_size=ctx_size,
+            model_name=str(chat_req.get("model") or ""),
+        )
         if mapped:
             ctk = dict(chat_req.get("chat_template_kwargs") or {}) if isinstance(chat_req.get("chat_template_kwargs"), dict) else {}
             ctk.update(mapped.get("chat_template_kwargs") or {})
-            chat_req["chat_template_kwargs"] = ctk
+            if ctk:
+                chat_req["chat_template_kwargs"] = ctk
             if "reasoning_budget_tokens" in mapped:
                 chat_req["reasoning_budget_tokens"] = mapped["reasoning_budget_tokens"]
 
@@ -1796,11 +1887,20 @@ def anthropic_req_to_chat_req(payload: Dict[str, Any]) -> Dict[str, Any]:
     thinking_obj = payload.get("thinking")
     if isinstance(thinking_obj, dict):
         ttype = str(thinking_obj.get("type") or "").strip().lower()
+        mlow_ant = str(chat_req.get("model") or "").strip().lower()
+        is_inkling_ant = "inkling" in mlow_ant
+        is_lfm2_ant = ("lfm2" in mlow_ant) or ("lfm-2" in mlow_ant) or ("lfm_2" in mlow_ant)
         if ttype == "disabled":
-            chat_req["chat_template_kwargs"] = {"enable_thinking": False}
+            if is_inkling_ant:
+                chat_req["chat_template_kwargs"] = {"reasoning_effort": "none"}
+            elif not is_lfm2_ant:
+                chat_req["chat_template_kwargs"] = {"enable_thinking": False}
             chat_req["reasoning_budget_tokens"] = 0
         elif ttype == "enabled":
-            chat_req["chat_template_kwargs"] = {"enable_thinking": True}
+            if is_inkling_ant:
+                chat_req["chat_template_kwargs"] = {"reasoning_effort": "high"}
+            elif not is_lfm2_ant:
+                chat_req["chat_template_kwargs"] = {"enable_thinking": True}
             raw_budget = thinking_obj.get("budget_tokens")
             if raw_budget is not None:
                 try:

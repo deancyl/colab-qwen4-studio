@@ -106,6 +106,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "active_scenario": DEFAULT_SCENARIO_ID,
     "default_qwen4_variant": "sc117",
     "default_qwen35_variant": "official",
+    "default_long_doc_variant": "gemma4_12b",
     "default_strata_pack_tier": "auto",
     "default_model_repo": DEFAULT_MODEL_REPO,
     "default_quant_free": "UD-IQ2_XXS",

@@ -138,6 +138,7 @@ def create_studio_router(
         "active_scenario",
         "default_qwen4_variant",
         "default_qwen35_variant",
+        "default_long_doc_variant",
         "default_strata_pack_tier",
         "default_model_repo",
         "default_quant_free",
@@ -263,6 +264,7 @@ def create_studio_router(
                 "active_scenario": str(cfg.get("active_scenario") or DEFAULT_SCENARIO_ID),
                 "default_qwen4_variant": str(cfg.get("default_qwen4_variant") or "sc117"),
                 "default_qwen35_variant": str(cfg.get("default_qwen35_variant") or "official"),
+                "default_long_doc_variant": str(cfg.get("default_long_doc_variant") or "gemma4_12b"),
                 "default_strata_pack_tier": str(cfg.get("default_strata_pack_tier") or "auto"),
                 "default_model_repo": str(cfg.get("default_model_repo") or DEFAULT_MODEL_REPO),
                 "default_quant_free": str(cfg.get("default_quant_free") or "UD-IQ2_XXS"),
@@ -477,6 +479,8 @@ def create_studio_router(
                     updates["default_qwen4_variant"] = str(st.get("qwen4_variant") or p.get("qwen4_variant") or "sc117")
                 if st.get("qwen35_variant") or p.get("qwen35_variant"):
                     updates["default_qwen35_variant"] = str(st.get("qwen35_variant") or p.get("qwen35_variant") or "official")
+                if st.get("long_doc_variant") or p.get("long_doc_variant"):
+                    updates["default_long_doc_variant"] = str(st.get("long_doc_variant") or p.get("long_doc_variant") or "gemma4_12b")
                 if st.get("strata_pack_tier") or p.get("strata_pack_tier"):
                     updates["default_strata_pack_tier"] = str(st.get("strata_pack_tier") or p.get("strata_pack_tier") or "auto")
                 _persist_local_cfg(updates)
@@ -765,8 +769,10 @@ def create_studio_router(
             thinking_mode,
             text=text,
             has_attachments=bool(images or doc_ids),
+            model_name=oai_req["model"],
         )
-        oai_req["chat_template_kwargs"] = t_params["chat_template_kwargs"]
+        if t_params.get("chat_template_kwargs"):
+            oai_req["chat_template_kwargs"] = t_params["chat_template_kwargs"]
         oai_req["reasoning_budget_tokens"] = t_params["reasoning_budget_tokens"]
 
         async def _gen_sse():

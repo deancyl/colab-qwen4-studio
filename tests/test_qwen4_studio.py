@@ -8258,5 +8258,699 @@ class PonytailAuditFixesV018Tests(unittest.TestCase):
             self.assertTrue(sent.get("cache_prompt"))
 
 
+class Qwen36AndGptOssV019Tests(unittest.TestCase):
+    """Red-first TDD tests for v0.1.9: Qwen3.6-35B-A3B (MTP n_max=2, -b 512 -ub 256) & GPT-OSS-20B (MXFP4 32K + EAGLE-3 A/B)."""
+
+    def test_01_model_family_and_builtin_mtp_detect_qwen36_and_gpt_oss(self) -> None:
+        from core.model_catalog import detect_model_family, repo_has_builtin_mtp
+
+        self.assertEqual(detect_model_family("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"), "qwen3.6")
+        self.assertEqual(detect_model_family("huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF"), "qwen3.6")
+        self.assertEqual(detect_model_family("ggml-org/gpt-oss-20b-GGUF"), "gpt_oss")
+        self.assertTrue(repo_has_builtin_mtp("unsloth/Qwen3.6-35B-A3B-MTP-GGUF"))
+        self.assertTrue(repo_has_builtin_mtp("huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF"))
+        self.assertFalse(repo_has_builtin_mtp("ggml-org/gpt-oss-20b-GGUF"))
+
+    def test_02_qwen36_scenario_free_t4_memory_guard_and_pro_upgrade(self) -> None:
+        from core.model_catalog import resolve_scenario_deploy_config
+
+        # Free T4 text-only -> UD-IQ3_XXS (13.10 GiB) with tightened -b 512 -ub 256 and draft-mtp n_max=2
+        f_txt = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="qwen36_official", enable_vision=False)
+        self.assertEqual(f_txt["model_repo"], "unsloth/Qwen3.6-35B-A3B-MTP-GGUF")
+        self.assertEqual(f_txt["model_alias"], "qwen3.6-35b-a3b")
+        self.assertEqual(f_txt["quant"], "UD-IQ3_XXS")
+        self.assertEqual(f_txt["batch_size"], 512)
+        self.assertEqual(f_txt["ubatch"], 256)
+        self.assertEqual(f_txt["mtp_draft_max"], 2)
+        self.assertEqual(f_txt["spec_type"], "draft-mtp")
+
+        # Free T4 vision -> drops to UD-Q2_K_XL (11.71 GiB + 0.84 GiB mmproj) to stay safely under 14.25 GiB net VRAM
+        f_vis = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="qwen36_official", enable_vision=True)
+        self.assertEqual(f_vis["quant"], "UD-Q2_K_XL")
+        self.assertEqual(f_vis["mmproj_file"], "mmproj-F16.gguf")
+
+        # Free T4 uncensored Qwen3.6 -> huihui-ai Q2_K
+        f_unc = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="qwen36_abliterated", enable_vision=False)
+        self.assertEqual(f_unc["model_repo"], "huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF")
+        self.assertEqual(f_unc["model_alias"], "qwen3.6-35b-a3b-abliterated")
+        self.assertEqual(f_unc["quant"], "Q2_K")
+        self.assertEqual(f_unc["mtp_draft_max"], 2)
+
+        # Pro -> UD-IQ4_XS, 32K, q8_0 KV
+        p_cfg = resolve_scenario_deploy_config("qwen_agent_cn", mode="pro", qwen35_variant="qwen36_official")
+        self.assertEqual(p_cfg["quant"], "UD-IQ4_XS")
+        self.assertEqual(p_cfg["ctx_size"], 32768)
+        self.assertEqual(p_cfg["kv_cache_type"], "q8_0")
+
+    def test_03_gpt_oss_20b_long_doc_scenario_default_off_and_eagle3_ab_toggle(self) -> None:
+        from core.model_catalog import resolve_scenario_deploy_config
+
+        # Default: pure MXFP4 32K, EAGLE-3 OFF, vision OFF, q8_0 KV
+        g_off = resolve_scenario_deploy_config("long_code_doc", mode="free", long_doc_variant="gpt_oss_20b")
+        self.assertEqual(g_off["model_repo"], "ggml-org/gpt-oss-20b-GGUF")
+        self.assertEqual(g_off["model_alias"], "gpt-oss-20b")
+        self.assertEqual(g_off["quant"], "MXFP4")
+        self.assertEqual(g_off["ctx_size"], 32768)
+        self.assertEqual(g_off["kv_cache_type"], "q8_0")
+        self.assertFalse(g_off["enable_vision"])
+        self.assertEqual(g_off["mtp_draft_max"], 0)
+        self.assertFalse(g_off.get("enable_eagle3", False))
+
+        # A/B toggle ON: mounts eagle3-gpt-oss-20b-Q8_0.gguf with spec_type=draft-eagle3
+        g_on = resolve_scenario_deploy_config("long_code_doc", mode="free", long_doc_variant="gpt_oss_20b", enable_eagle3=True)
+        self.assertTrue(g_on["enable_eagle3"])
+        self.assertEqual(g_on["spec_type"], "draft-eagle3")
+        self.assertGreater(g_on["mtp_draft_max"], 0)
+        self.assertEqual(g_on["mtp_model_repo"], "ggml-org/gpt-oss-20b-GGUF")
+        self.assertEqual(g_on["mtp_model_file"], "eagle3-gpt-oss-20b-Q8_0.gguf")
+
+    def test_04_worker_llama_cmd_supports_batch_size_qwen36_and_gpt_oss_eagle3_without_swa_full(self) -> None:
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        src = build_remote_worker_script({"model_family": "qwen3.6", "batch_size": 512, "ubatch": 256})
+        ast.parse(src)
+        ns: Dict[str, Any] = {}
+        exec(compile(src, "<remote_worker_v019>", "exec"), ns)
+        assemble = ns["_assemble_llama_cmd"]
+        help_full = "--spec-type --spec-draft-p-min --cache-type-k-draft --cache-type-v-draft --cache-reuse --swa-full --chat-template-kwargs -md --gpu-layers-draft"
+
+        # Qwen3.6 command: -b 512 -ub 256, draft-mtp n_max=2, no --swa-full, no Engram CPU offload
+        cmd_q36 = assemble(
+            server_dir="/content/llama",
+            model_file="/content/q36.gguf",
+            model_alias="qwen3.6-35b-a3b",
+            is_qwen4=False,
+            model_family="qwen3.6",
+            builtin_mtp=True,
+            use_ctx=16384,
+            batch_size=512,
+            ubatch=256,
+            kv_cache_type="q4_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=2,
+            spec_type="draft-mtp",
+            external_mtp_path="",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text=help_full,
+        )
+        self.assertEqual(cmd_q36[cmd_q36.index("-b") + 1], "512")
+        self.assertEqual(cmd_q36[cmd_q36.index("-ub") + 1], "256")
+        self.assertEqual(cmd_q36[cmd_q36.index("--spec-type") + 1], "draft-mtp")
+        self.assertEqual(cmd_q36[cmd_q36.index("--spec-draft-n-max") + 1], "2")
+        self.assertNotIn("--swa-full", cmd_q36)
+        self.assertNotIn("per_layer_token_embd=CPU", cmd_q36)
+        self.assertIn("--chat-template-kwargs", cmd_q36)
+
+        # GPT-OSS-20B + EAGLE-3 command: --swa-full MUST be absent, --spec-type draft-eagle3 + -md + -ngld 99
+        cmd_goss = assemble(
+            server_dir="/content/llama",
+            model_file="/content/gpt-oss-20b-MXFP4.gguf",
+            model_alias="gpt-oss-20b",
+            is_qwen4=False,
+            model_family="gpt_oss",
+            builtin_mtp=False,
+            use_ctx=32768,
+            batch_size=2048,
+            ubatch=1024,
+            kv_cache_type="q8_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=3,
+            spec_type="draft-eagle3",
+            external_mtp_path="/content/_mtp/eagle3-gpt-oss-20b-Q8_0.gguf",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text=help_full,
+        )
+        self.assertNotIn("--swa-full", cmd_goss)
+        self.assertEqual(cmd_goss[cmd_goss.index("--spec-type") + 1], "draft-eagle3")
+        self.assertEqual(cmd_goss[cmd_goss.index("-md") + 1], "/content/_mtp/eagle3-gpt-oss-20b-Q8_0.gguf")
+        self.assertEqual(cmd_goss[cmd_goss.index("-ngld") + 1], "99")
+
+    def test_05_gpt_oss_reasoning_effort_clamps_off_to_low_and_preserves_tool_calls(self) -> None:
+        from core.coding_gateway_adapter import map_reasoning_effort_to_llama, responses_req_to_chat_req
+
+        m_off = map_reasoning_effort_to_llama("off", ctx_size=32768, model_name="gpt-oss-20b")
+        self.assertEqual(m_off["chat_template_kwargs"]["reasoning_effort"], "low")
+        self.assertNotIn("enable_thinking", m_off["chat_template_kwargs"])
+
+        chat_req = responses_req_to_chat_req(
+            {
+                "model": "gpt-oss-20b",
+                "input": "check files",
+                "reasoning": {"effort": "none"},
+                "tools": [{"type": "function", "name": "exec_command", "parameters": {"type": "object", "properties": {}}}],
+            },
+            ctx_size=32768,
+        )
+        self.assertEqual(chat_req["chat_template_kwargs"]["reasoning_effort"], "low")
+        self.assertEqual(chat_req["tools"][0]["function"]["name"], "exec_command")
+
+    def test_06_codex_catalog_and_ui_expose_qwen36_and_gpt_oss_20b(self) -> None:
+        from core.model_catalog import build_codex_model_catalog
+
+        cat = build_codex_model_catalog()
+        by_slug = {m["slug"]: m for m in cat["models"]}
+        self.assertIn("qwen3.6-35b-a3b", by_slug)
+        self.assertIn("qwen3.6-35b-a3b-abliterated", by_slug)
+        self.assertIn("gpt-oss-20b", by_slug)
+        self.assertEqual(by_slug["gpt-oss-20b"]["context_window"], 32768)
+
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('value="qwen36_official"', html_txt)
+        self.assertIn('value="qwen36_abliterated"', html_txt)
+        self.assertIn('id="wrap-long-doc-variant"', html_txt)
+        self.assertIn('value="gpt_oss_20b"', html_txt)
+        self.assertIn('id="toggle-gpt-oss-eagle3"', html_txt)
+        self.assertIn("long_doc_variant", js_txt)
+        self.assertIn("enable_eagle3", js_txt)
+
+
+class Inkling2AndLfm25V020Tests(unittest.TestCase):
+    """Red-first TDD tests for v0.2.0: Inkling-2-Mini (+ DSpark draft-dspark p_min=0) & LFM2.5-24B-A2B (32K)."""
+
+    def test_01_model_family_external_mtp_guard_and_parse_gguf_siblings(self) -> None:
+        from core.model_catalog import (
+            EXTERNAL_MTP_PRESETS,
+            MODEL_PRESETS,
+            detect_model_family,
+            is_compatible_external_mtp,
+            parse_gguf_siblings,
+            repo_has_builtin_mtp,
+        )
+
+        self.assertEqual(detect_model_family("unsloth/Inkling-2-Mini-GGUF"), "inkling2")
+        self.assertEqual(detect_model_family("unsloth/LFM2.5-24B-A2B-GGUF"), "lfm2")
+        self.assertFalse(repo_has_builtin_mtp("unsloth/Inkling-2-Mini-GGUF"))
+        self.assertFalse(repo_has_builtin_mtp("unsloth/LFM2.5-24B-A2B-GGUF"))
+
+        self.assertTrue(is_compatible_external_mtp("unsloth/Inkling-2-Mini-GGUF", "inkling2", "dspark-Inkling-2-Mini-Q8_0.gguf"))
+        self.assertFalse(is_compatible_external_mtp("unsloth/Qwen3.6-35B-A3B-MTP-GGUF", "qwen3.6", "dspark-Inkling-2-Mini-Q8_0.gguf"))
+        self.assertFalse(is_compatible_external_mtp("unsloth/LFM2.5-24B-A2B-GGUF", "lfm2", "dspark-Inkling-2-Mini-Q8_0.gguf"))
+        self.assertFalse(is_compatible_external_mtp("unsloth/Inkling-2-Mini-GGUF", "inkling2", "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf"))
+
+        parsed = parse_gguf_siblings(
+            "unsloth/Inkling-2-Mini-GGUF",
+            [
+                "Inkling-2-Mini-UD-Q3_K_XL.gguf",
+                "Inkling-2-Mini-UD-IQ3_XXS.gguf",
+                "mmproj-F16.gguf",
+                "dspark-Inkling-2-Mini-Q8_0.gguf",
+                "dspark/dspark-Inkling-2-Mini-Q4_K_M.gguf",
+                "eagle3-test-Q8_0.gguf",
+            ],
+        )
+        self.assertEqual(parsed["model_family"], "inkling2")
+        self.assertIn("dspark-Inkling-2-Mini-Q8_0.gguf", parsed["mtp_files"])
+        self.assertIn("dspark/dspark-Inkling-2-Mini-Q4_K_M.gguf", parsed["mtp_files"])
+        self.assertIn("eagle3-test-Q8_0.gguf", parsed["mtp_files"])
+        quant_ids = {q["id"] for q in parsed["quants"]}
+        self.assertEqual(quant_ids, {"UD-Q3_K_XL", "UD-IQ3_XXS"})
+        self.assertEqual(parsed["mmproj_file"], "mmproj-F16.gguf")
+
+        ext_files = {p["file"] for p in EXTERNAL_MTP_PRESETS}
+        self.assertIn("dspark-Inkling-2-Mini-Q8_0.gguf", ext_files)
+
+        presets_by_id = {p["id"]: p for p in MODEL_PRESETS}
+        self.assertIn("unsloth-inkling-2-mini", presets_by_id)
+        self.assertEqual(presets_by_id["unsloth-inkling-2-mini"].get("default_spec_type"), "draft-dspark")
+        self.assertIn("unsloth-lfm25-24b-a2b", presets_by_id)
+
+    def test_02_inkling2_mini_and_lfm25_scenario_resolution_free_and_pro(self) -> None:
+        from core.model_catalog import SCENARIO_PRESETS, resolve_scenario_deploy_config
+
+        self.assertEqual(len(SCENARIO_PRESETS), 4)
+
+        # Inkling-2-Mini Free T4 text-only
+        ink_txt = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="inkling2_mini", enable_vision=False)
+        self.assertEqual(ink_txt["model_repo"], "unsloth/Inkling-2-Mini-GGUF")
+        self.assertEqual(ink_txt["model_alias"], "inkling-2-mini")
+        self.assertEqual(ink_txt["quant"], "UD-Q3_K_XL")
+        self.assertEqual(ink_txt["ctx_size"], 16384)
+        self.assertEqual(ink_txt["kv_cache_type"], "q4_0")
+        self.assertEqual(ink_txt["batch_size"], 512)
+        self.assertEqual(ink_txt["ubatch"], 256)
+        self.assertEqual(ink_txt["spec_type"], "draft-dspark")
+        self.assertEqual(ink_txt["mtp_draft_max"], 3)
+        self.assertEqual(ink_txt["mtp_model_file"], "dspark-Inkling-2-Mini-Q8_0.gguf")
+
+        # Inkling-2-Mini Free T4 vision -> drops to UD-IQ3_XXS + 32K q8_0 + mmproj-F16.gguf + dspark
+        ink_vis = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="inkling2_mini", enable_vision=True)
+        self.assertEqual(ink_vis["quant"], "UD-IQ3_XXS")
+        self.assertEqual(ink_vis["ctx_size"], 32768)
+        self.assertEqual(ink_vis["kv_cache_type"], "q8_0")
+        self.assertEqual(ink_vis["mmproj_file"], "mmproj-F16.gguf")
+        self.assertEqual(ink_vis["spec_type"], "draft-dspark")
+        self.assertEqual(ink_vis["mtp_model_file"], "dspark-Inkling-2-Mini-Q8_0.gguf")
+
+        # Inkling-2-Mini Pro -> UD-Q4_K_XL + 32K q8_0 + dspark
+        ink_pro = resolve_scenario_deploy_config("qwen_agent_cn", mode="pro", qwen35_variant="inkling2_mini")
+        self.assertEqual(ink_pro["quant"], "UD-Q4_K_XL")
+        self.assertEqual(ink_pro["ctx_size"], 32768)
+        self.assertEqual(ink_pro["kv_cache_type"], "q8_0")
+        self.assertEqual(ink_pro["spec_type"], "draft-dspark")
+
+        # LFM2.5-24B-A2B Free T4 & Pro
+        lfm_free = resolve_scenario_deploy_config("long_code_doc", mode="free", long_doc_variant="lfm25_24b", enable_vision=True)
+        self.assertEqual(lfm_free["model_repo"], "unsloth/LFM2.5-24B-A2B-GGUF")
+        self.assertEqual(lfm_free["model_alias"], "lfm2.5-24b-a2b")
+        self.assertEqual(lfm_free["quant"], "UD-Q3_K_XL")
+        self.assertEqual(lfm_free["ctx_size"], 32768)
+        self.assertEqual(lfm_free["kv_cache_type"], "q8_0")
+        self.assertFalse(lfm_free["enable_vision"])
+        self.assertEqual(lfm_free["mtp_draft_max"], 0)
+        self.assertEqual(lfm_free["mtp_model_file"], "")
+
+        lfm_pro = resolve_scenario_deploy_config("long_code_doc", mode="pro", long_doc_variant="lfm25_24b")
+        self.assertEqual(lfm_pro["quant"], "UD-Q4_K_XL")
+        self.assertEqual(lfm_pro["ctx_size"], 32768)
+        self.assertEqual(lfm_pro["kv_cache_type"], "q8_0")
+        self.assertFalse(lfm_pro["enable_vision"])
+
+    def test_03_worker_llama_cmd_dspark_pmin_zero_sampling_t4_guard_and_warmup(self) -> None:
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        src = build_remote_worker_script({"model_family": "inkling2", "spec_type": "draft-dspark", "batch_size": 512, "ubatch": 256})
+        ast.parse(src)
+        ns: Dict[str, Any] = {}
+        exec(compile(src, "<remote_worker_v020>", "exec"), ns)
+        assemble = ns["_assemble_llama_cmd"]
+        help_full = "--spec-type --spec-draft-p-min --cache-type-k-draft --cache-type-v-draft --cache-reuse --swa-full --chat-template-kwargs -md --gpu-layers-draft"
+
+        cmd_ink = assemble(
+            server_dir="/content/llama",
+            model_file="/content/Inkling-2-Mini-UD-Q3_K_XL.gguf",
+            model_alias="inkling-2-mini",
+            is_qwen4=False,
+            model_family="inkling2",
+            builtin_mtp=False,
+            use_ctx=16384,
+            batch_size=512,
+            ubatch=256,
+            kv_cache_type="q4_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=3,
+            spec_type="draft-dspark",
+            external_mtp_path="/content/_mtp/dspark-Inkling-2-Mini-Q8_0.gguf",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text=help_full,
+        )
+        self.assertEqual(cmd_ink[cmd_ink.index("--spec-type") + 1], "draft-dspark")
+        self.assertEqual(cmd_ink[cmd_ink.index("--spec-draft-n-max") + 1], "3")
+        # P0: draft-dspark has no confidence head -> default p_min=0.0 -> --spec-draft-p-min MUST be omitted
+        self.assertNotIn("--spec-draft-p-min", cmd_ink)
+        self.assertEqual(cmd_ink[cmd_ink.index("--temp") + 1], "1.0")
+        self.assertEqual(cmd_ink[cmd_ink.index("--top-p") + 1], "1.0")
+        self.assertEqual(cmd_ink[cmd_ink.index("--top-k") + 1], "0")
+        self.assertEqual(cmd_ink[cmd_ink.index("--min-p") + 1], "0.0")
+        self.assertEqual(cmd_ink[cmd_ink.index("-b") + 1], "512")
+        self.assertEqual(cmd_ink[cmd_ink.index("-ub") + 1], "256")
+        self.assertEqual(cmd_ink[cmd_ink.index("-md") + 1], "/content/_mtp/dspark-Inkling-2-Mini-Q8_0.gguf")
+        self.assertEqual(cmd_ink[cmd_ink.index("-ngld") + 1], "99")
+        self.assertNotIn("--swa-full", cmd_ink)
+
+        cmd_lfm = assemble(
+            server_dir="/content/llama",
+            model_file="/content/LFM2.5-24B-A2B-UD-Q3_K_XL.gguf",
+            model_alias="lfm2.5-24b-a2b",
+            is_qwen4=False,
+            model_family="lfm2",
+            builtin_mtp=False,
+            use_ctx=32768,
+            batch_size=2048,
+            ubatch=1024,
+            kv_cache_type="q8_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=False,
+            mtp_draft_max=0,
+            spec_type="draft-mtp",
+            external_mtp_path="",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="sec",
+            help_text=help_full,
+        )
+        self.assertEqual(cmd_lfm[cmd_lfm.index("--temp") + 1], "0.1")
+        self.assertEqual(cmd_lfm[cmd_lfm.index("--top-k") + 1], "50")
+        self.assertEqual(cmd_lfm[cmd_lfm.index("--repeat-penalty") + 1], "1.05")
+        self.assertNotIn("--swa-full", cmd_lfm)
+        self.assertNotIn("--spec-type", cmd_lfm)
+
+        self.assertIn("draft-dspark", src)
+        self.assertIn("confidence head", src)
+        self.assertIn("dflash", src)
+        self.assertIn('"reasoning_effort": "none"', src)
+
+    def test_04_runtime_manager_dspark_inference_quant_guard_draft_cap_and_free_batch(self) -> None:
+        from core.runtime_manager import RuntimeManager
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            plan = mgr.validate_deploy_request({
+                "mode": "free",
+                "accounts": ["acc-free-1"],
+                "model_repo": "unsloth/Inkling-2-Mini-GGUF",
+                "quant": "UD-Q3_K_XL",
+                "mtp_draft_max": 6,
+            })
+            self.assertEqual(plan["model_family"], "inkling2")
+            self.assertEqual(plan["spec_type"], "draft-dspark")
+            self.assertEqual(plan["mtp_model_file"], "dspark-Inkling-2-Mini-Q8_0.gguf")
+            self.assertEqual(plan["mtp_draft_max"], 6)
+            self.assertEqual(plan["batch_size"], 512)
+            self.assertEqual(plan["ubatch"], 256)
+
+            plan_cap = mgr.validate_deploy_request({
+                "mode": "free",
+                "accounts": ["acc-free-1"],
+                "model_repo": "unsloth/Inkling-2-Mini-GGUF",
+                "quant": "UD-Q3_K_XL",
+                "mtp_draft_max": 12,
+            })
+            self.assertEqual(plan_cap["mtp_draft_max"], 7)
+
+            for bad_q in ("dspark", "dspark/foo.gguf", "dspark-Inkling-2-Mini-Q8_0.gguf", "eagle3-gpt-oss-20b-Q8_0.gguf"):
+                with self.assertRaises(ValueError):
+                    mgr.validate_deploy_request({
+                        "mode": "free",
+                        "accounts": ["acc-free-1"],
+                        "model_repo": "unsloth/Inkling-2-Mini-GGUF",
+                        "quant": bad_q,
+                    })
+
+    def test_05_thinking_params_and_studio_router_for_inkling2_and_lfm2(self) -> None:
+        from core.coding_gateway_adapter import map_reasoning_effort_to_llama, resolve_thinking_params
+        from main import create_app
+
+        ink_fast = resolve_thinking_params("fast", model_name="inkling-2-mini")
+        self.assertEqual(ink_fast["chat_template_kwargs"], {"reasoning_effort": "none"})
+        self.assertNotIn("enable_thinking", ink_fast["chat_template_kwargs"])
+        self.assertEqual(ink_fast["reasoning_budget_tokens"], 0)
+
+        ink_deep = resolve_thinking_params("deep", model_name="inkling-2-mini")
+        self.assertEqual(ink_deep["chat_template_kwargs"], {"reasoning_effort": "high"})
+        self.assertNotIn("enable_thinking", ink_deep["chat_template_kwargs"])
+        self.assertEqual(ink_deep["reasoning_budget_tokens"], -1)
+
+        ink_map_off = map_reasoning_effort_to_llama("off", ctx_size=16384, model_name="inkling-2-mini")
+        self.assertEqual(ink_map_off["chat_template_kwargs"], {"reasoning_effort": "none"})
+        self.assertEqual(ink_map_off["reasoning_budget_tokens"], 0)
+
+        lfm_fast = resolve_thinking_params("fast", model_name="lfm2.5-24b-a2b")
+        self.assertEqual(lfm_fast["chat_template_kwargs"], {})
+        self.assertEqual(lfm_fast["reasoning_budget_tokens"], 0)
+
+        lfm_med = map_reasoning_effort_to_llama("medium", ctx_size=32768, model_name="lfm2.5-24b-a2b")
+        self.assertNotIn("chat_template_kwargs", lfm_med)
+        self.assertEqual(lfm_med["reasoning_budget_tokens"], 2048)
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_up = FakeUpstream()
+            app = create_app(
+                adapter_override=FakeAdapter(),
+                upstream_override=fake_up,
+                data_dir_override=Path(td),
+                config_file=Path(td) / "config.json",
+            )
+            client = TestClient(app)
+            # Persistence of default_long_doc_variant
+            r_save = client.post("/api/studio/config", json={"default_long_doc_variant": "lfm25_24b"})
+            self.assertEqual(r_save.status_code, 200)
+            r_get = client.get("/api/studio/config")
+            self.assertEqual(r_get.json()["config"]["default_long_doc_variant"], "lfm25_24b")
+
+            # Studio chat passes model_name to resolve_thinking_params
+            cid = client.post("/api/chats", json={"title": "Inkling test"}).json()["chat"]["id"]
+            r_msg = client.post(
+                f"/api/chats/{cid}/stream",
+                json={"text": "hi", "model": "inkling-2-mini", "thinking_mode": "fast"},
+            )
+            self.assertEqual(r_msg.status_code, 200)
+            self.assertTrue(fake_up.captured_requests)
+            last_req = fake_up.captured_requests[-1]
+            self.assertEqual(last_req.get("chat_template_kwargs"), {"reasoning_effort": "none"})
+            self.assertEqual(last_req.get("reasoning_budget_tokens"), 0)
+
+            r_lfm = client.post(
+                f"/api/chats/{cid}/stream",
+                json={"text": "hi", "model": "lfm2.5-24b-a2b", "thinking_mode": "fast"},
+            )
+            self.assertEqual(r_lfm.status_code, 200)
+            lfm_req = fake_up.captured_requests[-1]
+            self.assertNotIn("chat_template_kwargs", lfm_req)
+            self.assertEqual(lfm_req.get("reasoning_budget_tokens"), 0)
+
+    def test_06_codex_catalog_and_ui_contract_for_inkling2_and_lfm25(self) -> None:
+        from core.model_catalog import build_codex_model_catalog
+
+        cat = build_codex_model_catalog()
+        by_slug = {m["slug"]: m for m in cat["models"]}
+        self.assertIn("inkling-2-mini", by_slug)
+        self.assertEqual(by_slug["inkling-2-mini"]["input_modalities"], ["text", "image"])
+        self.assertIn("lfm2.5-24b-a2b", by_slug)
+        self.assertEqual(by_slug["lfm2.5-24b-a2b"]["input_modalities"], ["text"])
+        self.assertEqual(by_slug["lfm2.5-24b-a2b"]["context_window"], 32768)
+
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('value="inkling2_mini"', html_txt)
+        self.assertIn('value="lfm25_24b"', html_txt)
+        self.assertIn("draft-dspark", js_txt)
+        self.assertIn("inkling2_mini", js_txt)
+        self.assertIn("lfm25_24b", js_txt)
+        self.assertIn("default_long_doc_variant", js_txt)
+
+    def test_07_review_regression_guards(self) -> None:
+        from core.coding_gateway_adapter import anthropic_req_to_chat_req
+        from core.remote_qwen4_worker import build_remote_worker_script
+        from core.runtime_manager import RuntimeManager
+
+        # 1. app.js must never call undefined `api(...)` and must pass JSON Content-Type for default_long_doc_variant
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r'(?<!\w)api\s*\(\s*["\']/api/', js_txt))
+        self.assertRegex(
+            js_txt,
+            r'apiJson\(\s*"/api/studio/config"\s*,\s*\{\s*method:\s*"POST"\s*,\s*headers:\s*\{\s*"Content-Type":\s*"application/json"\s*\}\s*,\s*body:\s*JSON\.stringify\(\{\s*default_long_doc_variant:',
+        )
+
+        # 2. remote worker GGUF scanner must exclude dspark-* / dspark/ / eagle3-* draft files
+        src = build_remote_worker_script({"model_family": "inkling2", "spec_type": "draft-dspark"})
+        ns: Dict[str, Any] = {}
+        exec(compile(src, "<remote_worker_v020_shards>", "exec"), ns)
+        resolve_shards = ns["_resolve_gguf_shards"]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "dspark-Inkling-2-Mini-Q8_0.gguf").write_bytes(b"draft")
+            (root / "dspark").mkdir()
+            (root / "dspark" / "dspark-Inkling-2-Mini-Q4_K_M.gguf").write_bytes(b"draft2")
+            (root / "eagle3-gpt-oss-20b-Q8_0.gguf").write_bytes(b"eagle")
+            (root / "Inkling-2-Mini-Q8_0.gguf").write_bytes(b"main")
+            s1, _ = resolve_shards(str(root), "Q8_0")
+            self.assertEqual(Path(s1).name, "Inkling-2-Mini-Q8_0.gguf")
+            s_any, _ = resolve_shards(str(root), "")
+            self.assertEqual(Path(s_any).name, "Inkling-2-Mini-Q8_0.gguf")
+        self.assertIn('ubatch=min(init_ubatch, 512)', src)
+
+        # 3. Anthropic /v1/messages thinking contract for inkling-2-mini and lfm2.5-24b-a2b
+        ant_ink_off = anthropic_req_to_chat_req({
+            "model": "inkling-2-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "disabled"},
+        })
+        self.assertEqual(ant_ink_off.get("chat_template_kwargs"), {"reasoning_effort": "none"})
+        self.assertEqual(ant_ink_off.get("reasoning_budget_tokens"), 0)
+
+        ant_ink_on = anthropic_req_to_chat_req({
+            "model": "inkling-2-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+        })
+        self.assertEqual(ant_ink_on.get("chat_template_kwargs"), {"reasoning_effort": "high"})
+        self.assertEqual(ant_ink_on.get("reasoning_budget_tokens"), 1024)
+
+        ant_lfm_off = anthropic_req_to_chat_req({
+            "model": "lfm2.5-24b-a2b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "disabled"},
+        })
+        self.assertNotIn("chat_template_kwargs", ant_lfm_off)
+        self.assertEqual(ant_lfm_off.get("reasoning_budget_tokens"), 0)
+
+        # 4. RuntimeManager coerces spec_type to draft-dspark when dspark mtp_model_file is paired with legacy draft-mtp
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            plan = mgr.validate_deploy_request({
+                "mode": "free",
+                "accounts": ["acc-free-1"],
+                "model_repo": "unsloth/Inkling-2-Mini-GGUF",
+                "quant": "UD-Q3_K_XL",
+                "spec_type": "draft-mtp",
+                "mtp_model_file": "dspark-Inkling-2-Mini-Q8_0.gguf",
+                "mtp_draft_max": 6,
+            })
+            self.assertEqual(plan["spec_type"], "draft-dspark")
+            self.assertEqual(plan["mtp_draft_max"], 6)
+
+
+class UltraFast100TpsV021Tests(unittest.TestCase):
+    """TDD tests for Free T4 100+ tok/s MoE options: ERNIE-4.5-21B-A3B & Ling-mini-2.0 + ngram-simple."""
+
+    def test_01_ernie45_and_ling_mini_presets_and_scenario_resolve(self):
+        from core.model_catalog import (
+            MODEL_PRESETS,
+            build_codex_model_catalog,
+            detect_model_family,
+            resolve_scenario_deploy_config,
+        )
+
+        self.assertEqual(detect_model_family("unsloth/ERNIE-4.5-21B-A3B-PT-GGUF"), "ernie45")
+        self.assertEqual(detect_model_family("inclusionAI/Ling-mini-2.0-GGUF"), "ling_mini")
+
+        preset_ids = {p["id"] for p in MODEL_PRESETS}
+        self.assertIn("unsloth-ernie-45-21b-a3b", preset_ids)
+        self.assertIn("inclusionai-ling-mini-20", preset_ids)
+
+        ernie_free = resolve_scenario_deploy_config("long_code_doc", mode="free", long_doc_variant="ernie45_21b")
+        self.assertEqual(ernie_free["model_repo"], "unsloth/ERNIE-4.5-21B-A3B-PT-GGUF")
+        self.assertEqual(ernie_free["model_alias"], "ernie-4.5-21b-a3b")
+        self.assertEqual(ernie_free["quant"], "IQ4_XS")
+        self.assertEqual(ernie_free["ctx_size"], 16384)
+        self.assertEqual(ernie_free["kv_cache_type"], "q8_0")
+        self.assertFalse(ernie_free["enable_vision"])
+        self.assertEqual(ernie_free["spec_type"], "ngram-simple")
+        self.assertEqual(ernie_free["mtp_draft_max"], 64)
+        self.assertEqual(ernie_free["mtp_model_file"], "")
+
+        ernie_pro = resolve_scenario_deploy_config("long_code_doc", mode="pro", long_doc_variant="ernie45_21b")
+        self.assertEqual(ernie_pro["quant"], "UD-Q4_K_XL")
+        self.assertEqual(ernie_pro["ctx_size"], 32768)
+        self.assertEqual(ernie_pro["spec_type"], "ngram-simple")
+
+        ling_free = resolve_scenario_deploy_config("long_code_doc", mode="free", long_doc_variant="ling_mini_20")
+        self.assertEqual(ling_free["model_repo"], "inclusionAI/Ling-mini-2.0-GGUF")
+        self.assertEqual(ling_free["model_alias"], "ling-mini-2.0")
+        self.assertEqual(ling_free["quant"], "Q6_K")
+        self.assertEqual(ling_free["ctx_size"], 16384)
+        self.assertEqual(ling_free["kv_cache_type"], "q8_0")
+        self.assertFalse(ling_free["enable_vision"])
+        self.assertEqual(ling_free["spec_type"], "ngram-simple")
+        self.assertEqual(ling_free["mtp_draft_max"], 64)
+        self.assertEqual(ling_free["mtp_model_file"], "")
+
+        ling_pro = resolve_scenario_deploy_config("long_code_doc", mode="pro", long_doc_variant="ling_mini_20")
+        self.assertEqual(ling_pro["quant"], "Q6_K")
+        self.assertEqual(ling_pro["ctx_size"], 32768)
+
+        slugs = {m["slug"] for m in build_codex_model_catalog()["models"]}
+        self.assertIn("ernie-4.5-21b-a3b", slugs)
+        self.assertIn("ling-mini-2.0", slugs)
+
+    def test_02_ngram_simple_worker_cmd_and_runtime_validation(self):
+        script = build_remote_worker_script({
+            "llama_tag": "b13171",
+            "model_repo": "unsloth/ERNIE-4.5-21B-A3B-PT-GGUF",
+            "quant": "IQ4_XS",
+            "spec_type": "ngram-simple",
+            "mtp_draft_max": 64,
+        })
+        ns: Dict[str, Any] = {}
+        exec(compile(script, "<remote_worker_ngram>", "exec"), ns)
+        cmd = ns["_assemble_llama_cmd"](
+            server_dir="/content/llama",
+            model_file="/content/ERNIE-4.5-21B-A3B-PT-IQ4_XS.gguf",
+            model_alias="ernie-4.5-21b-a3b",
+            is_qwen4=False,
+            model_family="ernie45",
+            builtin_mtp=False,
+            use_ctx=16384,
+            ubatch=1024,
+            kv_cache_type="q8_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="",
+            use_mtp=True,
+            mtp_draft_max=64,
+            external_mtp_path="",
+            spec_type="ngram-simple",
+        )
+        self.assertIn("--spec-type", cmd)
+        self.assertEqual(cmd[cmd.index("--spec-type") + 1], "ngram-simple")
+        self.assertIn("--spec-draft-n-max", cmd)
+        self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "64")
+        self.assertNotIn("--spec-draft-p-min", cmd)
+        self.assertNotIn("--cache-type-k-draft", cmd)
+        self.assertNotIn("-md", cmd)
+        self.assertNotIn("-ngld", cmd)
+        self.assertNotIn("--swa-full", cmd)
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            plan = mgr.validate_deploy_request({
+                "mode": "free",
+                "accounts": ["acc-free-1"],
+                "scenario_id": "long_code_doc",
+                "long_doc_variant": "ling_mini_20",
+                "model_repo": "inclusionAI/Ling-mini-2.0-GGUF",
+                "quant": "Q6_K",
+                "ctx_size": 16384,
+                "spec_type": "ngram-simple",
+                "mtp_draft_max": 64,
+            })
+            self.assertEqual(plan["spec_type"], "ngram-simple")
+            self.assertEqual(plan["mtp_draft_max"], 64)
+            self.assertEqual(plan["model_family"], "ling_mini")
+
+    def test_03_frontend_has_100tps_options_and_ngram_wiring(self):
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="long-doc-var-ernie45"', html_txt)
+        self.assertIn('value="ernie45_21b"', html_txt)
+        self.assertIn('id="long-doc-var-ling-mini"', html_txt)
+        self.assertIn('value="ling_mini_20"', html_txt)
+        self.assertIn('<option value="64">', html_txt)
+        self.assertIn("ernie45_21b", js_txt)
+        self.assertIn("ling_mini_20", js_txt)
+        self.assertIn('"ngram-simple"', js_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

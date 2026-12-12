@@ -26,6 +26,7 @@
     activeScenario: "",
     qwen4Variant: "sc117",
     qwen35Variant: "official",
+    longDocVariant: "gemma4_12b",
     strataPackTier: "auto",
     externalMtpPresets: [],
     loraPresets: [],
@@ -667,6 +668,24 @@
     for (const radio of $$('input[name="qwen4-variant"]')) {
       radio.checked = radio.value === effQ4Var;
     }
+    const wrapLongDoc = $("#wrap-long-doc-variant");
+    if (wrapLongDoc) {
+      wrapLongDoc.hidden = state.activeScenario !== "long_code_doc";
+    }
+    const activeLongDocVar = getSelectedLongDocVariant();
+    for (const radio of $$('input[name="long-doc-variant"]')) {
+      radio.checked = radio.value === activeLongDocVar;
+    }
+    const wrapEagle3 = $("#wrap-gpt-oss-eagle3");
+    if (wrapEagle3) {
+      wrapEagle3.hidden = !(state.activeScenario === "long_code_doc" && activeLongDocVar === "gpt_oss_20b");
+    }
+    const visToggleEl = $("#simple-vision-toggle");
+    if (visToggleEl) {
+      const disableVis = state.activeScenario === "long_code_doc" && ["gpt_oss_20b", "lfm25_24b", "ernie45_21b", "ling_mini_20"].includes(activeLongDocVar);
+      visToggleEl.disabled = disableVis;
+      if (disableVis) visToggleEl.checked = false;
+    }
     const wrapQ35 = $("#wrap-qwen35-variant");
     if (wrapQ35) {
       wrapQ35.hidden = state.activeScenario !== "qwen_agent_cn";
@@ -680,9 +699,19 @@
       if (state.activeScenario === "code_vision_pro" && !isPro) {
         visNote.textContent = visOn ? "（支持发图/截屏，速度稳定）" : "（纯文本模式，质量自动升至最高）";
       } else if (state.activeScenario === "long_code_doc") {
-        visNote.textContent = "（支持读图与长文档）";
+        visNote.textContent = activeLongDocVar === "gpt_oss_20b"
+          ? "（GPT-OSS-20B 为纯文本模型）"
+          : (activeLongDocVar === "lfm25_24b"
+            ? "（LFM2.5-24B 为纯文本模型）"
+            : (activeLongDocVar === "ernie45_21b"
+              ? "（ERNIE-4.5-21B 为纯文本模型）"
+              : (activeLongDocVar === "ling_mini_20" ? "（Ling-mini-2.0 为纯文本模型）" : "（支持读图与长文档）")));
       } else if (state.activeScenario === "qwen_agent_cn" && !isPro) {
-        visNote.textContent = visOn ? "（支持看图，速度略降）" : "（纯文本更流畅）";
+        if (activeQ35Var === "inkling2_mini") {
+          visNote.textContent = visOn ? "（支持看图 · 自动切轻量档 + 32K）" : "（纯文本 3-bit 高精度 + 极速草稿）";
+        } else {
+          visNote.textContent = visOn ? "（支持看图，速度略降）" : "（纯文本更流畅）";
+        }
       } else {
         visNote.textContent = visOn ? "（支持看图）" : "";
       }
@@ -723,12 +752,44 @@
       estQuality = visOn && !isPro ? "★★★★★（均衡全能）" : "★★★★★（最高精度）";
       estSpeed = isPro ? "90–140 tok/s" : "50–60 tok/s";
     } else if (state.activeScenario === "long_code_doc") {
-      cfgTitle = "超长文档与源码（Gemma 4 12B）";
-      estQuality = "★★★★☆（长文最稳）";
-      estSpeed = isPro ? "110–160 tok/s" : "65–85 tok/s";
+      const ldVar = getSelectedLongDocVariant();
+      if (ldVar === "ernie45_21b") {
+        cfgTitle = "ERNIE-4.5-21B-A3B（中文破百主力）";
+        estQuality = "★★★★☆（原生 4-bit 中文与工具稳）";
+        estSpeed = isPro ? "130–180 tok/s" : "100–120 tok/s";
+      } else if (ldVar === "ling_mini_20") {
+        cfgTitle = "Ling-mini-2.0（6-bit 极限破百）";
+        estQuality = "★★★☆☆（1.4B 激活 · 6-bit 准无损）";
+        estSpeed = isPro ? "160–220 tok/s" : "120–160+ tok/s";
+      } else if (ldVar === "lfm25_24b") {
+        cfgTitle = "LFM2.5-24B-A2B（32K 极速调工具）";
+        estQuality = "★★★★☆（高频工具调用优化）";
+        estSpeed = isPro ? "120–170 tok/s" : "75–95 tok/s";
+      } else if (ldVar === "gpt_oss_20b") {
+        const eagleOn = Boolean($("#toggle-gpt-oss-eagle3")?.checked);
+        cfgTitle = eagleOn ? "GPT-OSS-20B（32K · EAGLE-3 A/B）" : "GPT-OSS-20B（32K · 纯 4-bit 稳态）";
+        estQuality = "★★★★☆（原生 4-bit 逻辑推理）";
+        estSpeed = eagleOn ? "待实机 A/B 测速" : "40–55 tok/s";
+      } else {
+        cfgTitle = "超长文档与源码（Gemma 4 12B）";
+        estQuality = "★★★★☆（长文最稳）";
+        estSpeed = isPro ? "110–160 tok/s" : "65–85 tok/s";
+      }
     } else if (state.activeScenario === "qwen_agent_cn") {
       const q35 = getSelectedQwen35Variant();
-      if (q35 === "heretic") {
+      if (q35 === "inkling2_mini") {
+        cfgTitle = "Inkling-2-Mini（3-bit + 极速草稿）";
+        estQuality = "★★★★★（终端编码 79.2% · 工具 82.7%）";
+        estSpeed = isPro ? "90–140 tok/s" : "51–64 tok/s";
+      } else if (q35 === "qwen36_official") {
+        cfgTitle = "Qwen3.6 官方原版（Agent 新主力）";
+        estQuality = "★★★★★（终端编码 +11% · 工具调用最强）";
+        estSpeed = isPro ? "90–140 tok/s" : "50–65 tok/s";
+      } else if (q35 === "qwen36_abliterated") {
+        cfgTitle = "Qwen3.6 无审查版";
+        estQuality = "★★★★☆（低拒答 · 原生加速）";
+        estSpeed = isPro ? "90–140 tok/s" : "50–65 tok/s";
+      } else if (q35 === "heretic") {
         cfgTitle = "Qwen3.5 Heretic-v2 无审查";
         estQuality = "★★★★☆（拒答 14%）";
         estSpeed = isPro ? "95–145 tok/s" : "实测 60–67 tok/s";
@@ -738,7 +799,7 @@
         estSpeed = isPro ? "80–120 tok/s" : "40–55 tok/s";
       } else {
         cfgTitle = "Qwen3.5 官方原版";
-        estQuality = "★★★★★（中文与编程最稳）";
+        estQuality = "★★★★★（中文与编程稳）";
         estSpeed = isPro ? "95–145 tok/s" : "60–67 tok/s";
       }
     } else if (state.activeScenario === "qwen4_fast_uncensored") {
@@ -835,16 +896,34 @@
     }
   }
 
+  function getSelectedLongDocVariant() {
+    const checked = $('input[name="long-doc-variant"]:checked');
+    const v = String(checked?.value || state.longDocVariant || "gemma4_12b").trim().toLowerCase();
+    return ["gemma4_12b", "ernie45_21b", "ling_mini_20", "lfm25_24b", "gpt_oss_20b"].includes(v) ? v : "gemma4_12b";
+  }
+
+  function setSelectedLongDocVariant(variant) {
+    const v = ["gemma4_12b", "ernie45_21b", "ling_mini_20", "lfm25_24b", "gpt_oss_20b"].includes(String(variant || "").toLowerCase())
+      ? String(variant).toLowerCase()
+      : "gemma4_12b";
+    state.longDocVariant = v;
+    for (const radio of $$('input[name="long-doc-variant"]')) {
+      radio.checked = radio.value === v;
+    }
+  }
+
   function getSelectedQwen35Variant() {
     const checked = $('input[name="qwen35-variant"]:checked');
-    const v = String(checked?.value || state.qwen35Variant || "official").trim().toLowerCase();
-    return ["official", "heretic", "hauhaucs"].includes(v) ? v : "official";
+    const v = String(checked?.value || state.qwen35Variant || "qwen36_official").trim().toLowerCase();
+    return ["inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs"].includes(v)
+      ? v
+      : "qwen36_official";
   }
 
   function setSelectedQwen35Variant(variant) {
-    const v = ["official", "heretic", "hauhaucs"].includes(String(variant || "").toLowerCase())
+    const v = ["inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs"].includes(String(variant || "").toLowerCase())
       ? String(variant).toLowerCase()
-      : "official";
+      : "qwen36_official";
     state.qwen35Variant = v;
     for (const radio of $$('input[name="qwen35-variant"]')) {
       radio.checked = radio.value === v;
@@ -863,6 +942,8 @@
     if (wrapQ4) wrapQ4.hidden = sc.id !== "qwen4_fast_uncensored";
     const wrapQ35 = $("#wrap-qwen35-variant");
     if (wrapQ35) wrapQ35.hidden = sc.id !== "qwen_agent_cn";
+    const wrapLongDoc = $("#wrap-long-doc-variant");
+    if (wrapLongDoc) wrapLongDoc.hidden = sc.id !== "long_code_doc";
 
     let visOn = preserveSwitches && visToggle ? Boolean(visToggle.checked) : Boolean(sc.default_vision);
     if (isPro && !preserveSwitches && sc.supports_vision) visOn = true;
@@ -892,35 +973,107 @@
       targetKv = isPro ? "q8_0" : "q4_0";
       targetSampling = "coding";
     } else if (sc.id === "long_code_doc") {
-      targetRepo = "unsloth/gemma-4-12B-it-qat-GGUF";
-      targetQuant = "UD-Q4_K_XL";
-      targetCtx = isPro ? 65536 : 32768;
-      targetMtp = 4;
-      targetMtpFile = "MTP/mtp-gemma-4-12B-it-Q8_0.gguf";
-      targetKv = "q8_0";
-      targetSampling = "coding";
+      const ldVar = getSelectedLongDocVariant();
+      if (ldVar === "ernie45_21b") {
+        visOn = false;
+        if (visToggle) visToggle.checked = false;
+        targetRepo = "unsloth/ERNIE-4.5-21B-A3B-PT-GGUF";
+        targetQuant = isPro ? "UD-Q4_K_XL" : "IQ4_XS";
+        targetCtx = isPro ? 32768 : 16384;
+        targetMtp = 64;
+        targetMtpRepo = "";
+        targetMtpFile = "";
+        targetKv = "q8_0";
+        targetSampling = "coding";
+      } else if (ldVar === "ling_mini_20") {
+        visOn = false;
+        if (visToggle) visToggle.checked = false;
+        targetRepo = "inclusionAI/Ling-mini-2.0-GGUF";
+        targetQuant = "Q6_K";
+        targetCtx = isPro ? 32768 : 16384;
+        targetMtp = 64;
+        targetMtpRepo = "";
+        targetMtpFile = "";
+        targetKv = "q8_0";
+        targetSampling = "coding";
+      } else if (ldVar === "lfm25_24b") {
+        visOn = false;
+        if (visToggle) visToggle.checked = false;
+        targetRepo = "unsloth/LFM2.5-24B-A2B-GGUF";
+        targetQuant = isPro ? "UD-Q4_K_XL" : "UD-Q3_K_XL";
+        targetCtx = 32768;
+        targetMtp = 0;
+        targetMtpRepo = "";
+        targetMtpFile = "";
+        targetKv = "q8_0";
+        targetSampling = "coding";
+      } else if (ldVar === "gpt_oss_20b") {
+        const useEagle3 = Boolean($("#toggle-gpt-oss-eagle3")?.checked);
+        visOn = false;
+        if (visToggle) visToggle.checked = false;
+        targetRepo = "ggml-org/gpt-oss-20b-GGUF";
+        targetQuant = "MXFP4";
+        targetCtx = 32768;
+        targetMtp = useEagle3 ? 3 : 0;
+        targetMtpRepo = useEagle3 ? "ggml-org/gpt-oss-20b-GGUF" : "";
+        targetMtpFile = useEagle3 ? "eagle3-gpt-oss-20b-Q8_0.gguf" : "";
+        targetKv = "q8_0";
+        targetSampling = "coding";
+      } else {
+        targetRepo = "unsloth/gemma-4-12B-it-qat-GGUF";
+        targetQuant = "UD-Q4_K_XL";
+        targetCtx = isPro ? 65536 : 32768;
+        targetMtp = 4;
+        targetMtpFile = "MTP/mtp-gemma-4-12B-it-Q8_0.gguf";
+        targetKv = "q8_0";
+        targetSampling = "coding";
+      }
     } else if (sc.id === "qwen_agent_cn") {
-      if (q35Var === "heretic") {
+      targetCtx = isPro ? 32768 : 16384;
+      targetKv = isPro ? "q8_0" : "q4_0";
+      if (q35Var === "inkling2_mini") {
+        targetRepo = "unsloth/Inkling-2-Mini-GGUF";
+        targetQuant = isPro ? "UD-Q4_K_XL" : (visOn ? "UD-IQ3_XXS" : "UD-Q3_K_XL");
+        targetMtpRepo = "unsloth/Inkling-2-Mini-GGUF";
+        targetMtpFile = "dspark-Inkling-2-Mini-Q8_0.gguf";
+        targetMtp = 3;
+        if (isPro || visOn) {
+          targetCtx = 32768;
+          targetKv = "q8_0";
+        }
+      } else if (q35Var === "qwen36_official") {
+        targetRepo = "unsloth/Qwen3.6-35B-A3B-MTP-GGUF";
+        targetQuant = isPro ? "UD-IQ4_XS" : (visOn ? "UD-Q2_K_XL" : "UD-IQ3_XXS");
+        targetMtpRepo = "";
+        targetMtpFile = "";
+        targetMtp = 2;
+      } else if (q35Var === "qwen36_abliterated") {
+        targetRepo = "huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF";
+        targetQuant = isPro ? "Q3_K" : "Q2_K";
+        targetMtpRepo = "";
+        targetMtpFile = "";
+        targetMtp = 2;
+      } else if (q35Var === "heretic") {
         targetRepo = isPro
           ? "llmfan46/Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved-GGUF"
           : "mradermacher/Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved-i1-GGUF";
         targetQuant = isPro ? "Q3_K_M" : "i1-Q2_K";
         targetMtpRepo = "";
         targetMtpFile = "";
+        targetMtp = 3;
       } else if (q35Var === "hauhaucs") {
         targetRepo = "HauhauCS/Qwen3.5-35B-A3B-Uncensored-HauhauCS-Aggressive";
         targetQuant = isPro ? "IQ4_XS" : "IQ2_M";
         targetMtpRepo = "a4lg/Qwen3.5-35B-A3B-MTP-ONLY-GGUF";
         targetMtpFile = "Qwen3.5-35B-A3B-MTP-ONLY-Q4_K_M.gguf";
+        targetMtp = 3;
       } else {
         targetRepo = "unsloth/Qwen3.5-35B-A3B-MTP-GGUF";
         targetQuant = isPro ? "UD-IQ4_XS" : (visOn ? "UD-IQ2_M" : "UD-Q2_K_XL");
         targetMtpRepo = "";
         targetMtpFile = "";
+        targetMtp = 3;
       }
-      targetCtx = isPro ? 32768 : 16384;
-      targetMtp = 3;
-      targetKv = isPro ? "q8_0" : "q4_0";
       targetSampling = "coding";
     } else if (sc.id === "qwen4_fast_uncensored") {
       if (q4Var === "ista_gsq" && isPro) {
@@ -3036,11 +3189,27 @@
         const moeMibVal = Number($("#deploy-moe-mib")?.value || 0);
         const moeCpuShareVal = Number($("#deploy-moe-cpu-share")?.value || 0);
         const nParallelVal = state.runtimeMode === "pro" ? Number($("#deploy-n-parallel")?.value || 1) : 1;
+        const isLongGptOss = state.activeScenario === "long_code_doc" && getSelectedLongDocVariant() === "gpt_oss_20b";
+        const useEagle3 = isLongGptOss && Boolean($("#toggle-gpt-oss-eagle3")?.checked);
+        const isInklingDspark = (state.activeScenario === "qwen_agent_cn" && getSelectedQwen35Variant() === "inkling2_mini")
+          || extMtpFile.toLowerCase().includes("dspark")
+          || /inkling[-_]?2/i.test(repoVal);
+        const isNgramSimple = (state.activeScenario === "long_code_doc" && ["ernie45_21b", "ling_mini_20"].includes(getSelectedLongDocVariant()))
+          || /ernie[-_]?4\.5|ling[-_]?mini/i.test(repoVal)
+          || mtpVal === 64;
+        const resolvedSpecType = useEagle3
+          ? "draft-eagle3"
+          : (isInklingDspark && (Number.isFinite(mtpVal) ? mtpVal : 3) > 0
+            ? "draft-dspark"
+            : (isNgramSimple && (Number.isFinite(mtpVal) ? mtpVal : 64) > 0 ? "ngram-simple" : "draft-mtp"));
         const deployBody = {
           mode: state.runtimeMode,
           scenario_id: state.activeScenario || "",
           qwen4_variant: state.activeScenario === "qwen4_fast_uncensored" ? getSelectedQwen4Variant() : "",
           qwen35_variant: state.activeScenario === "qwen_agent_cn" ? getSelectedQwen35Variant() : "",
+          long_doc_variant: state.activeScenario === "long_code_doc" ? getSelectedLongDocVariant() : "",
+          enable_eagle3: useEagle3,
+          spec_type: resolvedSpecType,
           accounts: selected,
           gpu: $("#deploy-gpu").value,
           model_repo: repoVal || undefined,
@@ -3141,6 +3310,23 @@
         applyScenarioCard("qwen_agent_cn", { silent: true, preserveSwitches: true });
       });
     }
+    for (const radio of $$('input[name="long-doc-variant"]')) {
+      radio.addEventListener("change", () => {
+        if (!radio.checked) return;
+        setSelectedLongDocVariant(radio.value);
+        const chosenLdVar = getSelectedLongDocVariant();
+        state.config.default_long_doc_variant = chosenLdVar;
+        applyScenarioCard("long_code_doc", { silent: true, preserveSwitches: true });
+        apiJson("/api/studio/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ default_long_doc_variant: chosenLdVar }),
+        }).catch(() => {});
+      });
+    }
+    $("#toggle-gpt-oss-eagle3")?.addEventListener("change", () => {
+      applyScenarioCard("long_code_doc", { silent: true, preserveSwitches: true });
+    });
     $("#qwen4-strata-toggle")?.addEventListener("change", () => {
       syncV004ControlsUI();
     });
@@ -3521,16 +3707,39 @@
     if ($("#qwen4-strata-pack-tier")) {
       $("#qwen4-strata-pack-tier").value = ["auto", "v2", "v3"].includes(state.strataPackTier) ? state.strataPackTier : "auto";
     }
-    const inferredQ35Var = savedRepoLow.includes("hauhaucs")
-      ? "hauhaucs"
-      : (savedRepoLow.includes("native-mtp-preserved")
-        ? "heretic"
-        : (savedRepoLow.includes("qwen3.5-35b-a3b-mtp-gguf") ? "official" : (state.config.default_qwen35_variant || "official")));
+    const inferredQ35Var = savedRepoLow.includes("inkling-2")
+      ? "inkling2_mini"
+      : (savedRepoLow.includes("qwen3.6") && savedRepoLow.includes("abliterated")
+        ? "qwen36_abliterated"
+        : (savedRepoLow.includes("qwen3.6")
+          ? "qwen36_official"
+          : (savedRepoLow.includes("hauhaucs")
+            ? "hauhaucs"
+            : (savedRepoLow.includes("native-mtp-preserved")
+              ? "heretic"
+              : (savedRepoLow.includes("qwen3.5-35b-a3b-mtp-gguf") ? "official" : (state.config.default_qwen35_variant || "official"))))));
     setSelectedQwen35Variant(inferredQ35Var);
+    const inferredLongDocVar = savedRepoLow.includes("ernie-4.5")
+      ? "ernie45_21b"
+      : (savedRepoLow.includes("ling-mini")
+        ? "ling_mini_20"
+        : (savedRepoLow.includes("lfm2")
+          ? "lfm25_24b"
+          : (savedRepoLow.includes("gpt-oss")
+            ? "gpt_oss_20b"
+            : (savedRepoLow.includes("gemma-4-12b") ? "gemma4_12b" : (state.config.default_long_doc_variant || "gemma4_12b")))));
+    setSelectedLongDocVariant(inferredLongDocVar);
     const knownScenarioRepos = new Set([
       "unsloth/gemma-4-26b-a4b-it-gguf",
       "unsloth/gemma-4-26b-a4b-it-qat-gguf",
       "unsloth/gemma-4-12b-it-qat-gguf",
+      "unsloth/ernie-4.5-21b-a3b-pt-gguf",
+      "inclusionai/ling-mini-2.0-gguf",
+      "unsloth/lfm2.5-24b-a2b-gguf",
+      "ggml-org/gpt-oss-20b-gguf",
+      "unsloth/inkling-2-mini-gguf",
+      "unsloth/qwen3.6-35b-a3b-mtp-gguf",
+      "huihui-ai/huihui-qwen3.6-35b-a3b-abliterated-mtp-gguf",
       "unsloth/qwen3.5-35b-a3b-gguf",
       "unsloth/qwen3.5-35b-a3b-mtp-gguf",
       "mradermacher/qwen3.5-35b-a3b-uncensored-heretic-v2-native-mtp-preserved-i1-gguf",

@@ -501,6 +501,20 @@ class RuntimeManager:
         builtin_mtp = bool(payload.get("builtin_mtp", default_builtin_mtp))
         scenario_id = str(payload.get("scenario_id") or "").strip().lower()
         qwen35_variant = str(payload.get("qwen35_variant") or "").strip().lower()
+        long_doc_variant = str(payload.get("long_doc_variant") or "").strip().lower()
+        enable_eagle3 = bool(payload.get("enable_eagle3", False))
+        raw_spec_type = str(payload.get("spec_type") or "").strip().lower()
+        raw_mtp_file_hint = str(payload.get("mtp_model_file") or "").strip().lower()
+        if raw_spec_type in {"draft-mtp", "draft-eagle3", "draft-dspark", "ngram-simple"}:
+            spec_type = raw_spec_type
+        elif enable_eagle3:
+            spec_type = "draft-eagle3"
+        elif "dspark" in raw_mtp_file_hint or (preset and str(preset.get("default_spec_type") or "").strip().lower() == "draft-dspark"):
+            spec_type = "draft-dspark"
+        elif preset and str(preset.get("default_spec_type") or "").strip().lower() == "ngram-simple":
+            spec_type = "ngram-simple"
+        else:
+            spec_type = "draft-mtp"
 
         def _opt_int(raw_val: Any, default_val: int) -> int:
             if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
@@ -539,8 +553,9 @@ class RuntimeManager:
 
         if not quant or len(quant) > 120 or any(ch in quant for ch in ("\n", "\r", "..", ";", "|", "&")):
             raise ValueError(f"不支持的量化档位: {quant}")
-        if quant.lower() == "mtp" or quant.lower().startswith("mtp/") or quant.lower().startswith("mtp-"):
-            raise ValueError("MTP 为独立投机预测草稿头，不能直接作为主模型权重部署，请选择正式量化档位（如 UD-IQ2_XXS / UD-IQ2_XS）")
+        q_low = quant.lower()
+        if q_low in {"mtp", "dspark"} or q_low.startswith(("mtp/", "mtp-", "dspark/", "dspark-", "eagle3-")):
+            raise ValueError("MTP/DSpark/EAGLE-3 为独立投机预测草稿头，不能直接作为主模型权重部署，请选择正式量化档位（如 UD-IQ2_XXS / UD-Q3_K_XL）")
         ctx_size = max(2048, min(ctx_size, 131072))
 
         kv_cache_type = str(payload.get("kv_cache_type") or default_kv).strip().lower()
@@ -560,7 +575,8 @@ class RuntimeManager:
             default_mtp = 4
         else:
             default_mtp = 0
-        mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp), 4))
+        mtp_max_cap = 64 if spec_type == "ngram-simple" else (7 if spec_type == "draft-dspark" else 4)
+        mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp), mtp_max_cap))
 
         raw_mtp_file = payload.get("mtp_model_file")
         mtp_auto_corrected = False
@@ -581,6 +597,9 @@ class RuntimeManager:
                     mtp_auto_corrected = True
                 else:
                     mtp_model_file = ""
+        if mtp_model_file and ("dspark" in mtp_model_file.lower()):
+            spec_type = "draft-dspark"
+            mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp), 7))
         mtp_model_repo = ""
         if mtp_model_file:
             if ".." in mtp_model_file or mtp_model_file.startswith("/") or not _MTP_FILE_RE.fullmatch(mtp_model_file):
@@ -714,6 +733,11 @@ class RuntimeManager:
             "scenario_id": scenario_id,
             "qwen4_variant": qwen4_variant,
             "qwen35_variant": qwen35_variant,
+            "long_doc_variant": long_doc_variant,
+            "enable_eagle3": enable_eagle3,
+            "spec_type": spec_type,
+            "batch_size": max(128, min(_opt_int(payload.get("batch_size"), 512 if (mode == "free" and model_family in {"qwen3.6", "inkling2"}) else 2048), 4096)),
+            "ubatch": max(128, min(_opt_int(payload.get("ubatch"), 256 if (mode == "free" and model_family in {"qwen3.6", "inkling2"}) else 1024), 4096)),
             "ctx_size": ctx_size,
             "enable_vision": enable_vision,
             "enable_tunnel": bool(payload.get("enable_tunnel", self.cfg.get("default_enable_tunnel", False))),
@@ -890,6 +914,9 @@ class RuntimeManager:
                     else (("external" if plan["mtp_model_file"] else "builtin") if (plan["mtp_draft_max"] > 0 and (plan.get("builtin_mtp", plan["is_qwen4"]) or bool(plan["mtp_model_file"]))) else "off")
                 ),
                 "mtp_draft_max": plan["mtp_draft_max"],
+                "spec_type": plan.get("spec_type") or "draft-mtp",
+                "long_doc_variant": plan.get("long_doc_variant") or "",
+                "enable_eagle3": bool(plan.get("enable_eagle3", False)),
                 "mtp_model_repo": plan["mtp_model_repo"],
                 "mtp_model_file": plan["mtp_model_file"],
                 "lora_repo": plan["lora_repo"],
@@ -1091,6 +1118,9 @@ class RuntimeManager:
             "is_qwen4": plan["is_qwen4"],
             "builtin_mtp": bool(plan.get("builtin_mtp", plan["is_qwen4"])),
             "ctx_size": plan["ctx_size"],
+            "batch_size": plan.get("batch_size", 2048),
+            "ubatch": plan.get("ubatch", 1024),
+            "spec_type": plan.get("spec_type", "draft-mtp"),
             "enable_vision": plan["enable_vision"],
             "enable_tunnel": plan["enable_tunnel"],
             "mtp_draft_max": plan["mtp_draft_max"],

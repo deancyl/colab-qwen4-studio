@@ -261,27 +261,96 @@
               </label>
             </div>
 
-            <fieldset id="wrap-qwen35-variant" class="qwen4-variant-group" hidden>
-              <legend>选择 Qwen3.5 配置版本（直接对比质量与预计速度）</legend>
+            <fieldset id="wrap-long-doc-variant" class="qwen4-variant-group" hidden>
+              <legend>选择 32K 长文 / 100+ 极速破百版本（直接对比质量与预计速度）</legend>
               <div class="qwen4-variant-options">
-                <label class="variant-radio-chip" for="qwen35-var-official">
-                  <input id="qwen35-var-official" type="radio" name="qwen35-variant" value="official" checked>
+                <label class="variant-radio-chip" for="long-doc-var-gemma4">
+                  <input id="long-doc-var-gemma4" type="radio" name="long-doc-variant" value="gemma4_12b" checked>
                   <span class="variant-radio-copy">
-                    <strong>🛡️ 官方原版（默认）</strong>
-                    <small>预计质量 ★★★★★（中文与编程最稳） · 预计速度 60–67 tok/s</small>
+                    <strong>📚 Gemma 4 12B（默认 · 32K 看图最稳）</strong>
+                    <small>预计质量 ★★★★☆（长文+读图极稳） · 预计速度 65–85 tok/s</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="long-doc-var-ernie45">
+                  <input id="long-doc-var-ernie45" type="radio" name="long-doc-variant" value="ernie45_21b">
+                  <span class="variant-radio-copy">
+                    <strong>🚀 ERNIE-4.5-21B-A3B（中文破百主力 · 4-bit 纯文本）</strong>
+                    <small>预计质量 ★★★★☆（原生中文与工具调用稳） · 预计速度 100–120 tok/s</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="long-doc-var-ling-mini">
+                  <input id="long-doc-var-ling-mini" type="radio" name="long-doc-variant" value="ling_mini_20">
+                  <span class="variant-radio-copy">
+                    <strong>⚡ Ling-mini-2.0（6-bit 极限破百 · 纯文本）</strong>
+                    <small>预计质量 ★★★☆☆（1.4B 激活 · 6-bit 准无损超低延迟） · 预计速度 120–160+ tok/s</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="long-doc-var-lfm25">
+                  <input id="long-doc-var-lfm25" type="radio" name="long-doc-variant" value="lfm25_24b">
+                  <span class="variant-radio-copy">
+                    <strong>🔧 LFM2.5-24B-A2B（32K 极速调工具 · 纯文本）</strong>
+                    <small>预计质量 ★★★★☆（专为 OpenCode/Agent 高频调工具优化） · 预计速度 75–95 tok/s</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="long-doc-var-gpt-oss">
+                  <input id="long-doc-var-gpt-oss" type="radio" name="long-doc-variant" value="gpt_oss_20b">
+                  <span class="variant-radio-copy">
+                    <strong>🧠 GPT-OSS-20B（32K 4-bit 逻辑推理 · 实验）</strong>
+                    <small>预计质量 ★★★★☆（原生 4-bit 纯文本逻辑强） · 预计速度 40–55 tok/s</small>
+                  </span>
+                </label>
+              </div>
+              <div id="wrap-gpt-oss-eagle3" class="strata-sub-row" hidden>
+                <label class="simple-toggle-chip" for="toggle-gpt-oss-eagle3">
+                  <input id="toggle-gpt-oss-eagle3" type="checkbox">
+                  <span>⚡ 启用 EAGLE-3 草稿加速（A/B 测速实验，默认关）</span>
+                  <small class="muted-text">T4 上建议先跑默认纯 MXFP4 基线，再勾选做同提示词 A/B 对比</small>
+                </label>
+              </div>
+            </fieldset>
+
+            <fieldset id="wrap-qwen35-variant" class="qwen4-variant-group" hidden>
+              <legend>选择 Agent 专精配置版本（直接对比质量与预计速度）</legend>
+              <div class="qwen4-variant-options">
+                <label class="variant-radio-chip" for="qwen35-var-inkling2-mini">
+                  <input id="qwen35-var-inkling2-mini" type="radio" name="qwen35-variant" value="inkling2_mini">
+                  <span class="variant-radio-copy">
+                    <strong>🏆 Inkling-2-Mini（3-bit 高精度 + 极速草稿 · 推荐）</strong>
+                    <small>预计质量 ★★★★★（终端编码 79.2% · 工具调用 82.7%） · 预计速度 51–64 tok/s</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="qwen35-var-qwen36-official">
+                  <input id="qwen35-var-qwen36-official" type="radio" name="qwen35-variant" value="qwen36_official" checked>
+                  <span class="variant-radio-copy">
+                    <strong>🚀 Qwen3.6 官方原版（Agent 新主力）</strong>
+                    <small>预计质量 ★★★★★（终端编码 +11% · 工具调用最强） · 预计速度 50–65 tok/s</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="qwen35-var-qwen36-abliterated">
+                  <input id="qwen35-var-qwen36-abliterated" type="radio" name="qwen35-variant" value="qwen36_abliterated">
+                  <span class="variant-radio-copy">
+                    <strong>🔓 Qwen3.6 无审查版（原生加速）</strong>
+                    <small>预计质量 ★★★★☆（低拒答 · 支持看图） · 预计速度 50–65 tok/s</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="qwen35-var-official">
+                  <input id="qwen35-var-official" type="radio" name="qwen35-variant" value="official">
+                  <span class="variant-radio-copy">
+                    <strong>🛡️ Qwen3.5 官方原版</strong>
+                    <small>预计质量 ★★★★★（中文与编程稳） · 预计速度 60–67 tok/s</small>
                   </span>
                 </label>
                 <label class="variant-radio-chip" for="qwen35-var-heretic">
                   <input id="qwen35-var-heretic" type="radio" name="qwen35-variant" value="heretic">
                   <span class="variant-radio-copy">
-                    <strong>🔓 Heretic-v2 无审查</strong>
+                    <strong>⚡ Qwen3.5 Heretic-v2 无审查</strong>
                     <small>预计质量 ★★★★☆（拒答 14% · 支持看图） · 实测 60–67 tok/s</small>
                   </span>
                 </label>
                 <label class="variant-radio-chip" for="qwen35-var-hauhaucs">
                   <input id="qwen35-var-hauhaucs" type="radio" name="qwen35-variant" value="hauhaucs">
                   <span class="variant-radio-copy">
-                    <strong>🧪 HauhauCS 零拒答（实验）</strong>
+                    <strong>🧪 Qwen3.5 HauhauCS 零拒答（实验）</strong>
                     <small>预计质量 ★★★★☆（零拒答 0/465） · 预计速度 40–55 tok/s</small>
                   </span>
                 </label>
@@ -456,6 +525,7 @@
                 <label>
                   <span>MTP 投机解码（无损加速）</span>
                   <select id="deploy-mtp" class="input-ctrl">
+                    <option value="64">开启 · n=64（N-gram 零显存自投机）</option>
                     <option value="4">开启 · n=4（Gemma 4 推荐 · 最高提速）</option>
                     <option value="3" selected>开启 · n=3（Qwen4 推荐）</option>
                     <option value="2">开启 · n=2（均衡稳健）</option>

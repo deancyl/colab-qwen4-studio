@@ -130,9 +130,16 @@ def _assemble_llama_cmd(
     model_family="",
     builtin_mtp=False,
     ple_file="",
+    batch_size=2048,
+    spec_type="draft-mtp",
 ):
     fam = str(model_family or ("qwen4" if is_qwen4 else "generic")).strip().lower()
     is_q4 = bool(is_qwen4 or fam == "qwen4")
+    eff_batch = max(128, min(int(batch_size or 2048), 4096))
+    eff_ubatch = max(128, min(int(ubatch or 1024), eff_batch))
+    eff_spec_type = str(spec_type or "draft-mtp").strip().lower()
+    if eff_spec_type not in {"draft-mtp", "draft-eagle3", "draft-dspark", "ngram-simple"}:
+        eff_spec_type = "draft-mtp"
     c = [
         f"{server_dir}/llama-server",
         "-m", model_file,
@@ -153,8 +160,8 @@ def _assemble_llama_cmd(
         "-ngl", "99",
         "-c", str(int(use_ctx)),
         "-np", str(eff_np),
-        "-b", "2048",
-        "-ub", str(int(ubatch)),
+        "-b", str(eff_batch),
+        "-ub", str(eff_ubatch),
         "-ctk", kv_cache_type,
         "-ctv", kv_cache_type,
         "-fa", "on",
@@ -165,8 +172,21 @@ def _assemble_llama_cmd(
         cpu_share = max(0.0, min(float(moe_cache_cpu_share or 0.0), 1.0))
         if cpu_share > 0.0 and ((not help_text) or ("--moe-cache-cpu-share" in help_text)):
             c.extend(["--moe-cache-cpu-share", f"{cpu_share:.2f}"])
-    is_qwen_fam = bool(is_q4 or fam == "qwen3.5")
-    if not is_qwen_fam:
+    is_qwen_fam = bool(is_q4 or fam in {"qwen3.5", "qwen3.6"})
+    if fam == "inkling2":
+        c.extend([
+            "--temp", "1.0",
+            "--top-p", "1.0",
+            "--top-k", "0",
+            "--min-p", "0.0",
+        ])
+    elif fam == "lfm2":
+        c.extend([
+            "--temp", "0.1",
+            "--top-k", "50",
+            "--repeat-penalty", "1.05",
+        ])
+    elif not is_qwen_fam:
         if sampling_profile == "coding":
             c.extend([
                 "--temp", "0.4",
@@ -206,28 +226,30 @@ def _assemble_llama_cmd(
         c.append("--swa-full")
     if int(cache_reuse or 0) > 0 and (not has_vision_active) and ((not help_text) or ("--cache-reuse" in help_text)):
         c.extend(["--cache-reuse", str(int(cache_reuse))])
-    mtp_capable = bool(is_q4 or builtin_mtp or external_mtp_path)
+    is_ngram = (eff_spec_type == "ngram-simple")
+    mtp_capable = bool(is_q4 or builtin_mtp or external_mtp_path or is_ngram)
     if use_mtp and mtp_capable and int(mtp_draft_max or 0) > 0 and ((not help_text) or ("--spec-type" in help_text)):
-        c.extend(["--spec-type", "draft-mtp", "--spec-draft-n-max", str(int(mtp_draft_max))])
-        default_p_min = 0.2
-        raw_p_min = default_p_min if (spec_draft_p_min is None or str(spec_draft_p_min).strip() == "") else spec_draft_p_min
-        try:
-            parsed_p_min = float(raw_p_min)
-            if parsed_p_min != parsed_p_min:
+        c.extend(["--spec-type", eff_spec_type, "--spec-draft-n-max", str(int(mtp_draft_max))])
+        if not is_ngram:
+            default_p_min = 0.0 if eff_spec_type == "draft-dspark" else 0.2
+            raw_p_min = default_p_min if (spec_draft_p_min is None or str(spec_draft_p_min).strip() == "") else spec_draft_p_min
+            try:
+                parsed_p_min = float(raw_p_min)
+                if parsed_p_min != parsed_p_min:
+                    parsed_p_min = default_p_min
+            except (TypeError, ValueError):
                 parsed_p_min = default_p_min
-        except (TypeError, ValueError):
-            parsed_p_min = default_p_min
-        eff_p_min = round(max(0.0, min(parsed_p_min, 0.95)), 2)
-        if eff_p_min > 0.0 and ((not help_text) or ("--spec-draft-p-min" in help_text)):
-            c.extend(["--spec-draft-p-min", f"{eff_p_min:.2f}"])
-        if (not help_text) or ("--cache-type-k-draft" in help_text):
-            c.extend(["--cache-type-k-draft", kv_cache_type])
-        if (not help_text) or ("--cache-type-v-draft" in help_text):
-            c.extend(["--cache-type-v-draft", kv_cache_type])
-        if external_mtp_path:
-            c.extend(["-md", external_mtp_path])
-            if (not help_text) or ("--gpu-layers-draft" in help_text) or ("-ngld" in help_text):
-                c.extend(["-ngld", "99"])
+            eff_p_min = round(max(0.0, min(parsed_p_min, 0.95)), 2)
+            if eff_p_min > 0.0 and ((not help_text) or ("--spec-draft-p-min" in help_text)):
+                c.extend(["--spec-draft-p-min", f"{eff_p_min:.2f}"])
+            if (not help_text) or ("--cache-type-k-draft" in help_text):
+                c.extend(["--cache-type-k-draft", kv_cache_type])
+            if (not help_text) or ("--cache-type-v-draft" in help_text):
+                c.extend(["--cache-type-v-draft", kv_cache_type])
+            if external_mtp_path:
+                c.extend(["-md", external_mtp_path])
+                if (not help_text) or ("--gpu-layers-draft" in help_text) or ("-ngld" in help_text):
+                    c.extend(["-ngld", "99"])
     c.extend([
         "--jinja",
         "--host", "127.0.0.1",
@@ -827,7 +849,7 @@ def _find_external_ple_file(repo_model_dir, model_file):
         in_ngram_dir = rel_dir in {"ngram", "engram"} or rel_dir.startswith("ngram/") or rel_dir.startswith("engram/")
         for fn in fnames:
             low = fn.lower()
-            if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith("mtp-"):
+            if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith(("mtp-", "dspark-", "eagle3-")):
                 continue
             if in_ngram_dir or "ngram" in low or "engram" in low:
                 fp = os.path.join(root_d, fn)
@@ -848,11 +870,16 @@ def _resolve_gguf_shards(repo_model_dir, quant):
     all_ggufs = []
     for root_d, _, fnames in os.walk(repo_model_dir):
         rel_dir = os.path.relpath(root_d, repo_model_dir).replace("\\", "/").lower()
-        if rel_dir in {"mtp", "ngram", "engram"} or rel_dir.startswith("mtp/") or "/mtp/" in f"/{rel_dir}/" or rel_dir.startswith("ngram/") or rel_dir.startswith("engram/"):
+        if (
+            rel_dir in {"mtp", "dspark", "ngram", "engram"}
+            or rel_dir.startswith(("mtp/", "dspark/", "ngram/", "engram/"))
+            or "/mtp/" in f"/{rel_dir}/"
+            or "/dspark/" in f"/{rel_dir}/"
+        ):
             continue
         for fn in fnames:
             low = fn.lower()
-            if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith("mtp-") or "ngram" in low or "engram" in low:
+            if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith(("mtp-", "dspark-", "eagle3-")) or "ngram" in low or "engram" in low:
                 continue
             all_ggufs.append(os.path.join(root_d, fn))
     all_ggufs.sort()
@@ -1896,7 +1923,26 @@ def main():
         model_family = str(CFG.get("model_family") or "").strip().lower()
         if not model_family:
             low_mr = model_repo.lower()
-            model_family = "qwen4" if ("qwen4" in low_mr or "qwen-4" in low_mr) else ("gemma4" if ("gemma-4" in low_mr or "gemma4" in low_mr) else ("qwen3.5" if ("qwen3.5" in low_mr or "qwen-3.5" in low_mr) else "generic"))
+            if "qwen4" in low_mr or "qwen-4" in low_mr:
+                model_family = "qwen4"
+            elif "gemma-4" in low_mr or "gemma4" in low_mr:
+                model_family = "gemma4"
+            elif "qwen3.6" in low_mr or "qwen-3.6" in low_mr or "qwen3_6" in low_mr:
+                model_family = "qwen3.6"
+            elif "qwen3.5" in low_mr or "qwen-3.5" in low_mr or "qwen3_5" in low_mr:
+                model_family = "qwen3.5"
+            elif "gpt-oss" in low_mr or "gpt_oss" in low_mr:
+                model_family = "gpt_oss"
+            elif "inkling-2" in low_mr or "inkling2" in low_mr or "inkling_2" in low_mr:
+                model_family = "inkling2"
+            elif "lfm2" in low_mr or "lfm-2" in low_mr or "lfm_2" in low_mr:
+                model_family = "lfm2"
+            elif "ernie-4.5" in low_mr or "ernie4.5" in low_mr or "ernie_4.5" in low_mr:
+                model_family = "ernie45"
+            elif "ling-mini" in low_mr or "ling_mini" in low_mr:
+                model_family = "ling_mini"
+            else:
+                model_family = "generic"
         is_qwen4 = bool(CFG.get("is_qwen4", model_family == "qwen4"))
         builtin_mtp = bool(CFG.get("builtin_mtp", is_qwen4))
         ctx_size = int(CFG.get("ctx_size") or 8192)
@@ -1905,7 +1951,11 @@ def main():
         enable_vision = bool(CFG.get("enable_vision", False))
         enable_tunnel = bool(CFG.get("enable_tunnel", False))
         model_alias = str(CFG.get("model_alias") or "qwen4-35b-a3b")
-        mtp_draft_max = max(0, min(int(CFG.get("mtp_draft_max", 3 if builtin_mtp else 0)), 4))
+        cfg_spec_type_early = str(CFG.get("spec_type") or "draft-mtp").strip().lower()
+        if cfg_spec_type_early not in {"draft-mtp", "draft-eagle3", "draft-dspark", "ngram-simple"}:
+            cfg_spec_type_early = "draft-mtp"
+        mtp_max_cap = 64 if cfg_spec_type_early == "ngram-simple" else (7 if cfg_spec_type_early == "draft-dspark" else 4)
+        mtp_draft_max = max(0, min(int(CFG.get("mtp_draft_max", 3 if builtin_mtp else 0)), mtp_max_cap))
         mtp_model_repo = str(CFG.get("mtp_model_repo") or model_repo or "unsloth/Qwen4-35B-A3B-GGUF").strip()
         mtp_model_file = str(CFG.get("mtp_model_file") or "").strip().replace("\\", "/")
         lora_repo = str(CFG.get("lora_repo") or "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF").strip()
@@ -2157,11 +2207,16 @@ def main():
         all_ggufs = []
         for root_d, _, fnames in os.walk(repo_model_dir):
             rel_dir = os.path.relpath(root_d, repo_model_dir).replace("\\", "/").lower()
-            if rel_dir in {"mtp", "ngram", "engram"} or rel_dir.startswith("mtp/") or "/mtp/" in f"/{rel_dir}/" or rel_dir.startswith("ngram/") or rel_dir.startswith("engram/"):
+            if (
+                rel_dir in {"mtp", "dspark", "ngram", "engram"}
+                or rel_dir.startswith(("mtp/", "dspark/", "ngram/", "engram/"))
+                or "/mtp/" in f"/{rel_dir}/"
+                or "/dspark/" in f"/{rel_dir}/"
+            ):
                 continue
             for fn in fnames:
                 low = fn.lower()
-                if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith("mtp-") or "ngram" in low or "engram" in low:
+                if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith(("mtp-", "dspark-", "eagle3-")) or "ngram" in low or "engram" in low:
                     continue
                 all_ggufs.append(os.path.join(root_d, fn))
         all_ggufs.sort()
@@ -2236,8 +2291,15 @@ def main():
                         pass
                 ple_file = ""
 
-        def _build_llama_cmd(use_mtp: bool, ubatch: int = 1024, eff_ctx: int = 0, use_ext_mtp: bool = True, eff_moe_mib: int = 0, eff_np: int = 1):
+        cfg_batch_size = max(128, min(int(CFG.get("batch_size") or 2048), 4096))
+        cfg_ubatch = max(128, min(int(CFG.get("ubatch") or 1024), cfg_batch_size))
+        cfg_spec_type = str(CFG.get("spec_type") or "draft-mtp").strip().lower()
+        if cfg_spec_type not in {"draft-mtp", "draft-eagle3", "draft-dspark", "ngram-simple"}:
+            cfg_spec_type = "draft-mtp"
+
+        def _build_llama_cmd(use_mtp: bool, ubatch: int = 1024, eff_ctx: int = 0, use_ext_mtp: bool = True, eff_moe_mib: int = 0, eff_np: int = 1, batch_size: int = 0):
             use_ctx = int(eff_ctx or ctx_size)
+            use_batch = int(batch_size or cfg_batch_size)
             return _assemble_llama_cmd(
                 server_dir=server_dir,
                 model_file=model_file,
@@ -2246,6 +2308,7 @@ def main():
                 model_family=model_family,
                 builtin_mtp=builtin_mtp,
                 use_ctx=use_ctx,
+                batch_size=use_batch,
                 ubatch=ubatch,
                 kv_cache_type=kv_cache_type,
                 sampling_profile=sampling_profile,
@@ -2254,6 +2317,7 @@ def main():
                 n_parallel=eff_np,
                 use_mtp=use_mtp,
                 mtp_draft_max=mtp_draft_max,
+                spec_type=cfg_spec_type,
                 external_mtp_path=(external_mtp_path if use_ext_mtp else ""),
                 moe_cache_mib=eff_moe_mib,
                 moe_cache_cpu_share=moe_cache_cpu_share,
@@ -2338,8 +2402,14 @@ def main():
                 time.sleep(1)
             return None, -1, "等待 llama-server /health 超时（240s）"
 
-        # Proactive VRAM protection on 16GB T4 when vision + large ctx are enabled together
-        init_ubatch = 512 if (stats["vram_total_mb"] and stats["vram_total_mb"] <= 16500 and enable_vision and ctx_size >= 16384) else 1024
+        # Proactive VRAM protection on 16GB (15.00 GiB) T4 for Qwen3.6 / Inkling-2 tight budget and vision+16K
+        init_ubatch = cfg_ubatch
+        if stats["vram_total_mb"] and stats["vram_total_mb"] <= 16500:
+            if model_family in {"qwen3.6", "inkling2"}:
+                cfg_batch_size = min(cfg_batch_size, 512)
+                init_ubatch = min(init_ubatch, 256)
+            elif enable_vision and ctx_size >= 16384:
+                init_ubatch = min(init_ubatch, 512)
         want_mtp = bool(mtp_draft_max > 0 and (is_qwen4 or builtin_mtp or bool(external_mtp_path)))
         mtp_enabled = want_mtp
         use_ext_mtp = bool(want_mtp and external_mtp_path)
@@ -2378,6 +2448,7 @@ def main():
             is_mtp_err = want_mtp and any(k in low_err for k in (
                 "mtp", "spec-type", "spec_type", "draft", "speculative",
                 "blk.40", "gemma4-assistant", "unknown argument", "failed to create mtp",
+                "dspark", "dflash", "confidence head",
             ))
             if is_oom:
                 eff_ctx = min(ctx_size, 16384)
@@ -2403,7 +2474,7 @@ def main():
                 time.sleep(1)
                 llama_proc, exit_code, err_tail = _launch_and_wait(
                     False,
-                    ubatch=512,
+                    ubatch=min(init_ubatch, 512),
                     eff_ctx=eff_ctx,
                     use_ext_mtp=False,
                     eff_moe_mib=eff_moe_mib,
@@ -2439,6 +2510,7 @@ def main():
             if any(k in boot_log for k in (
                 "failed to create mtp", "mtp block missing", "n_layer_nextn == 0",
                 "unknown speculative type", "disabling speculative",
+                "failed to create dspark", "failed to create dflash", "confidence head",
             )):
                 mtp_enabled = False
                 use_ext_mtp = False
@@ -2505,13 +2577,14 @@ def main():
         wt = threading.Thread(target=_warm_mon, name="warmup-progress", daemon=True)
         wt.start()
         try:
+            warm_ctk = {"reasoning_effort": "none"} if model_family == "inkling2" else {"enable_thinking": False}
             warm_body = json.dumps({
                 "model": model_alias,
                 "messages": [{"role": "user", "content": "hi"}],
                 "max_tokens": 1,
                 "temperature": 0.0,
                 "stream": False,
-                "chat_template_kwargs": {"enable_thinking": False},
+                "chat_template_kwargs": warm_ctk,
             }).encode("utf-8")
             warm_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/v1/chat/completions",

@@ -1,5 +1,45 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.1 (2026-12-12) — 新增 Free T4 100+ tok/s 破百双配置（`ERNIE-4.5-21B-A3B` 与 `Ling-mini-2.0` + 零显存 `ngram-simple` 自投机）
+- **新增两款 Free T4 破百低激活 MoE 配置**（`model_catalog.py` / `index.html` / `app.js`）：
+  - **🚀 `ERNIE-4.5-21B-A3B`**（`unsloth/ERNIE-4.5-21B-A3B-PT-GGUF`）：Free T4 默认 `IQ4_XS`（实测 `11.01 GiB`）+ `16K q8_0` KV（Pro 升 `UD-Q4_K_XL` `12.51 GiB` + `32K`），原生中文与工具调用稳健，预计 **100–120 tok/s**；
+  - **⚡ `Ling-mini-2.0`**（`inclusionAI/Ling-mini-2.0-GGUF`）：仅 1.4B 激活，Free T4 默认 `Q6_K`（实测 `12.45 GiB`，专家模式可选 `Q4_K_M` `9.23 GiB`）+ `16K q8_0` KV（Pro `32K`），预计 **120–160+ tok/s**；
+  - 集成于场景卡 2「超长文档与极速破百（32K / 100+ tok/s）」，自动禁用看图开关、支持 `default_long_doc_variant` 持久化，并同步写入 `MODEL_PRESETS` 与 `build_codex_model_catalog()`。
+- **支持零显存 N-gram 自投机解码（`--spec-type ngram-simple`）**（`remote_qwen4_worker.py` / `runtime_manager.py` / `index.html` / `app.js`）：
+  - `spec_type` 白名单扩展 `"ngram-simple"`，将 `mtp_draft_max` 上限在 `ngram-simple` 下放宽至 `64`（专家面板 `#deploy-mtp` 同步新增 `n=64` 选项）；
+  - `_assemble_llama_cmd()` 对 `ngram-simple` 仅下发 `--spec-type ngram-simple --spec-draft-n-max 64`，不传 `--spec-draft-p-min`、`--cache-type-k-draft`、`-md` / `-ngld` 或 `--swa-full`。
+- **TDD 验证**：新增 `UltraFast100TpsV021Tests`（3/3 PASS），全量回归 **188/188 PASS**，`compileall` 与 `node --check` 退出码 0。
+
+## v0.2.0 (2026-12-12) — 接入 `Inkling-2-Mini`（3-bit + DSpark 极速投机）与 `LFM2.5-24B-A2B`（32K 极速调工具代理）
+- **新增 `unsloth/Inkling-2-Mini-GGUF`（26.4B-A3.4B Looped MoE + 官方 DSpark 草稿）**（`model_catalog.py` / `remote_qwen4_worker.py` / `runtime_manager.py`）：
+  - `detect_model_family()` 新增 `"inkling2"`，`is_compatible_external_mtp()` 新增 `dspark`/`inkling` 跨家族防误挂，`EXTERNAL_MTP_PRESETS` 新增 `dspark-Inkling-2-Mini-Q8_0.gguf`，`MODEL_PRESETS` 新增 `unsloth-inkling-2-mini`（`default_spec_type="draft-dspark"`）；
+  - **P0 修复**：`remote_qwen4_worker.py` 在 `_assemble_llama_cmd()` 中白名单加入 `"draft-dspark"`，且当 `eff_spec_type == "draft-dspark"` 时设置 `default_p_min = 0.0`（规避 `dspark-Inkling-2-Mini-Q8_0.gguf` 无 confidence head 导致 `p_min > 0` 启动必崩）；采样分支新增 `inkling2`（`--temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0`），Free T4（`<= 16500 MiB`）显存保底同步钳位 `-b 512 -ub 256` 且严禁下发 `--swa-full`，预热请求发送 `{"reasoning_effort": "none"}`；
+  - `runtime_manager.py` 支持 `"draft-dspark"` 白名单与自动推断（`mtp_model_file` 含 `dspark` 或预设 `default_spec_type == "draft-dspark"`），将 `draft-dspark` 的 `mtp_draft_max` 上限放宽至 `7`，量化防呆扩展拦截 `dspark`/`dspark/`/`dspark-`/`eagle3-`，Free `inkling2` 默认 `-b 512 -ub 256`；
+  - 场景卡 3（`qwen_agent_cn`）新增 `inkling2_mini` 选项（Free 纯文本 `UD-Q3_K_XL` 12.70 GiB + `dspark` + `16K q4_0` + `-b 512 -ub 256`；Free 开看图自动降档 `UD-IQ3_XXS` 10.86 GiB + `mmproj-F16.gguf` + `dspark` + `32K q8_0`；Pro `UD-Q4_K_XL` + `dspark` + `32K q8_0`），完整保留原有 Qwen3.6 / Qwen3.5 选项兼容。
+- **新增 `unsloth/LFM2.5-24B-A2B-GGUF`（2.45B 极小激活 MoE · 32K 极速调工具）**（`model_catalog.py` / `remote_qwen4_worker.py`）：
+  - `detect_model_family()` 新增 `"lfm2"`，`MODEL_PRESETS` 新增 `unsloth-lfm25-24b-a2b`，`remote_qwen4_worker.py` 新增 `lfm2` 采样（`--temp 0.1 --top-k 50 --repeat-penalty 1.05`）且禁传 `--swa-full`；
+  - 场景卡 2（`long_code_doc`）新增 `lfm25_24b`（Free `UD-Q3_K_XL` 10.20 GiB + `32K q8_0`，Pro `UD-Q4_K_XL` + `32K q8_0`，纯文本禁用看图、无草稿）。
+- **思考控制模板兼容、仓库文件识别与三态配置持久化**（`coding_gateway_adapter.py` / `studio_router.py` / `main.py` / `model_catalog.py`）：
+  - `resolve_thinking_params()` 新增 `model_name` 参数并在 `studio_router.py` 传入 `oai_req["model"]`；与 `map_reasoning_effort_to_llama()` 同步支持 `is_inkling`（关闭思考发 `{"reasoning_effort": "none"}`，不发 `enable_thinking` 或 `"off"`）与 `is_lfm2`（仅控 `reasoning_budget_tokens`，不发无效模板键）；
+  - `parse_gguf_siblings()` 将 `dspark/`、`dspark-*`、`eagle3-*` 归类至 `mtp_files`；`build_codex_model_catalog()` 补齐 `inkling-2-mini`（`["text","image"]`）与 `lfm2.5-24b-a2b`（`["text"]`, 32K）；
+  - `main.py`、`studio_router.py` 与 `app.js` 补齐 `default_long_doc_variant` 配置持久化与启动还原（三态一致）。
+- **极简主界面更新**（`index.html` / `app.js`）：
+  - 保持一级界面 4 张场景卡与大白话展示；场景卡 3 新增 `Inkling-2-Mini`（与 `Qwen3.6 官方原版` 并列推荐）；场景卡 2 新增 `LFM2.5-24B-A2B`（自动禁用看图并持久化选择）；修正 `app.js` `spec_type` 构造逻辑支持下发 `"draft-dspark"`。
+- **复核加固与全量回归验证**：修复 `app.js` 切换 `long-doc-variant` 误调未定义 `api()` 且漏传 `Content-Type` 的前端致命缺陷、补齐 `remote_qwen4_worker.py` 主模型扫描对 `dspark/`/`dspark-`/`eagle3-` 的过滤与 OOM `ubatch` 钳位、补齐 `anthropic_req_to_chat_req()` 对 `inkling2`/`lfm2` 的思考模板隔离，以及 `runtime_manager.py` 强制 `dspark` 文件自动纠偏为 `draft-dspark`；`Inkling2AndLfm25V020Tests` 扩充至 7 项单测，全量回归 **185/185 PASS**，`compileall` 与 `node --check` 零告警。
+
+## v0.1.9 (2026-12-12) — 接入 `Qwen3.6-35B-A3B`（Agent 主力）与 `GPT-OSS-20B`（32K 4-bit 逻辑推理 + EAGLE-3 A/B 开关）
+- **新增 `Qwen3.6-35B-A3B` 官方原生 MTP 与 `huihui-ai` 无审查 MTP 版**（`model_catalog.py` / `remote_qwen4_worker.py` / `runtime_manager.py`）：
+  - `detect_model_family()` 与 `repo_has_builtin_mtp()` 新增 `"qwen3.6"` 支持；接入 `unsloth/Qwen3.6-35B-A3B-MTP-GGUF`（Free 纯文本 `UD-IQ3_XXS` 13.10 GiB、开看图自动降 `UD-Q2_K_XL` 11.71 GiB + 0.84 GiB 视觉，Pro `UD-IQ4_XS` 32K）与 `huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF`（Free `Q2_K` 12.34 GiB，Pro `Q3_K`）；
+  - 严格落实 T4 物理 `15.00 GiB`（净预算 `14.25 GiB`）显存红线：Free T4 上 Qwen3.6 自动锁定 **`--spec-type draft-mtp` + `n_max=2`** 并压紧 **`-b 512 -ub 256`** 防长 Prefill 峰值 OOM；`remote_qwen4_worker.py` 扩展 `_assemble_llama_cmd(batch_size=..., spec_type=...)` 并在 Free T4 `<= 16500 MiB` 节点上做保底钳位。
+- **新增 `GPT-OSS-20B`（`ggml-org` 原生 `MXFP4` 32K 稳态 + EAGLE-3 A/B 开关）**（`model_catalog.py` / `coding_gateway_adapter.py` / `remote_qwen4_worker.py`）：
+  - 接入 `ggml-org/gpt-oss-20b-GGUF`（`MXFP4` 11.28 GiB，纯文本 32K `q8_0` KV），`model_family="gpt_oss"` 强制保持 `--swa-full` 关闭（32K KV 仅占 `~418 MiB`）；
+  - 默认以纯 `MXFP4` 稳态运行（`mtp_draft_max=0`），提供显式 A/B 开关「⚡ 启用 EAGLE-3 草稿加速」（勾选后自动挂载 `eagle3-gpt-oss-20b-Q8_0.gguf` 并下发 `--spec-type draft-eagle3 -md ... -ngld 99`）供 T4 实机测速验证；
+  - `coding_gateway_adapter.py` 中 `map_reasoning_effort_to_llama(..., model_name=...)` 针对 `gpt-oss` 将非法 `off/none` 安全钳位为 `"low"`，避免破坏 Harmony 模板。
+- **极简主界面与 Codex Catalog 同步**（`index.html` / `app.js` / `model_catalog.py`）：
+  - 继续保持 4 张一级卡片：场景卡 3 升级为「中文与 Agent 专精（Qwen3.6 / 3.5）」并默认推荐 Qwen3.6 官方原版；场景卡 2 升级为「超长文档与逻辑推理（32K）」支持 Gemma 4 12B / GPT-OSS-20B 二选一（选 GPT-OSS 时自动禁用看图防呆并展示 EAGLE-3 A/B 开关）；
+  - `build_codex_model_catalog()` 补齐 `qwen3.6-35b-a3b`、`qwen3.6-35b-a3b-abliterated`、`gpt-oss-20b`（32K）。
+- **全量回归验证**：新增 `Qwen36AndGptOssV019Tests`（6 项单测，红灯先行→全绿），全量回归 **178/178 PASS**，`compileall` 与 `node --check` 零告警。
+
 ## v0.1.8 (2026-12-11) — 终端代理能力全面优化（Codex `/v1/responses` + OpenCode `/v1/chat/completions` 双通道）
 - **工具调用双向自愈引擎**（`src/core/coding_gateway_adapter.py`）：
   - `extract_fallback_tool_calls(..., allow_unclosed=True)` 新增未闭合/截断 `<tool_call>`（Qwen4 XML 与 JSON 双格式）容错提取，在流式 EOF (`_flush_tag_buffer`) 与非流式 (`patch_openai_chat_response`) 下彻底杜绝 `<tool_call>` 原始 XML 泄漏进正文；
