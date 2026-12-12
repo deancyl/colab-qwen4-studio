@@ -906,12 +906,27 @@ class RuntimeManager:
                 "mtp_enabled": (
                     (plan.get("strata_drafting") in {"dflash2", "mtp"})
                     if plan["engine"] == "strata"
-                    else bool(plan["mtp_draft_max"] > 0 and (plan.get("builtin_mtp", plan["is_qwen4"]) or bool(plan["mtp_model_file"])))
+                    else bool(
+                        plan["mtp_draft_max"] > 0
+                        and (
+                            plan.get("builtin_mtp", plan["is_qwen4"])
+                            or bool(plan["mtp_model_file"])
+                            or plan.get("spec_type") == "ngram-simple"
+                        )
+                    )
                 ),
                 "mtp_mode": (
                     ("dflash2" if plan.get("strata_drafting") == "dflash2" else ("builtin" if plan.get("strata_drafting") == "mtp" else "off"))
                     if plan["engine"] == "strata"
-                    else (("external" if plan["mtp_model_file"] else "builtin") if (plan["mtp_draft_max"] > 0 and (plan.get("builtin_mtp", plan["is_qwen4"]) or bool(plan["mtp_model_file"]))) else "off")
+                    else (
+                        "ngram-simple"
+                        if (plan["mtp_draft_max"] > 0 and plan.get("spec_type") == "ngram-simple")
+                        else (
+                            ("external" if plan["mtp_model_file"] else "builtin")
+                            if (plan["mtp_draft_max"] > 0 and (plan.get("builtin_mtp", plan["is_qwen4"]) or bool(plan["mtp_model_file"])))
+                            else "off"
+                        )
+                    )
                 ),
                 "mtp_draft_max": plan["mtp_draft_max"],
                 "spec_type": plan.get("spec_type") or "draft-mtp",

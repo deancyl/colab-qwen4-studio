@@ -8951,6 +8951,84 @@ class UltraFast100TpsV021Tests(unittest.TestCase):
         self.assertIn("ling_mini_20", js_txt)
         self.assertIn('"ngram-simple"', js_txt)
 
+    def test_04_ngram_simple_want_mtp_and_telemetry_activation(self):
+        script = build_remote_worker_script({
+            "llama_tag": "b13171",
+            "model_repo": "inclusionAI/Ling-mini-2.0-GGUF",
+            "quant": "Q6_K",
+            "spec_type": "ngram-simple",
+            "mtp_draft_max": 64,
+        })
+        ns: Dict[str, Any] = {}
+        exec(compile(script, "<remote_worker_ngram_act>", "exec"), ns)
+        self.assertIn("_should_enable_speculative", ns)
+        self.assertTrue(
+            ns["_should_enable_speculative"](
+                mtp_draft_max=64,
+                is_qwen4=False,
+                builtin_mtp=False,
+                external_mtp_path="",
+                spec_type="ngram-simple",
+            )
+        )
+        self.assertFalse(
+            ns["_should_enable_speculative"](
+                mtp_draft_max=0,
+                is_qwen4=False,
+                builtin_mtp=False,
+                external_mtp_path="",
+                spec_type="ngram-simple",
+            )
+        )
+        self.assertFalse(
+            ns["_should_enable_speculative"](
+                mtp_draft_max=3,
+                is_qwen4=False,
+                builtin_mtp=False,
+                external_mtp_path="",
+                spec_type="draft-mtp",
+            )
+        )
+
+        # RuntimeManager initial state for ngram-simple must mark mtp_enabled=True & mtp_mode="ngram-simple"
+        rt_src = (TOOL_ROOT / "src" / "core" / "runtime_manager.py").read_text(encoding="utf-8")
+        self.assertIn('plan.get("spec_type") == "ngram-simple"', rt_src)
+
+        # Frontend telemetry & benchmark summary must display ngram-simple distinctly
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('rt.mtp_mode === "ngram-simple"', js_txt)
+        self.assertIn('sn.mtp_mode === "ngram-simple"', js_txt)
+
+    def test_05_four_card_reorg_and_empirical_speed_labels(self):
+        from core.model_catalog import SCENARIO_PRESETS, resolve_scenario_deploy_config
+
+        ids = [p["id"] for p in SCENARIO_PRESETS]
+        self.assertEqual(ids, ["code_vision_pro", "qwen_agent_cn", "long_code_doc", "qwen4_fast_uncensored"])
+
+        # Card 1: Gemma 4 12B QAT via code_vision_pro + gemma_variant
+        g12 = resolve_scenario_deploy_config("code_vision_pro", mode="free", gemma_variant="gemma4_12b")
+        self.assertEqual(g12["model_alias"], "gemma4-12b-qat")
+        self.assertEqual(g12["ctx_size"], 32768)
+
+        # Card 2: LFM2.5 and GPT-OSS via qwen_agent_cn
+        lfm = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="lfm25_24b")
+        self.assertEqual(lfm["model_alias"], "lfm2.5-24b-a2b")
+        self.assertEqual(lfm["ctx_size"], 32768)
+
+        gpt = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="gpt_oss_20b", enable_eagle3=True)
+        self.assertEqual(gpt["model_alias"], "gpt-oss-20b")
+        self.assertEqual(gpt["spec_type"], "draft-eagle3")
+
+        # HTML empirical speed labels & card grouping
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="wrap-gemma-variant"', html_txt)
+        self.assertIn('id="qwen35-var-lfm25"', html_txt)
+        self.assertIn('id="qwen35-var-gpt-oss"', html_txt)
+        self.assertIn("实测 125–135 tok/s", html_txt)
+        self.assertIn("实测 66–70 tok/s", html_txt)
+        self.assertIn("实测 32–35 tok/s", html_txt)
+        self.assertNotIn("原生中文与工具调用稳", html_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

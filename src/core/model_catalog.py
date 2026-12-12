@@ -697,48 +697,48 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "id": "code_vision_pro",
         "badge": "推荐",
         "icon": "🥇",
-        "title": "全能编码与看图（Gemma 4 26B）",
-        "subtitle": "预计质量 ★★★★★ · 综合能力最强",
-        "speed_hint": "预计速度 50–60 tok/s · 稳定流畅",
-        "desc": "日常写代码、看图读截图、多轮对话的默认首选，开箱即用不折腾。",
+        "title": "全能默认与看图（Gemma 4）",
+        "subtitle": "预计质量 ★★★★★ · 看图 / 编码 / 32K 长文",
+        "speed_hint": "预计速度 50–85 tok/s · 26B 全能 / 12B 32K 两档切换",
+        "desc": "日常写代码、看图读截图与 32K 超长文档的默认首选，开箱即用不折腾。",
         "default_vision": True,
         "supports_vision": True,
         "supports_uncensored": False,
-    },
-    {
-        "id": "long_code_doc",
-        "badge": "32K / 100+ 极速",
-        "icon": "⚡",
-        "title": "超长文档与极速破百（32K / 100+ tok/s）",
-        "subtitle": "预计质量 ★★★★☆ · 32K 长文 / 破百极速",
-        "speed_hint": "预计速度 45–160+ tok/s · 五档一键切换",
-        "desc": "含 Gemma 4 12B（32K 看图）、LFM2.5（调工具）、GPT-OSS（逻辑），以及 ERNIE-4.5 / Ling-mini-2.0 两档 100+ tok/s 破百配置。",
-        "default_vision": True,
-        "supports_vision": True,
-        "supports_uncensored": False,
-        "default_long_doc_variant": DEFAULT_LONG_DOC_VARIANT,
     },
     {
         "id": "qwen_agent_cn",
-        "badge": "中文 / Agent",
+        "badge": "Agent 专精",
         "icon": "🛠️",
-        "title": "中文与 Agent 专精（Inkling-2 / Qwen3.6）",
-        "subtitle": "预计质量 ★★★★★ · 终端编码与工具调用最强",
-        "speed_hint": "预计 50–67 tok/s · Inkling-2 / Qwen3.6 / 3.5 一键切换",
-        "desc": "Codex / OpenCode / Claude Code 终端编程主力，新增 Inkling-2-Mini（3-bit + DSpark）与 Qwen3.6，保留 Qwen3.5 三档。",
+        "title": "终端编码与 Agent 工具（Codex / OpenCode）",
+        "subtitle": "预计质量 ★★★★★ · 全员支持自主调工具写文件",
+        "speed_hint": "实测 32–70 tok/s · LFM2.5 / Qwen3.6 / 3.5 / Inkling-2 / GPT-OSS",
+        "desc": "Codex / OpenCode / Claude Code 终端编程主力，聚合 LFM2.5（32K 实测 66–70 t/s）、Qwen3.6/3.5、Inkling-2 与 GPT-OSS。",
         "default_vision": False,
         "supports_vision": True,
         "supports_uncensored": True,
         "default_qwen35_variant": "qwen36_official",
     },
     {
+        "id": "long_code_doc",
+        "badge": "100+ 极速",
+        "icon": "⚡",
+        "title": "极速破百 · 纯对话与写作（100+ tok/s）",
+        "subtitle": "预计质量 ★★★☆~★★★★☆ · 纯对话 / 写作 / 快速出片段",
+        "speed_hint": "实测 125–135 tok/s · Ling-mini-2.0 / ERNIE-4.5 两档",
+        "desc": "专为极限响应速度打造（已开零显存 ngram-simple 加速），适合问答、写作与轻量代码片段（非 Agent 写文件）。",
+        "default_vision": False,
+        "supports_vision": False,
+        "supports_uncensored": False,
+        "default_long_doc_variant": "ling_mini_20",
+    },
+    {
         "id": "qwen4_fast_uncensored",
-        "badge": "无审查 / 极速",
+        "badge": "无审查",
         "icon": "🔓",
-        "title": "极速与无审查（Qwen4 35B）",
+        "title": "无审查与自由创作（Qwen4 35B）",
         "subtitle": "预计质量 ★★★★☆ · 拒答低至 0.5%",
-        "speed_hint": "实测 35–45 tok/s · 可开极速引擎",
-        "desc": "支持 Unbound v1.2 / SC117 / 短剧版 / 官方原版一键切换，适合自由创作与测速对比。",
+        "speed_hint": "实测 35–45 tok/s · 专注低拒答与短剧创作",
+        "desc": "支持 Unbound v1.2 / SC117 / 短剧版 / 官方原版一键切换，适合自由创作与无审查对话。",
         "default_vision": False,
         "supports_vision": True,
         "supports_uncensored": True,
@@ -756,6 +756,7 @@ def resolve_scenario_deploy_config(
     qwen4_variant: str = "",
     qwen35_variant: str = "",
     long_doc_variant: str = "",
+    gemma_variant: str = "",
     enable_eagle3: bool = False,
 ) -> Dict[str, Any]:
     """Resolve a user-facing 1-click scenario card into an exact, validated deploy parameter dict."""
@@ -909,8 +910,66 @@ def resolve_scenario_deploy_config(
     if sid == "qwen_agent_cn":
         vis = False if enable_vision is None else bool(enable_vision)
         var35 = str(qwen35_variant or "").strip().lower()
-        if var35 not in {"inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs"}:
+        if var35 not in {"lfm25_24b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs"}:
             var35 = "heretic" if uncensored is True else DEFAULT_QWEN35_VARIANT
+
+        if var35 == "lfm25_24b":
+            return {
+                "scenario_id": "qwen_agent_cn",
+                "qwen35_variant": "lfm25_24b",
+                "enable_eagle3": False,
+                "model_repo": DEFAULT_LFM25_24B_REPO,
+                "model_alias": "lfm2.5-24b-a2b",
+                "quant": "UD-Q4_K_XL" if is_pro else "UD-Q3_K_XL",
+                "ctx_size": 32768,
+                "enable_vision": False,
+                "mmproj_repo": "",
+                "mmproj_file": "",
+                "builtin_mtp": False,
+                "spec_type": "draft-mtp",
+                "mtp_draft_max": 0,
+                "mtp_model_repo": "",
+                "mtp_model_file": "",
+                "kv_cache_type": "q8_0",
+                "sampling_profile": "coding",
+                "cache_reuse": 256,
+                "moe_cache_enabled": False,
+                "moe_cache_mib": 0,
+                "moe_cache_cpu_share": 0.0,
+                "n_parallel": 1,
+                "lora_repo": "",
+                "lora_file": "",
+                "enable_tunnel": False,
+            }
+        if var35 == "gpt_oss_20b":
+            use_eagle3 = bool(enable_eagle3)
+            return {
+                "scenario_id": "qwen_agent_cn",
+                "qwen35_variant": "gpt_oss_20b",
+                "enable_eagle3": use_eagle3,
+                "model_repo": DEFAULT_GPT_OSS_20B_REPO,
+                "model_alias": "gpt-oss-20b",
+                "quant": "MXFP4",
+                "ctx_size": 32768,
+                "enable_vision": False,
+                "mmproj_repo": "",
+                "mmproj_file": "",
+                "builtin_mtp": False,
+                "spec_type": "draft-eagle3" if use_eagle3 else "draft-mtp",
+                "mtp_draft_max": 3 if use_eagle3 else 0,
+                "mtp_model_repo": DEFAULT_GPT_OSS_20B_REPO if use_eagle3 else "",
+                "mtp_model_file": DEFAULT_GPT_OSS_20B_EAGLE3_FILE if use_eagle3 else "",
+                "kv_cache_type": "q8_0",
+                "sampling_profile": "coding",
+                "cache_reuse": 256,
+                "moe_cache_enabled": False,
+                "moe_cache_mib": 0,
+                "moe_cache_cpu_share": 0.0,
+                "n_parallel": 1,
+                "lora_repo": "",
+                "lora_file": "",
+                "enable_tunnel": False,
+            }
 
         q_batch = 2048
         q_ubatch = 1024
@@ -1100,7 +1159,34 @@ def resolve_scenario_deploy_config(
             out_cfg["download_patterns"] = q_download_patterns
         return out_cfg
 
-    # Default: code_vision_pro (Gemma 4 26B-A4B)
+    # Default: code_vision_pro (Gemma 4 26B-A4B or 12B QAT 32K)
+    g_var = str(gemma_variant or "").strip().lower()
+    if g_var == "gemma4_12b":
+        vis12 = True if enable_vision is None else bool(enable_vision)
+        return {
+            "scenario_id": "code_vision_pro",
+            "gemma_variant": "gemma4_12b",
+            "model_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
+            "model_alias": "gemma4-12b-qat",
+            "quant": "UD-Q4_K_XL",
+            "ctx_size": 65536 if is_pro else 32768,
+            "enable_vision": vis12,
+            "mmproj_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
+            "mmproj_file": "mmproj-F16.gguf",
+            "mtp_draft_max": 4,
+            "mtp_model_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
+            "mtp_model_file": "MTP/mtp-gemma-4-12B-it-Q8_0.gguf",
+            "kv_cache_type": "q8_0",
+            "sampling_profile": "coding",
+            "cache_reuse": 256,
+            "moe_cache_enabled": False,
+            "moe_cache_mib": 0,
+            "moe_cache_cpu_share": 0.0,
+            "n_parallel": 1,
+            "lora_repo": "",
+            "lora_file": "",
+            "enable_tunnel": False,
+        }
     vis = True if enable_vision is None else bool(enable_vision)
     use_qat = bool(is_pro or (not vis))
     repo = "unsloth/gemma-4-26B-A4B-it-qat-GGUF" if use_qat else "unsloth/gemma-4-26B-A4B-it-GGUF"

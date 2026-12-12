@@ -101,6 +101,21 @@ def _compute_auto_moe_cache_mib(
     return auto_mib, f"自动预算 {auto_mib} MiB（总显存 {vtot} MiB）"
 
 
+def _should_enable_speculative(
+    *,
+    mtp_draft_max,
+    is_qwen4,
+    builtin_mtp,
+    external_mtp_path,
+    spec_type="draft-mtp",
+):
+    eff_spec = str(spec_type or "draft-mtp").strip().lower()
+    return bool(
+        int(mtp_draft_max or 0) > 0
+        and (is_qwen4 or builtin_mtp or bool(external_mtp_path) or eff_spec == "ngram-simple")
+    )
+
+
 def _assemble_llama_cmd(
     *,
     server_dir,
@@ -2379,7 +2394,10 @@ def main():
                         if cur_hw.get("vram_total_mb")
                         else ""
                     )
-                    mtp_tag = f"MTP n={mtp_draft_max}" + ("(外挂)" if (use_mtp and use_ext_mtp and external_mtp_path) else "") if use_mtp else "标准解码"
+                    if use_mtp and cfg_spec_type == "ngram-simple":
+                        mtp_tag = f"ngram-simple n={mtp_draft_max}"
+                    else:
+                        mtp_tag = f"MTP n={mtp_draft_max}" + ("(外挂)" if (use_mtp and use_ext_mtp and external_mtp_path) else "") if use_mtp else "标准解码"
                     moe_tag = f" · MoE缓存={eff_moe_mib}MiB" if eff_moe_mib > 0 else ""
                     load_pct = _asymptotic_pct(sec, tau=75.0, cap=96.0)
                     write_status(
@@ -2410,7 +2428,13 @@ def main():
                 init_ubatch = min(init_ubatch, 256)
             elif enable_vision and ctx_size >= 16384:
                 init_ubatch = min(init_ubatch, 512)
-        want_mtp = bool(mtp_draft_max > 0 and (is_qwen4 or builtin_mtp or bool(external_mtp_path)))
+        want_mtp = _should_enable_speculative(
+            mtp_draft_max=mtp_draft_max,
+            is_qwen4=is_qwen4,
+            builtin_mtp=builtin_mtp,
+            external_mtp_path=external_mtp_path,
+            spec_type=cfg_spec_type,
+        )
         mtp_enabled = want_mtp
         use_ext_mtp = bool(want_mtp and external_mtp_path)
         mtp_fallback_warn = mtp_missing_warn
@@ -2517,7 +2541,11 @@ def main():
                 mtp_fallback_warn = "当前 GGUF 未包含兼容 MTP 层，llama-server 已静默回退为标准解码"
 
         ctx_size = eff_ctx
-        mtp_mode = ("external" if (mtp_enabled and use_ext_mtp) else ("builtin" if mtp_enabled else "off"))
+        mtp_mode = (
+            "ngram-simple"
+            if (mtp_enabled and cfg_spec_type == "ngram-simple")
+            else ("external" if (mtp_enabled and use_ext_mtp) else ("builtin" if mtp_enabled else "off"))
+        )
         cache_reuse_active = 0 if (enable_vision and mmproj_file) else (cache_reuse if ((not help_text) or ("--cache-reuse" in help_text)) else 0)
         warm_intro = (
             "模型已载入，正在执行 1-token 内存热身（首次 Engram 分页可能需要 1~3 分钟）..."

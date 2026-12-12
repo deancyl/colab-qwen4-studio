@@ -1,5 +1,17 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.2 (2026-12-12) — 4 卡按用途重归类、Free T4 实测数据校准与 `ngram-simple` 激活修复
+- **修复零显存 `ngram-simple` 未激活 Bug 与遥测展示**（`remote_qwen4_worker.py` / `runtime_manager.py` / `app.js`）：
+  - 在 `remote_qwen4_worker.py` 抽取 `_should_enable_speculative()` 并将 `spec_type == "ngram-simple"` 纳入启用条件，修复此前 `Ling-mini-2.0` / `ERNIE-4.5-21B-A3B` 启动时跳过 `--spec-type ngram-simple` 导致按标准解码运行的问题；
+  - 同步更新 `runtime_manager.py` 初始状态与 `app.js` 遥测面板/Benchmark 摘要，启用后明确展示 `ngram-simple n=64 (零显存)` 与 `ngram64`。
+- **4 卡按实际用途彻底重归类 + 全部实测速度校准**（`model_catalog.py` / `index.html` / `app.js`）：
+  - **卡 1「全能默认与看图（Gemma 4）」**：合并 Gemma 4 26B-A4B（默认推荐）与 Gemma 4 12B QAT（32K 超长文档/读图最稳）；
+  - **卡 2「终端编码与 Agent 工具（Codex / OpenCode）」**：聚合全部支持自主调工具写文件的模型——LFM2.5-24B-A2B（**Free T4 实测 66–70 tok/s · Prefill 830–955 t/s**）、Qwen3.6 原版/无审查、Inkling-2-Mini（**实测 32–35 tok/s · DSpark 接受率 62%**）、Qwen3.5 原版/Heretic（**实测 60–67 tok/s**）/HauhauCS、GPT-OSS-20B（含 EAGLE-3 A/B 开关）；
+  - **卡 3「极速破百 · 纯对话与写作（100+ tok/s）」**：独立聚合 Ling-mini-2.0（**实测 125–135 tok/s**）与 ERNIE-4.5-21B-A3B（预计 100–120 tok/s），明确标注“纯对话/写作 · 非 Agent 写文件”并纠正此前对 ERNIE-4.5 工具调用的误标；
+  - **卡 4「无审查与自由创作（Qwen4 35B）」**：去掉过时的“极速”字样，专注低拒答（0.5%）与短剧创作（Unbound v1.2 实测 35–45 tok/s）；
+  - 保持老配置与后端 `resolve_scenario_deploy_config` 100% 向后兼容，并在页面启动时自动平滑迁移历史保存的卡片与子项选择。
+- **TDD 验证**：新增 2 项回归单测（`test_04_ngram_simple_want_mtp_and_telemetry_activation`、`test_05_four_card_reorg_and_empirical_speed_labels`），全量回归 **190/190 PASS**，`compileall` 与 `node --check` 零告警。
+
 ## v0.2.1 (2026-12-12) — 新增 Free T4 100+ tok/s 破百双配置（`ERNIE-4.5-21B-A3B` 与 `Ling-mini-2.0` + 零显存 `ngram-simple` 自投机）
 - **新增两款 Free T4 破百低激活 MoE 配置**（`model_catalog.py` / `index.html` / `app.js`）：
   - **🚀 `ERNIE-4.5-21B-A3B`**（`unsloth/ERNIE-4.5-21B-A3B-PT-GGUF`）：Free T4 默认 `IQ4_XS`（实测 `11.01 GiB`）+ `16K q8_0` KV（Pro 升 `UD-Q4_K_XL` `12.51 GiB` + `32K`），原生中文与工具调用稳健，预计 **100–120 tok/s**；

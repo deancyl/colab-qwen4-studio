@@ -261,68 +261,60 @@
               </label>
             </div>
 
-            <fieldset id="wrap-long-doc-variant" class="qwen4-variant-group" hidden>
-              <legend>选择 32K 长文 / 100+ 极速破百版本（直接对比质量与预计速度）</legend>
+            <fieldset id="wrap-gemma-variant" class="qwen4-variant-group" hidden>
+              <legend>选择 Gemma 4 配置版本（全能看图 / 32K 超长文档）</legend>
               <div class="qwen4-variant-options">
-                <label class="variant-radio-chip" for="long-doc-var-gemma4">
-                  <input id="long-doc-var-gemma4" type="radio" name="long-doc-variant" value="gemma4_12b" checked>
+                <label class="variant-radio-chip" for="gemma-var-26b">
+                  <input id="gemma-var-26b" type="radio" name="gemma-variant" value="gemma4_26b" checked>
                   <span class="variant-radio-copy">
-                    <strong>📚 Gemma 4 12B（默认 · 32K 看图最稳）</strong>
-                    <small>预计质量 ★★★★☆（长文+读图极稳） · 预计速度 65–85 tok/s</small>
+                    <strong>🥇 Gemma 4 26B-A4B（默认推荐 · 综合最强）</strong>
+                    <small>预计质量 ★★★★★（看图+编码最均衡） · 预计速度 50–60 tok/s</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="gemma-var-12b">
+                  <input id="gemma-var-12b" type="radio" name="gemma-variant" value="gemma4_12b">
+                  <span class="variant-radio-copy">
+                    <strong>📚 Gemma 4 12B QAT（32K 超长文档/读图最稳）</strong>
+                    <small>预计质量 ★★★★☆（32K 长文+读图极稳） · 预计速度 65–85 tok/s</small>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            <fieldset id="wrap-long-doc-variant" class="qwen4-variant-group" hidden>
+              <legend>选择 100+ 极速破百纯对话版本（已开零显存 ngram-simple · 非 Agent 写文件）</legend>
+              <div class="qwen4-variant-options">
+                <label class="variant-radio-chip" for="long-doc-var-ling-mini">
+                  <input id="long-doc-var-ling-mini" type="radio" name="long-doc-variant" value="ling_mini_20" checked>
+                  <span class="variant-radio-copy">
+                    <strong>⚡ Ling-mini-2.0（6-bit 极限破百 · 纯对话/写作）</strong>
+                    <small>预计质量 ★★★☆☆（1.4B 激活 · 非 Agent 写文件） · 实测 125–135 tok/s</small>
                   </span>
                 </label>
                 <label class="variant-radio-chip" for="long-doc-var-ernie45">
                   <input id="long-doc-var-ernie45" type="radio" name="long-doc-variant" value="ernie45_21b">
                   <span class="variant-radio-copy">
-                    <strong>🚀 ERNIE-4.5-21B-A3B（中文破百主力 · 4-bit 纯文本）</strong>
-                    <small>预计质量 ★★★★☆（原生中文与工具调用稳） · 预计速度 100–120 tok/s</small>
+                    <strong>🚀 ERNIE-4.5-21B-A3B（4-bit 中文破百 · 纯对话/写作）</strong>
+                    <small>预计质量 ★★★★☆（原生中文写作 · 非 Agent 写文件） · 预计速度 100–120 tok/s</small>
                   </span>
-                </label>
-                <label class="variant-radio-chip" for="long-doc-var-ling-mini">
-                  <input id="long-doc-var-ling-mini" type="radio" name="long-doc-variant" value="ling_mini_20">
-                  <span class="variant-radio-copy">
-                    <strong>⚡ Ling-mini-2.0（6-bit 极限破百 · 纯文本）</strong>
-                    <small>预计质量 ★★★☆☆（1.4B 激活 · 6-bit 准无损超低延迟） · 预计速度 120–160+ tok/s</small>
-                  </span>
-                </label>
-                <label class="variant-radio-chip" for="long-doc-var-lfm25">
-                  <input id="long-doc-var-lfm25" type="radio" name="long-doc-variant" value="lfm25_24b">
-                  <span class="variant-radio-copy">
-                    <strong>🔧 LFM2.5-24B-A2B（32K 极速调工具 · 纯文本）</strong>
-                    <small>预计质量 ★★★★☆（专为 OpenCode/Agent 高频调工具优化） · 预计速度 75–95 tok/s</small>
-                  </span>
-                </label>
-                <label class="variant-radio-chip" for="long-doc-var-gpt-oss">
-                  <input id="long-doc-var-gpt-oss" type="radio" name="long-doc-variant" value="gpt_oss_20b">
-                  <span class="variant-radio-copy">
-                    <strong>🧠 GPT-OSS-20B（32K 4-bit 逻辑推理 · 实验）</strong>
-                    <small>预计质量 ★★★★☆（原生 4-bit 纯文本逻辑强） · 预计速度 40–55 tok/s</small>
-                  </span>
-                </label>
-              </div>
-              <div id="wrap-gpt-oss-eagle3" class="strata-sub-row" hidden>
-                <label class="simple-toggle-chip" for="toggle-gpt-oss-eagle3">
-                  <input id="toggle-gpt-oss-eagle3" type="checkbox">
-                  <span>⚡ 启用 EAGLE-3 草稿加速（A/B 测速实验，默认关）</span>
-                  <small class="muted-text">T4 上建议先跑默认纯 MXFP4 基线，再勾选做同提示词 A/B 对比</small>
                 </label>
               </div>
             </fieldset>
 
             <fieldset id="wrap-qwen35-variant" class="qwen4-variant-group" hidden>
-              <legend>选择 Agent 专精配置版本（直接对比质量与预计速度）</legend>
+              <legend>选择终端编码与 Agent 工具调用版本（支持 Codex / OpenCode 写文件）</legend>
               <div class="qwen4-variant-options">
-                <label class="variant-radio-chip" for="qwen35-var-inkling2-mini">
-                  <input id="qwen35-var-inkling2-mini" type="radio" name="qwen35-variant" value="inkling2_mini">
+                <label class="variant-radio-chip" for="qwen35-var-lfm25">
+                  <input id="qwen35-var-lfm25" type="radio" name="qwen35-variant" value="lfm25_24b">
                   <span class="variant-radio-copy">
-                    <strong>🏆 Inkling-2-Mini（3-bit 高精度 + 极速草稿 · 推荐）</strong>
-                    <small>预计质量 ★★★★★（终端编码 79.2% · 工具调用 82.7%） · 预计速度 51–64 tok/s</small>
+                    <strong>🔧 LFM2.5-24B-A2B（32K 高速调工具 · 纯文本）</strong>
+                    <small>预计质量 ★★★★☆（Prefill 830–955 t/s · 32K 调工具） · 实测 66–70 tok/s</small>
                   </span>
                 </label>
                 <label class="variant-radio-chip" for="qwen35-var-qwen36-official">
                   <input id="qwen35-var-qwen36-official" type="radio" name="qwen35-variant" value="qwen36_official" checked>
                   <span class="variant-radio-copy">
-                    <strong>🚀 Qwen3.6 官方原版（Agent 新主力）</strong>
+                    <strong>🚀 Qwen3.6 官方原版（默认 · Agent 新主力）</strong>
                     <small>预计质量 ★★★★★（终端编码 +11% · 工具调用最强） · 预计速度 50–65 tok/s</small>
                   </span>
                 </label>
@@ -331,6 +323,13 @@
                   <span class="variant-radio-copy">
                     <strong>🔓 Qwen3.6 无审查版（原生加速）</strong>
                     <small>预计质量 ★★★★☆（低拒答 · 支持看图） · 预计速度 50–65 tok/s</small>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="qwen35-var-inkling2-mini">
+                  <input id="qwen35-var-inkling2-mini" type="radio" name="qwen35-variant" value="inkling2_mini">
+                  <span class="variant-radio-copy">
+                    <strong>🏆 Inkling-2-Mini（3-bit 高智力 + DSpark）</strong>
+                    <small>预计质量 ★★★★★（SWE 79.2% · 工具 82.7%） · 实测 32–35 tok/s（DSpark 62%）</small>
                   </span>
                 </label>
                 <label class="variant-radio-chip" for="qwen35-var-official">
@@ -353,6 +352,20 @@
                     <strong>🧪 Qwen3.5 HauhauCS 零拒答（实验）</strong>
                     <small>预计质量 ★★★★☆（零拒答 0/465） · 预计速度 40–55 tok/s</small>
                   </span>
+                </label>
+                <label class="variant-radio-chip" for="qwen35-var-gpt-oss">
+                  <input id="qwen35-var-gpt-oss" type="radio" name="qwen35-variant" value="gpt_oss_20b">
+                  <span class="variant-radio-copy">
+                    <strong>🧠 GPT-OSS-20B（32K 4-bit 逻辑推理 · 实验）</strong>
+                    <small>预计质量 ★★★★☆（原生 4-bit 纯文本逻辑强） · 预计速度 40–55 tok/s</small>
+                  </span>
+                </label>
+              </div>
+              <div id="wrap-gpt-oss-eagle3" class="strata-sub-row" hidden>
+                <label class="simple-toggle-chip" for="toggle-gpt-oss-eagle3">
+                  <input id="toggle-gpt-oss-eagle3" type="checkbox">
+                  <span>⚡ 启用 EAGLE-3 草稿加速（A/B 测速实验，默认关）</span>
+                  <small class="muted-text">T4 上建议先跑默认纯 MXFP4 基线，再勾选做同提示词 A/B 对比</small>
                 </label>
               </div>
             </fieldset>
