@@ -136,6 +136,7 @@ def create_studio_router(
         "gateway_api_key",
         "preferred_mode",
         "active_scenario",
+        "default_gemma_variant",
         "default_qwen4_variant",
         "default_qwen35_variant",
         "default_long_doc_variant",
@@ -262,9 +263,10 @@ def create_studio_router(
                 "gateway_api_key": str(cfg.get("gateway_api_key") or ""),
                 "preferred_mode": str(cfg.get("preferred_mode") or "free"),
                 "active_scenario": str(cfg.get("active_scenario") or DEFAULT_SCENARIO_ID),
+                "default_gemma_variant": str(cfg.get("default_gemma_variant") or "gemma4_26b"),
                 "default_qwen4_variant": str(cfg.get("default_qwen4_variant") or "sc117"),
-                "default_qwen35_variant": str(cfg.get("default_qwen35_variant") or "official"),
-                "default_long_doc_variant": str(cfg.get("default_long_doc_variant") or "gemma4_12b"),
+                "default_qwen35_variant": str(cfg.get("default_qwen35_variant") or "qwen36_official"),
+                "default_long_doc_variant": str(cfg.get("default_long_doc_variant") or "ling_mini_20"),
                 "default_strata_pack_tier": str(cfg.get("default_strata_pack_tier") or "auto"),
                 "default_model_repo": str(cfg.get("default_model_repo") or DEFAULT_MODEL_REPO),
                 "default_quant_free": str(cfg.get("default_quant_free") or "UD-IQ2_XXS"),
@@ -475,12 +477,14 @@ def create_studio_router(
                     updates["default_enable_vision_free"] = bool(st.get("enable_vision", False))
                 if st.get("scenario_id") or p.get("scenario_id"):
                     updates["active_scenario"] = str(st.get("scenario_id") or p.get("scenario_id") or "")
+                if st.get("gemma_variant") or p.get("gemma_variant"):
+                    updates["default_gemma_variant"] = str(st.get("gemma_variant") or p.get("gemma_variant") or "gemma4_26b")
                 if st.get("qwen4_variant") or p.get("qwen4_variant"):
                     updates["default_qwen4_variant"] = str(st.get("qwen4_variant") or p.get("qwen4_variant") or "sc117")
                 if st.get("qwen35_variant") or p.get("qwen35_variant"):
-                    updates["default_qwen35_variant"] = str(st.get("qwen35_variant") or p.get("qwen35_variant") or "official")
+                    updates["default_qwen35_variant"] = str(st.get("qwen35_variant") or p.get("qwen35_variant") or "qwen36_official")
                 if st.get("long_doc_variant") or p.get("long_doc_variant"):
-                    updates["default_long_doc_variant"] = str(st.get("long_doc_variant") or p.get("long_doc_variant") or "gemma4_12b")
+                    updates["default_long_doc_variant"] = str(st.get("long_doc_variant") or p.get("long_doc_variant") or "ling_mini_20")
                 if st.get("strata_pack_tier") or p.get("strata_pack_tier"):
                     updates["default_strata_pack_tier"] = str(st.get("strata_pack_tier") or p.get("strata_pack_tier") or "auto")
                 _persist_local_cfg(updates)

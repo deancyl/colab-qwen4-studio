@@ -3343,7 +3343,14 @@
       radio.addEventListener("change", () => {
         if (!radio.checked) return;
         setSelectedGemmaVariant(radio.value);
+        const chosenGemmaVar = getSelectedGemmaVariant();
+        state.config.default_gemma_variant = chosenGemmaVar;
         applyScenarioCard("code_vision_pro", { silent: true, preserveSwitches: true });
+        apiJson("/api/studio/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ default_gemma_variant: chosenGemmaVar }),
+        }).catch(() => {});
       });
     }
     for (const radio of $$('input[name="qwen4-variant"]')) {
@@ -3757,7 +3764,11 @@
     if ($("#qwen4-strata-pack-tier")) {
       $("#qwen4-strata-pack-tier").value = ["auto", "v2", "v3"].includes(state.strataPackTier) ? state.strataPackTier : "auto";
     }
-    const inferredGemmaVar = savedRepoLow.includes("gemma-4-12b") ? "gemma4_12b" : "gemma4_26b";
+    const inferredGemmaVar = savedRepoLow.includes("gemma-4-12b")
+      ? "gemma4_12b"
+      : (savedRepoLow.includes("gemma-4-26b")
+        ? "gemma4_26b"
+        : (state.config.default_gemma_variant || "gemma4_26b"));
     setSelectedGemmaVariant(inferredGemmaVar);
     const inferredQ35Var = savedRepoLow.includes("lfm2")
       ? "lfm25_24b"

@@ -500,6 +500,7 @@ class RuntimeManager:
         )
         builtin_mtp = bool(payload.get("builtin_mtp", default_builtin_mtp))
         scenario_id = str(payload.get("scenario_id") or "").strip().lower()
+        gemma_variant = str(payload.get("gemma_variant") or "").strip().lower()
         qwen35_variant = str(payload.get("qwen35_variant") or "").strip().lower()
         long_doc_variant = str(payload.get("long_doc_variant") or "").strip().lower()
         enable_eagle3 = bool(payload.get("enable_eagle3", False))
@@ -731,6 +732,7 @@ class RuntimeManager:
             "is_qwen4": is_qwen4,
             "builtin_mtp": builtin_mtp,
             "scenario_id": scenario_id,
+            "gemma_variant": gemma_variant,
             "qwen4_variant": qwen4_variant,
             "qwen35_variant": qwen35_variant,
             "long_doc_variant": long_doc_variant,
@@ -900,6 +902,7 @@ class RuntimeManager:
                 "enable_pro_ssh_tunnel": plan["enable_pro_ssh_tunnel"],
                 "model_family": plan["model_family"],
                 "scenario_id": plan["scenario_id"],
+                "gemma_variant": plan.get("gemma_variant") or "",
                 "qwen4_variant": plan.get("qwen4_variant") or "",
                 "qwen35_variant": plan.get("qwen35_variant") or "",
                 "llama_tag": plan["llama_tag"],
@@ -1546,7 +1549,15 @@ class RuntimeManager:
                                         "llama_tag": str(st.get("llama_tag") or plan.get("llama_tag") or DEFAULT_LLAMA_TAG),
                                         "ctx_size": int(st.get("ctx_size") or plan.get("ctx_size") or 8192),
                                         "mtp_enabled": bool(st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0)),
-                                        "mtp_mode": str(st.get("mtp_mode") or (("external" if plan.get("mtp_model_file") else "builtin") if st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0) else "off")),
+                                        "spec_type": str(st.get("spec_type") or plan.get("spec_type") or "draft-mtp"),
+                                        "mtp_mode": str(
+                                            st.get("mtp_mode")
+                                            or (
+                                                "ngram-simple"
+                                                if (plan.get("spec_type") == "ngram-simple" and st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0))
+                                                else (("external" if plan.get("mtp_model_file") else "builtin") if st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0) else "off")
+                                            )
+                                        ),
                                         "mtp_draft_max": int(st.get("mtp_draft_max") if st.get("mtp_draft_max") is not None else plan.get("mtp_draft_max", 0)),
                                         "mtp_model_file": str(st.get("mtp_model_file") if st.get("mtp_model_file") is not None else plan.get("mtp_model_file", "")),
                                         "lora_file": str(st.get("lora_file") if st.get("lora_file") is not None else plan.get("lora_file", "")),

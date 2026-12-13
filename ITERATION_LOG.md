@@ -1,5 +1,16 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.3 (2026-12-13) — 终端代理工具调用流式清洗、三态配置持久化与 `ngram-simple` 遥测加固
+- **Codex `/v1/responses` 网关 `exec_command` 脏参数清洗与流式缓冲**（`src/core/coding_gateway_adapter.py`）：
+  - `_sanitize_tool_call_args()` 新增剥离 `exec_command` 上非字符串类型的 `shell` 字段（例如 LFM2.5 等小激活模型高频误传的 `{"shell": true}`，避免触发 Codex 严格 Schema 校验报错 `invalid type: boolean true, expected a string`）；
+  - `stream_chat_to_responses_sse()` 针对 `exec_command` 启用 `args_parts` 缓冲（`rec["buffer_args"]`），在流式收束时经清洗后统一发出 `response.function_call_arguments.delta` 与 `done`，彻底杜绝脏参数在增量事件中提前泄漏。
+- **三态配置一致性与默认档位对齐**（`src/main.py` / `src/routers/studio_router.py` / `src/core/runtime_manager.py` / `src/static/app.js`）：
+  - 对齐后端默认兜底值：`default_gemma_variant = "gemma4_26b"`、`default_qwen35_variant = "qwen36_official"`、`default_long_doc_variant = "ling_mini_20"`；
+  - 补齐 `gemma_variant` / `default_gemma_variant` 完整校验、点击与部署时持久化落盘以及启动还原，确保卡 1（Gemma 4 26B / 12B）重启后配置不漂移。
+- **Benchmark 与就绪态 `spec_type` 完整透传**（`src/core/runtime_manager.py` / `src/core/benchmark_runner.py`）：
+  - `ready` 运行态与持久化测速快照同步写入 `spec_type`（并在 `mtp_mode` 中保底回退 `ngram-simple`），避免前端重连或刷新历史测速表时丢失 `ngram64` 标记。
+- **TDD 验证**：新增 `AuditFixesV023Tests`（3/3 PASS），全量回归 **193/193 PASS**，`compileall` 与 `node --check` 零告警。
+
 ## v0.2.2 (2026-12-12) — 4 卡按用途重归类、Free T4 实测数据校准与 `ngram-simple` 激活修复
 - **修复零显存 `ngram-simple` 未激活 Bug 与遥测展示**（`remote_qwen4_worker.py` / `runtime_manager.py` / `app.js`）：
   - 在 `remote_qwen4_worker.py` 抽取 `_should_enable_speculative()` 并将 `spec_type == "ngram-simple"` 纳入启用条件，修复此前 `Ling-mini-2.0` / `ERNIE-4.5-21B-A3B` 启动时跳过 `--spec-type ngram-simple` 导致按标准解码运行的问题；

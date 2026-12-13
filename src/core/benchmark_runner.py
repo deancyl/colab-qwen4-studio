@@ -219,6 +219,7 @@ def run_runtime_benchmark(
         "sampling_profile": str(post_status.get("sampling_profile") or ""),
         "enable_vision": bool(post_status.get("enable_vision", False)),
         "mtp_enabled": bool(post_status.get("mtp_enabled", False)),
+        "spec_type": str(post_status.get("spec_type") or ""),
         "mtp_mode": str(post_status.get("mtp_mode") or ""),
         "mtp_draft_max": int(post_status.get("mtp_draft_max") or 0),
         "mtp_model_file": str(post_status.get("mtp_model_file") or ""),

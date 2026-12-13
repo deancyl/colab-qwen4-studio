@@ -563,10 +563,15 @@ def _coerce_qwen4_param_value(raw_val: str) -> Any:
 
 
 def _sanitize_tool_call_args(name: str, parsed: Any, args_json: str) -> Tuple[Any, str]:
-    """Fix recurring open-weight tool argument hallucinations (e.g., Codex exec_command justification)."""
+    """Fix recurring open-weight tool argument hallucinations (e.g., Codex exec_command justification / bool shell)."""
     if str(name or "").strip() == "exec_command" and isinstance(parsed, dict):
+        drop_keys = set()
         if "justification" in parsed and str(parsed.get("sandbox_permissions") or "").strip() != "require_escalated":
-            cleaned = {k: v for k, v in parsed.items() if k != "justification"}
+            drop_keys.add("justification")
+        if "shell" in parsed and not isinstance(parsed.get("shell"), str):
+            drop_keys.add("shell")
+        if drop_keys:
+            cleaned = {k: v for k, v in parsed.items() if k not in drop_keys}
             return cleaned, json.dumps(cleaned, ensure_ascii=False)
     return parsed, args_json
 
@@ -1469,6 +1474,7 @@ def stream_chat_to_responses_sse(
         rec["added"] = True
         is_custom = rec["name"] in custom_set
         rec["is_custom"] = is_custom
+        rec["buffer_args"] = (not is_custom) and (str(rec["name"] or "").strip() == "exec_command")
         if is_custom:
             yield _emit("response.output_item.added", {
                 "output_index": rec["output_index"],
@@ -1493,12 +1499,13 @@ def stream_chat_to_responses_sse(
                     "arguments": "",
                 },
             })
-            for pending_arg in rec["pending_arg_deltas"]:
-                yield _emit("response.function_call_arguments.delta", {
-                    "item_id": rec["item_id"],
-                    "output_index": rec["output_index"],
-                    "delta": pending_arg,
-                })
+            if not rec["buffer_args"]:
+                for pending_arg in rec["pending_arg_deltas"]:
+                    yield _emit("response.function_call_arguments.delta", {
+                        "item_id": rec["item_id"],
+                        "output_index": rec["output_index"],
+                        "delta": pending_arg,
+                    })
             rec["pending_arg_deltas"].clear()
 
     for chunk in chunks:
@@ -1621,7 +1628,7 @@ def stream_chat_to_responses_sse(
                 if isinstance(arg_delta, str) and arg_delta:
                     rec["args_parts"].append(arg_delta)
                     if rec["added"]:
-                        if not rec["is_custom"]:
+                        if (not rec["is_custom"]) and (not rec.get("buffer_args")):
                             yield _emit("response.function_call_arguments.delta", {
                                 "item_id": rec["item_id"],
                                 "output_index": rec["output_index"],
@@ -1668,6 +1675,12 @@ def stream_chat_to_responses_sse(
         else:
             p_args, final_args = repair_json_args(raw_args)
             _, final_args = _sanitize_tool_call_args(rec["name"], p_args, final_args)
+            if rec.get("buffer_args") and final_args:
+                yield _emit("response.function_call_arguments.delta", {
+                    "item_id": rec["item_id"],
+                    "output_index": rec["output_index"],
+                    "delta": final_args,
+                })
             yield _emit("response.function_call_arguments.done", {
                 "item_id": rec["item_id"],
                 "output_index": rec["output_index"],

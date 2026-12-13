@@ -9030,5 +9030,100 @@ class UltraFast100TpsV021Tests(unittest.TestCase):
         self.assertNotIn("原生中文与工具调用稳", html_txt)
 
 
+class AuditFixesV023Tests(unittest.TestCase):
+    """Red-first TDD tests for ponytail-audit fixes #1-#5."""
+
+    def test_01_exec_command_sanitizes_bool_shell_and_buffers_responses_stream(self):
+        from core.coding_gateway_adapter import _sanitize_tool_call_args, stream_chat_to_responses_sse
+
+        # #1: strip non-string `shell` (e.g. shell: true) while preserving valid string shell
+        cleaned, cleaned_json = _sanitize_tool_call_args(
+            "exec_command",
+            {"cmd": "ls", "shell": True, "justification": "unrequested"},
+            '{"cmd": "ls", "shell": true, "justification": "unrequested"}',
+        )
+        self.assertNotIn("shell", cleaned)
+        self.assertNotIn("justification", cleaned)
+        self.assertEqual(json.loads(cleaned_json), {"cmd": "ls"})
+
+        kept, _ = _sanitize_tool_call_args(
+            "exec_command",
+            {"cmd": "ls", "shell": "powershell"},
+            '{"cmd": "ls", "shell": "powershell"}',
+        )
+        self.assertEqual(kept.get("shell"), "powershell")
+
+        # #4: streaming /v1/responses must NOT leak dirty shell:true in function_call_arguments.delta
+        chunks = [
+            {
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "exec_command", "arguments": '{"cmd": "pwd", '},
+                        }]
+                    }
+                }]
+            },
+            {
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "function": {"arguments": '"shell": true}'},
+                        }]
+                    }
+                }]
+            },
+        ]
+        events = list(stream_chat_to_responses_sse(iter(chunks), req_model="lfm2.5-24b-a2b"))
+        joined = "\n".join(events)
+        self.assertNotIn('"shell": true', joined)
+        self.assertNotIn('"shell":true', joined)
+        self.assertIn("response.function_call_arguments.delta", joined)
+        self.assertIn("response.function_call_arguments.done", joined)
+
+    def test_02_defaults_alignment_and_gemma_variant_persistence(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            app = create_app(
+                config_override={"drive_enabled": False},
+                adapter_override=FakeAdapter(),
+                upstream_override=FakeUpstream(),
+                data_dir_override=tmp,
+                config_file=tmp / "missing_cfg.json",
+            )
+            client = TestClient(app)
+            cfg = client.get("/api/studio/config").json()["config"]
+            self.assertEqual(cfg.get("default_qwen35_variant"), "qwen36_official")
+            self.assertEqual(cfg.get("default_long_doc_variant"), "ling_mini_20")
+            self.assertEqual(cfg.get("default_gemma_variant"), "gemma4_26b")
+
+            r = client.post("/api/studio/config", json={"default_gemma_variant": "gemma4_12b"})
+            self.assertEqual(r.status_code, 200)
+            cfg2 = client.get("/api/studio/config").json()["config"]
+            self.assertEqual(cfg2.get("default_gemma_variant"), "gemma4_12b")
+
+            mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=tmp, cfg={})
+            plan = mgr.validate_deploy_request({
+                "mode": "free",
+                "accounts": ["acc-free-1"],
+                "scenario_id": "code_vision_pro",
+                "gemma_variant": "gemma4_12b",
+                "model_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
+                "quant": "UD-Q4_K_XL",
+                "ctx_size": 32768,
+            })
+            self.assertEqual(plan.get("gemma_variant"), "gemma4_12b")
+
+    def test_03_benchmark_snapshot_and_ready_fallback_preserve_spec_type(self):
+        bench_src = (TOOL_ROOT / "src" / "core" / "benchmark_runner.py").read_text(encoding="utf-8")
+        rt_src = (TOOL_ROOT / "src" / "core" / "runtime_manager.py").read_text(encoding="utf-8")
+        self.assertIn('"spec_type": str(post_status.get("spec_type")', bench_src)
+        self.assertIn('"spec_type": str(st.get("spec_type") or plan.get("spec_type")', rt_src)
+
+
 if __name__ == "__main__":
     unittest.main()
