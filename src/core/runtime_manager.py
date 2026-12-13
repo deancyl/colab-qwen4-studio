@@ -504,16 +504,19 @@ class RuntimeManager:
         qwen35_variant = str(payload.get("qwen35_variant") or "").strip().lower()
         long_doc_variant = str(payload.get("long_doc_variant") or "").strip().lower()
         enable_eagle3 = bool(payload.get("enable_eagle3", False))
+        enable_dflash = bool(payload.get("enable_dflash", False))
         raw_spec_type = str(payload.get("spec_type") or "").strip().lower()
         raw_mtp_file_hint = str(payload.get("mtp_model_file") or "").strip().lower()
-        if raw_spec_type in {"draft-mtp", "draft-eagle3", "draft-dspark", "ngram-simple"}:
+        if raw_spec_type in {"draft-mtp", "draft-eagle3", "draft-dspark", "draft-dflash", "ngram-simple", "ngram-mod"}:
             spec_type = raw_spec_type
+        elif enable_dflash or "dflash" in raw_mtp_file_hint:
+            spec_type = "draft-dflash"
         elif enable_eagle3:
             spec_type = "draft-eagle3"
         elif "dspark" in raw_mtp_file_hint or (preset and str(preset.get("default_spec_type") or "").strip().lower() == "draft-dspark"):
             spec_type = "draft-dspark"
-        elif preset and str(preset.get("default_spec_type") or "").strip().lower() == "ngram-simple":
-            spec_type = "ngram-simple"
+        elif preset and str(preset.get("default_spec_type") or "").strip().lower() in {"ngram-simple", "ngram-mod"}:
+            spec_type = str(preset.get("default_spec_type") or "").strip().lower()
         else:
             spec_type = "draft-mtp"
 
@@ -555,8 +558,8 @@ class RuntimeManager:
         if not quant or len(quant) > 120 or any(ch in quant for ch in ("\n", "\r", "..", ";", "|", "&")):
             raise ValueError(f"不支持的量化档位: {quant}")
         q_low = quant.lower()
-        if q_low in {"mtp", "dspark"} or q_low.startswith(("mtp/", "mtp-", "dspark/", "dspark-", "eagle3-")):
-            raise ValueError("MTP/DSpark/EAGLE-3 为独立投机预测草稿头，不能直接作为主模型权重部署，请选择正式量化档位（如 UD-IQ2_XXS / UD-Q3_K_XL）")
+        if q_low in {"mtp", "dspark", "dflash"} or q_low.startswith(("mtp/", "mtp-", "dspark/", "dspark-", "dflash/", "dflash-", "eagle3-")) or "-dflash-" in q_low:
+            raise ValueError("MTP/DSpark/DFlash/EAGLE-3 为独立投机预测草稿头，不能直接作为主模型权重部署，请选择正式量化档位（如 UD-IQ2_XXS / UD-Q3_K_XL）")
         ctx_size = max(2048, min(ctx_size, 131072))
 
         kv_cache_type = str(payload.get("kv_cache_type") or default_kv).strip().lower()
@@ -576,7 +579,7 @@ class RuntimeManager:
             default_mtp = 4
         else:
             default_mtp = 0
-        mtp_max_cap = 64 if spec_type == "ngram-simple" else (7 if spec_type == "draft-dspark" else 4)
+        mtp_max_cap = 64 if spec_type in {"ngram-simple", "ngram-mod"} else (8 if spec_type in {"draft-dspark", "draft-dflash"} else 4)
         mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp), mtp_max_cap))
 
         raw_mtp_file = payload.get("mtp_model_file")
@@ -601,6 +604,9 @@ class RuntimeManager:
         if mtp_model_file and ("dspark" in mtp_model_file.lower()):
             spec_type = "draft-dspark"
             mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp), 7))
+        elif mtp_model_file and ("dflash" in mtp_model_file.lower()):
+            spec_type = "draft-dflash"
+            mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp or 7), 8))
         mtp_model_repo = ""
         if mtp_model_file:
             if ".." in mtp_model_file or mtp_model_file.startswith("/") or not _MTP_FILE_RE.fullmatch(mtp_model_file):
@@ -914,7 +920,7 @@ class RuntimeManager:
                         and (
                             plan.get("builtin_mtp", plan["is_qwen4"])
                             or bool(plan["mtp_model_file"])
-                            or plan.get("spec_type") == "ngram-simple"
+                            or plan.get("spec_type") in {"ngram-simple", "ngram-mod"}
                         )
                     )
                 ),
@@ -922,8 +928,8 @@ class RuntimeManager:
                     ("dflash2" if plan.get("strata_drafting") == "dflash2" else ("builtin" if plan.get("strata_drafting") == "mtp" else "off"))
                     if plan["engine"] == "strata"
                     else (
-                        "ngram-simple"
-                        if (plan["mtp_draft_max"] > 0 and plan.get("spec_type") == "ngram-simple")
+                        plan.get("spec_type")
+                        if (plan["mtp_draft_max"] > 0 and plan.get("spec_type") in {"ngram-simple", "ngram-mod"})
                         else (
                             ("external" if plan["mtp_model_file"] else "builtin")
                             if (plan["mtp_draft_max"] > 0 and (plan.get("builtin_mtp", plan["is_qwen4"]) or bool(plan["mtp_model_file"])))
@@ -1553,8 +1559,8 @@ class RuntimeManager:
                                         "mtp_mode": str(
                                             st.get("mtp_mode")
                                             or (
-                                                "ngram-simple"
-                                                if (plan.get("spec_type") == "ngram-simple" and st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0))
+                                                plan.get("spec_type")
+                                                if (plan.get("spec_type") in {"ngram-simple", "ngram-mod"} and st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0))
                                                 else (("external" if plan.get("mtp_model_file") else "builtin") if st.get("mtp_enabled", plan.get("mtp_draft_max", 0) > 0) else "off")
                                             )
                                         ),

@@ -735,6 +735,44 @@ dialog::backdrop {
 }
 .variant-radio-copy strong { font-size: 12px; line-height: 1.3; }
 .variant-radio-copy small { font-size: 11px; color: var(--muted); line-height: 1.32; }
+.variant-cap-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+.cap-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.cap-tag.cap-ok {
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.10);
+  color: #047857;
+}
+.cap-tag.cap-info {
+  border-color: rgba(79, 70, 229, 0.28);
+  background: rgba(79, 70, 229, 0.08);
+  color: var(--accent);
+}
+.cap-tag.cap-warn {
+  border-color: rgba(217, 119, 6, 0.35);
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+}
+@media (prefers-color-scheme: dark) {
+  .cap-tag.cap-ok { color: #6ee7b7; }
+  .cap-tag.cap-warn { color: #fcd34d; }
+}
 @media (max-width: 960px) {
   .qwen4-variant-options { grid-template-columns: 1fr; }
 }

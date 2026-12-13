@@ -8535,7 +8535,8 @@ class Inkling2AndLfm25V020Tests(unittest.TestCase):
         self.assertEqual(lfm_free["ctx_size"], 32768)
         self.assertEqual(lfm_free["kv_cache_type"], "q8_0")
         self.assertFalse(lfm_free["enable_vision"])
-        self.assertEqual(lfm_free["mtp_draft_max"], 0)
+        self.assertEqual(lfm_free["spec_type"], "ngram-mod")
+        self.assertEqual(lfm_free["mtp_draft_max"], 64)
         self.assertEqual(lfm_free["mtp_model_file"], "")
 
         lfm_pro = resolve_scenario_deploy_config("long_code_doc", mode="pro", long_doc_variant="lfm25_24b")
@@ -8849,14 +8850,14 @@ class UltraFast100TpsV021Tests(unittest.TestCase):
         self.assertEqual(ernie_free["ctx_size"], 16384)
         self.assertEqual(ernie_free["kv_cache_type"], "q8_0")
         self.assertFalse(ernie_free["enable_vision"])
-        self.assertEqual(ernie_free["spec_type"], "ngram-simple")
+        self.assertEqual(ernie_free["spec_type"], "ngram-mod")
         self.assertEqual(ernie_free["mtp_draft_max"], 64)
         self.assertEqual(ernie_free["mtp_model_file"], "")
 
         ernie_pro = resolve_scenario_deploy_config("long_code_doc", mode="pro", long_doc_variant="ernie45_21b")
         self.assertEqual(ernie_pro["quant"], "UD-Q4_K_XL")
         self.assertEqual(ernie_pro["ctx_size"], 32768)
-        self.assertEqual(ernie_pro["spec_type"], "ngram-simple")
+        self.assertEqual(ernie_pro["spec_type"], "ngram-mod")
 
         ling_free = resolve_scenario_deploy_config("long_code_doc", mode="free", long_doc_variant="ling_mini_20")
         self.assertEqual(ling_free["model_repo"], "inclusionAI/Ling-mini-2.0-GGUF")
@@ -8865,7 +8866,7 @@ class UltraFast100TpsV021Tests(unittest.TestCase):
         self.assertEqual(ling_free["ctx_size"], 16384)
         self.assertEqual(ling_free["kv_cache_type"], "q8_0")
         self.assertFalse(ling_free["enable_vision"])
-        self.assertEqual(ling_free["spec_type"], "ngram-simple")
+        self.assertEqual(ling_free["spec_type"], "ngram-mod")
         self.assertEqual(ling_free["mtp_draft_max"], 64)
         self.assertEqual(ling_free["mtp_model_file"], "")
 
@@ -8990,14 +8991,14 @@ class UltraFast100TpsV021Tests(unittest.TestCase):
             )
         )
 
-        # RuntimeManager initial state for ngram-simple must mark mtp_enabled=True & mtp_mode="ngram-simple"
+        # RuntimeManager initial state for ngram-simple/ngram-mod must mark mtp_enabled=True
         rt_src = (TOOL_ROOT / "src" / "core" / "runtime_manager.py").read_text(encoding="utf-8")
-        self.assertIn('plan.get("spec_type") == "ngram-simple"', rt_src)
+        self.assertIn('plan.get("spec_type") in {"ngram-simple", "ngram-mod"}', rt_src)
 
-        # Frontend telemetry & benchmark summary must display ngram-simple distinctly
+        # Frontend telemetry & benchmark summary must display ngram-simple/ngram-mod distinctly
         js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
-        self.assertIn('rt.mtp_mode === "ngram-simple"', js_txt)
-        self.assertIn('sn.mtp_mode === "ngram-simple"', js_txt)
+        self.assertIn('["ngram-simple", "ngram-mod"].includes(rt.mtp_mode)', js_txt)
+        self.assertIn('sn.mtp_mode === "ngram-mod"', js_txt)
 
     def test_05_four_card_reorg_and_empirical_speed_labels(self):
         from core.model_catalog import SCENARIO_PRESETS, resolve_scenario_deploy_config
@@ -9123,6 +9124,148 @@ class AuditFixesV023Tests(unittest.TestCase):
         rt_src = (TOOL_ROOT / "src" / "core" / "runtime_manager.py").read_text(encoding="utf-8")
         self.assertIn('"spec_type": str(post_status.get("spec_type")', bench_src)
         self.assertIn('"spec_type": str(st.get("spec_type") or plan.get("spec_type")', rt_src)
+
+
+class V024FastMultimodalAndSpeculativeTests(unittest.TestCase):
+    """Tests for v0.2.4 ngram-mod, draft-dflash, Gemma 4 E4B QAT, Qwen3.5-9B, and Qwen4 --ple fallback."""
+
+    def test_01_ngram_mod_and_dflash_cmd_assembly(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        src = build_remote_worker_script({"model_family": "lfm2", "spec_type": "ngram-mod", "mtp_draft_max": 64})
+        ast.parse(src)
+        ns: Dict[str, Any] = {}
+        exec(compile(src, "<remote_worker_v024>", "exec"), ns)
+        _assemble_llama_cmd = ns["_assemble_llama_cmd"]
+        _should_enable_speculative = ns["_should_enable_speculative"]
+
+        self.assertTrue(
+            _should_enable_speculative(
+                mtp_draft_max=64,
+                is_qwen4=False,
+                builtin_mtp=False,
+                external_mtp_path="",
+                spec_type="ngram-mod",
+            )
+        )
+        cmd_ng = _assemble_llama_cmd(
+            server_dir="/srv",
+            model_file="/m/lfm25.gguf",
+            model_alias="lfm2.5-24b-a2b",
+            is_qwen4=False,
+            model_family="lfm2",
+            builtin_mtp=False,
+            use_ctx=32768,
+            ubatch=1024,
+            kv_cache_type="q8_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=64,
+            spec_type="ngram-mod",
+            external_mtp_path="",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="",
+        )
+        self.assertIn("ngram-mod", cmd_ng)
+        self.assertIn("64", cmd_ng)
+        self.assertNotIn("--spec-draft-p-min", cmd_ng)
+        self.assertNotIn("-md", cmd_ng)
+
+        cmd_df = _assemble_llama_cmd(
+            server_dir="/srv",
+            model_file="/m/gemma12b.gguf",
+            model_alias="gemma4-12b-qat",
+            is_qwen4=False,
+            model_family="gemma4",
+            builtin_mtp=False,
+            use_ctx=32768,
+            ubatch=1024,
+            kv_cache_type="q8_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=7,
+            spec_type="draft-dflash",
+            external_mtp_path="/m/gemma-4-12B-it-DFlash-Q8_0.gguf",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=True,
+            mmproj_file="/m/mmproj-F16.gguf",
+            api_key="",
+        )
+        self.assertIn("draft-dflash", cmd_df)
+        self.assertIn("-md", cmd_df)
+        self.assertIn("/m/gemma-4-12B-it-DFlash-Q8_0.gguf", cmd_df)
+        self.assertNotIn("--spec-draft-p-min", cmd_df)
+
+    def test_02_gemma4_e4b_qwen35_9b_and_dflash_scenario_resolution(self):
+        from core.model_catalog import build_codex_model_catalog, resolve_scenario_deploy_config
+
+        e4b = resolve_scenario_deploy_config("code_vision_pro", mode="free", gemma_variant="gemma4_e4b")
+        self.assertEqual(e4b["model_alias"], "gemma4-e4b-qat")
+        self.assertEqual(e4b["ctx_size"], 32768)
+        self.assertTrue(e4b["enable_vision"])
+        self.assertEqual(e4b["mtp_model_file"], "MTP/mtp-gemma-4-E4B-it-Q8_0.gguf")
+
+        g12_df = resolve_scenario_deploy_config(
+            "code_vision_pro", mode="free", gemma_variant="gemma4_12b", enable_dflash=True
+        )
+        self.assertEqual(g12_df["spec_type"], "draft-dflash")
+        self.assertEqual(g12_df["mtp_draft_max"], 7)
+        self.assertIn("DFlash", g12_df["mtp_model_file"])
+
+        q9b = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="qwen35_9b", enable_vision=True)
+        self.assertEqual(q9b["model_alias"], "qwen3.5-9b")
+        self.assertEqual(q9b["spec_type"], "ngram-mod")
+        self.assertEqual(q9b["mtp_draft_max"], 64)
+        self.assertEqual(q9b["ctx_size"], 32768)
+        self.assertTrue(q9b["enable_vision"])
+
+        lfm = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="lfm25_24b")
+        self.assertEqual(lfm["spec_type"], "ngram-mod")
+        self.assertEqual(lfm["mtp_draft_max"], 64)
+
+        cat = build_codex_model_catalog()
+        slugs = {m["slug"] for m in cat["models"]}
+        self.assertIn("gemma4-e4b-qat", slugs)
+        self.assertIn("qwen3.5-9b", slugs)
+
+    def test_03_parse_siblings_filters_dflash_and_worker_has_ple_fallback(self):
+        from core.model_catalog import parse_gguf_siblings
+
+        parsed = parse_gguf_siblings(
+            "unsloth/Qwen4-35B-A3B-GGUF",
+            [
+                "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
+                "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+                "gemma-4-12B-it-DFlash-Q8_0.gguf",
+            ],
+        )
+        self.assertIn("MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", parsed["mtp_files"])
+        self.assertIn("gemma-4-12B-it-DFlash-Q8_0.gguf", parsed["mtp_files"])
+        q_ids = {q["id"] for q in parsed["quants"]}
+        self.assertNotIn("DFlash", q_ids)
+
+        worker_src = (TOOL_ROOT / "src" / "core" / "remote_qwen4_worker.py").read_text(encoding="utf-8")
+        self.assertIn("_shared_qwen4_engram", worker_src)
+        self.assertIn("engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", worker_src)
+
+    def test_04_ui_contains_new_models_dflash_toggle_and_capability_tags(self):
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="gemma-var-e4b"', html_txt)
+        self.assertIn('id="toggle-gemma-dflash"', html_txt)
+        self.assertIn('id="qwen35-var-qwen35-9b"', html_txt)
+        self.assertIn("variant-cap-tags", html_txt)
 
 
 if __name__ == "__main__":

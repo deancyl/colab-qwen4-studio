@@ -101,6 +101,10 @@ def _compute_auto_moe_cache_mib(
     return auto_mib, f"自动预算 {auto_mib} MiB（总显存 {vtot} MiB）"
 
 
+def _is_ngram_spec(spec_type):
+    return str(spec_type or "").strip().lower() in {"ngram-simple", "ngram-mod"}
+
+
 def _should_enable_speculative(
     *,
     mtp_draft_max,
@@ -112,7 +116,7 @@ def _should_enable_speculative(
     eff_spec = str(spec_type or "draft-mtp").strip().lower()
     return bool(
         int(mtp_draft_max or 0) > 0
-        and (is_qwen4 or builtin_mtp or bool(external_mtp_path) or eff_spec == "ngram-simple")
+        and (is_qwen4 or builtin_mtp or bool(external_mtp_path) or _is_ngram_spec(eff_spec))
     )
 
 
@@ -153,7 +157,7 @@ def _assemble_llama_cmd(
     eff_batch = max(128, min(int(batch_size or 2048), 4096))
     eff_ubatch = max(128, min(int(ubatch or 1024), eff_batch))
     eff_spec_type = str(spec_type or "draft-mtp").strip().lower()
-    if eff_spec_type not in {"draft-mtp", "draft-eagle3", "draft-dspark", "ngram-simple"}:
+    if eff_spec_type not in {"draft-mtp", "draft-eagle3", "draft-dspark", "draft-dflash", "ngram-simple", "ngram-mod"}:
         eff_spec_type = "draft-mtp"
     c = [
         f"{server_dir}/llama-server",
@@ -241,12 +245,12 @@ def _assemble_llama_cmd(
         c.append("--swa-full")
     if int(cache_reuse or 0) > 0 and (not has_vision_active) and ((not help_text) or ("--cache-reuse" in help_text)):
         c.extend(["--cache-reuse", str(int(cache_reuse))])
-    is_ngram = (eff_spec_type == "ngram-simple")
+    is_ngram = _is_ngram_spec(eff_spec_type)
     mtp_capable = bool(is_q4 or builtin_mtp or external_mtp_path or is_ngram)
     if use_mtp and mtp_capable and int(mtp_draft_max or 0) > 0 and ((not help_text) or ("--spec-type" in help_text)):
         c.extend(["--spec-type", eff_spec_type, "--spec-draft-n-max", str(int(mtp_draft_max))])
         if not is_ngram:
-            default_p_min = 0.0 if eff_spec_type == "draft-dspark" else 0.2
+            default_p_min = 0.0 if eff_spec_type in {"draft-dspark", "draft-dflash"} else 0.2
             raw_p_min = default_p_min if (spec_draft_p_min is None or str(spec_draft_p_min).strip() == "") else spec_draft_p_min
             try:
                 parsed_p_min = float(raw_p_min)
@@ -864,7 +868,7 @@ def _find_external_ple_file(repo_model_dir, model_file):
         in_ngram_dir = rel_dir in {"ngram", "engram"} or rel_dir.startswith("ngram/") or rel_dir.startswith("engram/")
         for fn in fnames:
             low = fn.lower()
-            if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith(("mtp-", "dspark-", "eagle3-")):
+            if (not (low.endswith(".gguf") or low.endswith(".gguf_file"))) or "mmproj" in low or "lora" in low or low.startswith(("mtp-", "dspark-", "dflash-", "eagle3-")) or "-dflash-" in low:
                 continue
             if in_ngram_dir or "ngram" in low or "engram" in low:
                 fp = os.path.join(root_d, fn)
@@ -890,11 +894,12 @@ def _resolve_gguf_shards(repo_model_dir, quant):
             or rel_dir.startswith(("mtp/", "dspark/", "ngram/", "engram/"))
             or "/mtp/" in f"/{rel_dir}/"
             or "/dspark/" in f"/{rel_dir}/"
+            or "/dflash/" in f"/{rel_dir}/"
         ):
             continue
         for fn in fnames:
             low = fn.lower()
-            if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith(("mtp-", "dspark-", "eagle3-")) or "ngram" in low or "engram" in low:
+            if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith(("mtp-", "dspark-", "dflash-", "eagle3-")) or "-dflash-" in low or "ngram" in low or "engram" in low:
                 continue
             all_ggufs.append(os.path.join(root_d, fn))
     all_ggufs.sort()
@@ -1967,9 +1972,9 @@ def main():
         enable_tunnel = bool(CFG.get("enable_tunnel", False))
         model_alias = str(CFG.get("model_alias") or "qwen4-35b-a3b")
         cfg_spec_type_early = str(CFG.get("spec_type") or "draft-mtp").strip().lower()
-        if cfg_spec_type_early not in {"draft-mtp", "draft-eagle3", "draft-dspark", "ngram-simple"}:
+        if cfg_spec_type_early not in {"draft-mtp", "draft-eagle3", "draft-dspark", "draft-dflash", "ngram-simple", "ngram-mod"}:
             cfg_spec_type_early = "draft-mtp"
-        mtp_max_cap = 64 if cfg_spec_type_early == "ngram-simple" else (7 if cfg_spec_type_early == "draft-dspark" else 4)
+        mtp_max_cap = 64 if _is_ngram_spec(cfg_spec_type_early) else (8 if cfg_spec_type_early in {"draft-dspark", "draft-dflash"} else 4)
         mtp_draft_max = max(0, min(int(CFG.get("mtp_draft_max", 3 if builtin_mtp else 0)), mtp_max_cap))
         mtp_model_repo = str(CFG.get("mtp_model_repo") or model_repo or "unsloth/Qwen4-35B-A3B-GGUF").strip()
         mtp_model_file = str(CFG.get("mtp_model_file") or "").strip().replace("\\", "/")
@@ -2227,11 +2232,12 @@ def main():
                 or rel_dir.startswith(("mtp/", "dspark/", "ngram/", "engram/"))
                 or "/mtp/" in f"/{rel_dir}/"
                 or "/dspark/" in f"/{rel_dir}/"
+                or "/dflash/" in f"/{rel_dir}/"
             ):
                 continue
             for fn in fnames:
                 low = fn.lower()
-                if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith(("mtp-", "dspark-", "eagle3-")) or "ngram" in low or "engram" in low:
+                if not low.endswith(".gguf") or "mmproj" in low or "lora" in low or low.startswith(("mtp-", "dspark-", "dflash-", "eagle3-")) or "-dflash-" in low or "ngram" in low or "engram" in low:
                     continue
                 all_ggufs.append(os.path.join(root_d, fn))
         all_ggufs.sort()
@@ -2294,6 +2300,34 @@ def main():
             help_text = ""
 
         ple_file = _find_external_ple_file(repo_model_dir, model_file) if is_qwen4 else ""
+        if is_qwen4 and (not ple_file) and model_file and ("-00001-of-" not in os.path.basename(model_file).lower()):
+            try:
+                m_sz = os.path.getsize(model_file)
+            except OSError:
+                m_sz = 0
+            # Single-file community Qwen4 GGUFs (e.g. Fable-5) omit the 20.5B engram table and require --ple
+            if 0 < m_sz < int(20 * 1024**3):
+                shared_ple_dir = f"{MODEL_DIR}/_shared_qwen4_engram"
+                os.makedirs(shared_ple_dir, exist_ok=True)
+                shared_ple_rel = "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+                shared_ple_path = os.path.join(shared_ple_dir, shared_ple_rel)
+                if not (os.path.exists(shared_ple_path) and os.path.getsize(shared_ple_path) > int(5 * 1024**3)):
+                    write_status(
+                        "downloading_model",
+                        "检测到单文件 Qwen4 权重，正在自动拉取共享 Engram 词表（IQ4_NL · 10.7 GiB，首次拉取后续复用）...",
+                        progress={"phase": "downloading_model", "phase_label": "拉取共享 Engram 词表", "percent": 60.0, "overall_percent": 58.0},
+                    )
+                    try:
+                        from huggingface_hub import hf_hub_download
+                        hf_hub_download(
+                            repo_id="unsloth/Qwen4-35B-A3B-GGUF",
+                            filename=shared_ple_rel,
+                            local_dir=shared_ple_dir,
+                        )
+                    except Exception:
+                        pass
+                if os.path.exists(shared_ple_path) and os.path.getsize(shared_ple_path) > int(5 * 1024**3):
+                    ple_file = shared_ple_path
         if ple_file and help_text and ("--ple" not in help_text):
             base1 = os.path.basename(model_file)
             idx_tag = base1.lower().find("-00001-of-")
@@ -2309,7 +2343,7 @@ def main():
         cfg_batch_size = max(128, min(int(CFG.get("batch_size") or 2048), 4096))
         cfg_ubatch = max(128, min(int(CFG.get("ubatch") or 1024), cfg_batch_size))
         cfg_spec_type = str(CFG.get("spec_type") or "draft-mtp").strip().lower()
-        if cfg_spec_type not in {"draft-mtp", "draft-eagle3", "draft-dspark", "ngram-simple"}:
+        if cfg_spec_type not in {"draft-mtp", "draft-eagle3", "draft-dspark", "draft-dflash", "ngram-simple", "ngram-mod"}:
             cfg_spec_type = "draft-mtp"
 
         def _build_llama_cmd(use_mtp: bool, ubatch: int = 1024, eff_ctx: int = 0, use_ext_mtp: bool = True, eff_moe_mib: int = 0, eff_np: int = 1, batch_size: int = 0):
@@ -2394,8 +2428,10 @@ def main():
                         if cur_hw.get("vram_total_mb")
                         else ""
                     )
-                    if use_mtp and cfg_spec_type == "ngram-simple":
-                        mtp_tag = f"ngram-simple n={mtp_draft_max}"
+                    if use_mtp and _is_ngram_spec(cfg_spec_type):
+                        mtp_tag = f"{cfg_spec_type} n={mtp_draft_max}"
+                    elif use_mtp and cfg_spec_type == "draft-dflash":
+                        mtp_tag = f"DFlash n={mtp_draft_max}"
                     else:
                         mtp_tag = f"MTP n={mtp_draft_max}" + ("(外挂)" if (use_mtp and use_ext_mtp and external_mtp_path) else "") if use_mtp else "标准解码"
                     moe_tag = f" · MoE缓存={eff_moe_mib}MiB" if eff_moe_mib > 0 else ""
@@ -2542,8 +2578,8 @@ def main():
 
         ctx_size = eff_ctx
         mtp_mode = (
-            "ngram-simple"
-            if (mtp_enabled and cfg_spec_type == "ngram-simple")
+            cfg_spec_type
+            if (mtp_enabled and _is_ngram_spec(cfg_spec_type))
             else ("external" if (mtp_enabled and use_ext_mtp) else ("builtin" if mtp_enabled else "off"))
         )
         cache_reuse_active = 0 if (enable_vision and mmproj_file) else (cache_reuse if ((not help_text) or ("--cache-reuse" in help_text)) else 0)

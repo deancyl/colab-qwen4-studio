@@ -49,6 +49,13 @@ DEFAULT_INKLING2_MINI_DSPARK_FILE = "dspark-Inkling-2-Mini-Q8_0.gguf"
 DEFAULT_LFM25_24B_REPO = "unsloth/LFM2.5-24B-A2B-GGUF"
 DEFAULT_ERNIE45_21B_REPO = "unsloth/ERNIE-4.5-21B-A3B-PT-GGUF"
 DEFAULT_LING_MINI_20_REPO = "inclusionAI/Ling-mini-2.0-GGUF"
+DEFAULT_GEMMA4_E4B_QAT_REPO = "unsloth/gemma-4-E4B-it-qat-GGUF"
+DEFAULT_QWEN35_9B_REPO = "unsloth/Qwen3.5-9B-GGUF"
+DEFAULT_DFLASH_GEMMA4_12B_REPO = "williamliao/gemma-4-12B-it-DFlash-GGUF"
+DEFAULT_DFLASH_GEMMA4_12B_FILE = "gemma-4-12B-it-DFlash-Q8_0.gguf"
+DEFAULT_DFLASH_GEMMA4_26B_REPO = "Alittlehammmer/gemma-4-26B-A4B-it-DFlash-GGUF-llama.cpp"
+DEFAULT_DFLASH_GEMMA4_26B_FILE = "gemma-4-26B-A4B-it-DFlash-Q8_0.gguf"
+DEFAULT_DFLASH_QWEN4_FILE = "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf"
 DEFAULT_LONG_DOC_VARIANT = "gemma4_12b"
 DEFAULT_SCENARIO_ID = "code_vision_pro"
 
@@ -101,9 +108,11 @@ def is_compatible_external_mtp(model_repo: str, model_family: str, mtp_file: str
     if "gemma-4" in mf or "gemma4" in mf:
         if fam != "gemma4":
             return False
-        if "26b" in mf and "12b" in repo_low:
+        if "26b" in mf and ("12b" in repo_low or "e4b" in repo_low):
             return False
-        if "12b" in mf and "26b" in repo_low:
+        if "12b" in mf and ("26b" in repo_low or "e4b" in repo_low):
+            return False
+        if "e4b" in mf and ("26b" in repo_low or "12b" in repo_low):
             return False
         return True
     if "qwen4" in mf or "qwen-4" in mf:
@@ -139,6 +148,30 @@ EXTERNAL_MTP_PRESETS: List[Dict[str, str]] = [
         "repo": "unsloth/gemma-4-12B-it-qat-GGUF",
         "file": "MTP/mtp-gemma-4-12B-it-Q8_0.gguf",
         "label": "Gemma 4 12B 官方 MTP Q8_0（433 MiB · 实测 3.1x 提速）",
+    },
+    {
+        "id": "gemma4-e4b-mtp-q8",
+        "repo": DEFAULT_GEMMA4_E4B_QAT_REPO,
+        "file": "MTP/mtp-gemma-4-E4B-it-Q8_0.gguf",
+        "label": "Gemma 4 E4B 官方 MTP Q8_0（90 MiB · E4B 原生投机加速）",
+    },
+    {
+        "id": "gemma4-12b-dflash-q8",
+        "repo": DEFAULT_DFLASH_GEMMA4_12B_REPO,
+        "file": DEFAULT_DFLASH_GEMMA4_12B_FILE,
+        "label": "Gemma 4 12B DFlash 块扩散草稿 Q8_0（0.73 GiB · 并行块投机实验）",
+    },
+    {
+        "id": "gemma4-26b-dflash-q8",
+        "repo": DEFAULT_DFLASH_GEMMA4_26B_REPO,
+        "file": DEFAULT_DFLASH_GEMMA4_26B_FILE,
+        "label": "Gemma 4 26B-A4B DFlash 块扩散草稿 Q8_0（0.44 GiB · 并行块投机实验）",
+    },
+    {
+        "id": "qwen4-dflash-q8",
+        "repo": DEFAULT_MTP_REPO,
+        "file": DEFAULT_DFLASH_QWEN4_FILE,
+        "label": "Qwen4 官方 DFlash 块扩散草稿 Q8_0（0.40 GiB · 并行块投机实验）",
     },
     {
         "id": "unsloth-mtp-q4k",
@@ -630,15 +663,16 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
     },
     {
         "id": "unsloth-lfm25-24b-a2b",
-        "label": "LFM2.5-24B-A2B (2.45B 极小激活 MoE · 32K 极速工具调用代理)",
+        "label": "LFM2.5-24B-A2B (2.45B 极小激活 MoE · 32K 极速工具调用 + ngram-mod)",
         "repo_id": DEFAULT_LFM25_24B_REPO,
         "model_alias": "lfm2.5-24b-a2b",
         "family": "lfm2",
         "is_qwen4": False,
         "builtin_mtp": False,
+        "default_spec_type": "ngram-mod",
         "default_quant_free": "UD-Q3_K_XL",
         "default_quant_pro": "UD-Q4_K_XL",
-        "default_mtp_draft_max": 0,
+        "default_mtp_draft_max": 64,
         "quants": [
             {"id": "UD-Q3_K_XL", "label": "UD-Q3_K_XL (10.20 GiB · Free T4 32K 全显存极速首选)", "patterns": ["*UD-Q3_K_XL*.gguf"]},
             {"id": "UD-Q4_K_XL", "label": "UD-Q4_K_XL (13.86 GiB · Pro L4 / 贴边 4-bit)", "patterns": ["*UD-Q4_K_XL*.gguf"]},
@@ -656,39 +690,85 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "family": "ernie45",
         "is_qwen4": False,
         "builtin_mtp": False,
-        "default_spec_type": "ngram-simple",
+        "default_spec_type": "ngram-mod",
         "default_quant_free": "IQ4_XS",
         "default_quant_pro": "UD-Q4_K_XL",
         "default_mtp_draft_max": 64,
         "quants": [
-            {"id": "IQ4_XS", "label": "IQ4_XS (11.01 GiB · Free T4 16K 100+ tok/s 破百首选)", "patterns": ["*IQ4_XS*.gguf"]},
+            {"id": "IQ4_XS", "label": "IQ4_XS (11.01 GiB · Free T4 16K 65–90 tok/s 中文首选)", "patterns": ["*IQ4_XS*.gguf"]},
             {"id": "Q4_K_S", "label": "Q4_K_S (11.68 GiB · Free T4 均衡 4-bit)", "patterns": ["*Q4_K_S*.gguf"]},
             {"id": "UD-Q4_K_XL", "label": "UD-Q4_K_XL (12.51 GiB · Unsloth 动态高精度 4-bit)", "patterns": ["*UD-Q4_K_XL*.gguf"]},
         ],
         "mmproj_repo": "",
         "mmproj_file": "",
-        "notes": "百度原生中英双语 21B-A3B MoE（Apache 2.0，20Q/4KV GQA）；Free T4 全显存 4-bit 搭配零显存 N-gram 自投机可达 100–120 tok/s，中文与工具调用稳健。",
+        "notes": "百度原生中英双语 21B-A3B MoE（Apache 2.0，20Q/4KV GQA）；Free T4 全显存 4-bit 搭配零显存 N-gram 自投机预计 65–90 tok/s，原生中文写作与对话稳健（纯文本非 Agent 写文件）。",
     },
     {
         "id": "inclusionai-ling-mini-20",
-        "label": "⚡ Ling-mini-2.0（16B-A1.4B · Free T4 6-bit 极限破百 120–160+ tok/s）",
+        "label": "⚡ Ling-mini-2.0（16B-A1.4B · Free T4 6-bit 实测 125–135 tok/s）",
         "repo_id": DEFAULT_LING_MINI_20_REPO,
         "source_base_repo": "inclusionAI/Ling-mini-2.0",
         "model_alias": "ling-mini-2.0",
         "family": "ling_mini",
         "is_qwen4": False,
         "builtin_mtp": False,
-        "default_spec_type": "ngram-simple",
+        "default_spec_type": "ngram-mod",
         "default_quant_free": "Q6_K",
         "default_quant_pro": "Q6_K",
         "default_mtp_draft_max": 64,
         "quants": [
-            {"id": "Q6_K", "label": "Q6_K (12.45 GiB · Free T4 6-bit 准无损 120+ tok/s 首选)", "patterns": ["*Q6_K*.gguf"]},
-            {"id": "Q4_K_M", "label": "Q4_K_M (9.23 GiB · Free T4 32K 极限 150–180+ tok/s)", "patterns": ["*Q4_K_M*.gguf"]},
+            {"id": "Q6_K", "label": "Q6_K (12.45 GiB · Free T4 6-bit 实测 125–135 tok/s 首选)", "patterns": ["*Q6_K*.gguf"]},
+            {"id": "Q4_K_M", "label": "Q4_K_M (9.23 GiB · Free T4 32K 预计 140–160 tok/s)", "patterns": ["*Q4_K_M*.gguf"]},
         ],
         "mmproj_repo": "",
         "mmproj_file": "",
-        "notes": "蚂蚁 inclusionAI 16.3B-A1.4B 超低激活 MoE；单步激活权重极小，在 Free T4 上即便是 6-bit 准无损也能轻松突破 120–160+ tok/s。",
+        "notes": "蚂蚁 inclusionAI 16.3B-A1.4B 超低激活 MoE；单步激活权重极小，在 Free T4 上 6-bit 准无损实测 125–135 tok/s，适合极速纯对话与写作。",
+    },
+    {
+        "id": "unsloth-gemma4-e4b-qat",
+        "label": "⚡ Gemma 4 E4B QAT（极速看图 + Codex 工具 · 3.93 GiB · 32K + MTP）",
+        "repo_id": DEFAULT_GEMMA4_E4B_QAT_REPO,
+        "source_base_repo": "google/gemma-4-E4B-it",
+        "model_alias": "gemma4-e4b-qat",
+        "family": "gemma4",
+        "is_qwen4": False,
+        "builtin_mtp": False,
+        "default_spec_type": "draft-mtp",
+        "default_quant_free": "UD-Q4_K_XL",
+        "default_quant_pro": "UD-Q4_K_XL",
+        "default_mtp_draft_max": 4,
+        "default_mtp_repo": DEFAULT_GEMMA4_E4B_QAT_REPO,
+        "default_mtp_file_free": "MTP/mtp-gemma-4-E4B-it-Q8_0.gguf",
+        "default_mtp_file_pro": "MTP/mtp-gemma-4-E4B-it-Q8_0.gguf",
+        "quants": [
+            {"id": "UD-Q4_K_XL", "label": "UD-Q4_K_XL (3.93 GiB · QAT 4-bit + 0.92G 视觉 + 32K 极速首选)", "patterns": ["*UD-Q4_K_XL*.gguf"]},
+            {"id": "UD-Q2_K_XL", "label": "UD-Q2_K_XL (3.00 GiB · 超轻极限速度)", "patterns": ["*UD-Q2_K_XL*.gguf"]},
+        ],
+        "mmproj_repo": DEFAULT_GEMMA4_E4B_QAT_REPO,
+        "mmproj_file": "mmproj-F16.gguf",
+        "notes": "Google Gemma 4 边缘多模态旗舰（Effective 4B）；含视觉与官方 MTP 仅占 ~5 GiB 显存，Free T4 轻松开 32K 上下文并达到 80–120 tok/s，支持看图与 Codex 工具调用。",
+    },
+    {
+        "id": "unsloth-qwen35-9b",
+        "label": "⚡ Qwen3.5-9B（4-bit 高精度看图 + Codex 写文件 · 32K + ngram-mod）",
+        "repo_id": DEFAULT_QWEN35_9B_REPO,
+        "source_base_repo": "Qwen/Qwen3.5-9B",
+        "model_alias": "qwen3.5-9b",
+        "family": "qwen3.5",
+        "is_qwen4": False,
+        "builtin_mtp": False,
+        "default_spec_type": "ngram-mod",
+        "default_quant_free": "UD-Q4_K_XL",
+        "default_quant_pro": "UD-Q6_K_XL",
+        "default_mtp_draft_max": 64,
+        "quants": [
+            {"id": "UD-Q4_K_XL", "label": "UD-Q4_K_XL (5.56 GiB · Free T4 4-bit 高精度 + 32K 看图首选)", "patterns": ["*UD-Q4_K_XL*.gguf"]},
+            {"id": "Q4_K_M", "label": "Q4_K_M (5.29 GiB · 标准 4-bit 均衡)", "patterns": ["*Q4_K_M*.gguf"]},
+            {"id": "UD-Q6_K_XL", "label": "UD-Q6_K_XL (8.16 GiB · 6-bit 近无损)", "patterns": ["*UD-Q6_K_XL*.gguf"]},
+        ],
+        "mmproj_repo": DEFAULT_QWEN35_9B_REPO,
+        "mmproj_file": "mmproj-F16.gguf",
+        "notes": "阿里 Qwen3.5-9B 原生多模态稠密模型；无需压到 2-bit，在 Free T4 上以 4-bit 高精度 + 32K 上下文 + 零显存 ngram-mod 哈希加速运行，兼顾看截图、中文与 Codex 写文件。",
     },
 ]
 
@@ -699,7 +779,7 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "icon": "🥇",
         "title": "全能默认与看图（Gemma 4）",
         "subtitle": "预计质量 ★★★★★ · 看图 / 编码 / 32K 长文",
-        "speed_hint": "预计速度 50–85 tok/s · 26B 全能 / 12B 32K 两档切换",
+        "speed_hint": "预计速度 25–50 tok/s · 26B 全能 / 12B 32K 两档切换",
         "desc": "日常写代码、看图读截图与 32K 超长文档的默认首选，开箱即用不折腾。",
         "default_vision": True,
         "supports_vision": True,
@@ -724,7 +804,7 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "icon": "⚡",
         "title": "极速破百 · 纯对话与写作（100+ tok/s）",
         "subtitle": "预计质量 ★★★☆~★★★★☆ · 纯对话 / 写作 / 快速出片段",
-        "speed_hint": "实测 125–135 tok/s · Ling-mini-2.0 / ERNIE-4.5 两档",
+        "speed_hint": "实测 125–135 tok/s（Ling-mini）· 预计 65–90 tok/s（ERNIE-4.5）",
         "desc": "专为极限响应速度打造（已开零显存 ngram-simple 加速），适合问答、写作与轻量代码片段（非 Agent 写文件）。",
         "default_vision": False,
         "supports_vision": False,
@@ -737,7 +817,7 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "icon": "🔓",
         "title": "无审查与自由创作（Qwen4 35B）",
         "subtitle": "预计质量 ★★★★☆ · 拒答低至 0.5%",
-        "speed_hint": "实测 35–45 tok/s · 专注低拒答与短剧创作",
+        "speed_hint": "实测 35–42 tok/s · 专注低拒答与短剧创作",
         "desc": "支持 Unbound v1.2 / SC117 / 短剧版 / 官方原版一键切换，适合自由创作与无审查对话。",
         "default_vision": False,
         "supports_vision": True,
@@ -758,6 +838,7 @@ def resolve_scenario_deploy_config(
     long_doc_variant: str = "",
     gemma_variant: str = "",
     enable_eagle3: bool = False,
+    enable_dflash: bool = False,
 ) -> Dict[str, Any]:
     """Resolve a user-facing 1-click scenario card into an exact, validated deploy parameter dict."""
     sid = (scenario_id or DEFAULT_SCENARIO_ID).strip().lower()
@@ -780,7 +861,7 @@ def resolve_scenario_deploy_config(
                 "mmproj_repo": "",
                 "mmproj_file": "",
                 "builtin_mtp": False,
-                "spec_type": "ngram-simple",
+                "spec_type": "ngram-mod",
                 "mtp_draft_max": 64,
                 "mtp_model_repo": "",
                 "mtp_model_file": "",
@@ -808,7 +889,7 @@ def resolve_scenario_deploy_config(
                 "mmproj_repo": "",
                 "mmproj_file": "",
                 "builtin_mtp": False,
-                "spec_type": "ngram-simple",
+                "spec_type": "ngram-mod",
                 "mtp_draft_max": 64,
                 "mtp_model_repo": "",
                 "mtp_model_file": "",
@@ -836,8 +917,8 @@ def resolve_scenario_deploy_config(
                 "mmproj_repo": "",
                 "mmproj_file": "",
                 "builtin_mtp": False,
-                "spec_type": "draft-mtp",
-                "mtp_draft_max": 0,
+                "spec_type": "ngram-mod",
+                "mtp_draft_max": 64,
                 "mtp_model_repo": "",
                 "mtp_model_file": "",
                 "kv_cache_type": "q8_0",
@@ -910,8 +991,37 @@ def resolve_scenario_deploy_config(
     if sid == "qwen_agent_cn":
         vis = False if enable_vision is None else bool(enable_vision)
         var35 = str(qwen35_variant or "").strip().lower()
-        if var35 not in {"lfm25_24b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs"}:
+        if var35 not in {"lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs"}:
             var35 = "heretic" if uncensored is True else DEFAULT_QWEN35_VARIANT
+
+        if var35 == "qwen35_9b":
+            return {
+                "scenario_id": "qwen_agent_cn",
+                "qwen35_variant": "qwen35_9b",
+                "enable_eagle3": False,
+                "model_repo": DEFAULT_QWEN35_9B_REPO,
+                "model_alias": "qwen3.5-9b",
+                "quant": "UD-Q6_K_XL" if is_pro else "UD-Q4_K_XL",
+                "ctx_size": 65536 if is_pro else 32768,
+                "enable_vision": vis,
+                "mmproj_repo": DEFAULT_QWEN35_9B_REPO,
+                "mmproj_file": "mmproj-F16.gguf",
+                "builtin_mtp": False,
+                "spec_type": "ngram-mod",
+                "mtp_draft_max": 64,
+                "mtp_model_repo": "",
+                "mtp_model_file": "",
+                "kv_cache_type": "q8_0",
+                "sampling_profile": "coding",
+                "cache_reuse": 256,
+                "moe_cache_enabled": False,
+                "moe_cache_mib": 0,
+                "moe_cache_cpu_share": 0.0,
+                "n_parallel": 1,
+                "lora_repo": "",
+                "lora_file": "",
+                "enable_tunnel": False,
+            }
 
         if var35 == "lfm25_24b":
             return {
@@ -926,8 +1036,8 @@ def resolve_scenario_deploy_config(
                 "mmproj_repo": "",
                 "mmproj_file": "",
                 "builtin_mtp": False,
-                "spec_type": "draft-mtp",
-                "mtp_draft_max": 0,
+                "spec_type": "ngram-mod",
+                "mtp_draft_max": 64,
                 "mtp_model_repo": "",
                 "mtp_model_file": "",
                 "kv_cache_type": "q8_0",
@@ -1159,13 +1269,43 @@ def resolve_scenario_deploy_config(
             out_cfg["download_patterns"] = q_download_patterns
         return out_cfg
 
-    # Default: code_vision_pro (Gemma 4 26B-A4B or 12B QAT 32K)
+    # Default: code_vision_pro (Gemma 4 26B-A4B, 12B QAT 32K, or E4B QAT fast vision)
     g_var = str(gemma_variant or "").strip().lower()
+    use_dflash = bool(enable_dflash)
+    if g_var == "gemma4_e4b":
+        vis_e4b = True if enable_vision is None else bool(enable_vision)
+        return {
+            "scenario_id": "code_vision_pro",
+            "gemma_variant": "gemma4_e4b",
+            "enable_dflash": False,
+            "model_repo": DEFAULT_GEMMA4_E4B_QAT_REPO,
+            "model_alias": "gemma4-e4b-qat",
+            "quant": "UD-Q4_K_XL",
+            "ctx_size": 65536 if is_pro else 32768,
+            "enable_vision": vis_e4b,
+            "mmproj_repo": DEFAULT_GEMMA4_E4B_QAT_REPO,
+            "mmproj_file": "mmproj-F16.gguf",
+            "spec_type": "draft-mtp",
+            "mtp_draft_max": 4,
+            "mtp_model_repo": DEFAULT_GEMMA4_E4B_QAT_REPO,
+            "mtp_model_file": "MTP/mtp-gemma-4-E4B-it-Q8_0.gguf",
+            "kv_cache_type": "q8_0",
+            "sampling_profile": "coding",
+            "cache_reuse": 256,
+            "moe_cache_enabled": False,
+            "moe_cache_mib": 0,
+            "moe_cache_cpu_share": 0.0,
+            "n_parallel": 1,
+            "lora_repo": "",
+            "lora_file": "",
+            "enable_tunnel": False,
+        }
     if g_var == "gemma4_12b":
         vis12 = True if enable_vision is None else bool(enable_vision)
         return {
             "scenario_id": "code_vision_pro",
             "gemma_variant": "gemma4_12b",
+            "enable_dflash": use_dflash,
             "model_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
             "model_alias": "gemma4-12b-qat",
             "quant": "UD-Q4_K_XL",
@@ -1173,9 +1313,10 @@ def resolve_scenario_deploy_config(
             "enable_vision": vis12,
             "mmproj_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
             "mmproj_file": "mmproj-F16.gguf",
-            "mtp_draft_max": 4,
-            "mtp_model_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
-            "mtp_model_file": "MTP/mtp-gemma-4-12B-it-Q8_0.gguf",
+            "spec_type": "draft-dflash" if use_dflash else "draft-mtp",
+            "mtp_draft_max": 7 if use_dflash else 4,
+            "mtp_model_repo": DEFAULT_DFLASH_GEMMA4_12B_REPO if use_dflash else "unsloth/gemma-4-12B-it-qat-GGUF",
+            "mtp_model_file": DEFAULT_DFLASH_GEMMA4_12B_FILE if use_dflash else "MTP/mtp-gemma-4-12B-it-Q8_0.gguf",
             "kv_cache_type": "q8_0",
             "sampling_profile": "coding",
             "cache_reuse": 256,
@@ -1191,12 +1332,18 @@ def resolve_scenario_deploy_config(
     use_qat = bool(is_pro or (not vis))
     repo = "unsloth/gemma-4-26B-A4B-it-qat-GGUF" if use_qat else "unsloth/gemma-4-26B-A4B-it-GGUF"
     mtp_file = (
-        ("MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf" if is_pro else "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf")
-        if use_qat
-        else "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf"
+        DEFAULT_DFLASH_GEMMA4_26B_FILE
+        if use_dflash
+        else (
+            ("MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf" if is_pro else "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf")
+            if use_qat
+            else "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf"
+        )
     )
     return {
         "scenario_id": "code_vision_pro",
+        "gemma_variant": "gemma4_26b",
+        "enable_dflash": use_dflash,
         "model_repo": repo,
         "model_alias": "gemma4-26b-a4b-qat" if use_qat else "gemma4-26b-a4b",
         "quant": "UD-Q4_K_XL" if use_qat else "UD-Q3_K_XL",
@@ -1204,8 +1351,9 @@ def resolve_scenario_deploy_config(
         "enable_vision": vis,
         "mmproj_repo": repo,
         "mmproj_file": "mmproj-F16.gguf",
-        "mtp_draft_max": 4,
-        "mtp_model_repo": repo,
+        "spec_type": "draft-dflash" if use_dflash else "draft-mtp",
+        "mtp_draft_max": 7 if use_dflash else 4,
+        "mtp_model_repo": DEFAULT_DFLASH_GEMMA4_26B_REPO if use_dflash else repo,
         "mtp_model_file": mtp_file,
         "kv_cache_type": "q8_0" if is_pro else "q4_0",
         "sampling_profile": "coding",
@@ -1310,9 +1458,12 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
         if (
             "mtp" in dir_parts_low
             or "dspark" in dir_parts_low
+            or "dflash" in dir_parts_low
             or base_low.startswith("mtp-")
             or base_low.startswith("dspark-")
+            or base_low.startswith("dflash-")
             or base_low.startswith("eagle3-")
+            or "-dflash-" in base_low
             or "mtp-only" in base_low
         ):
             mtp_files.append(norm_fn)
@@ -1517,12 +1668,14 @@ def build_codex_model_catalog() -> Dict[str, Any]:
     entries = [
         ("gemma4-26b-a4b", "Gemma 4 26B-A4B (Colab Free/Pro)", "Google", 1000, 16384, ["text", "image"], "Colab Studio 主力推荐：Gemma 4 26B-A4B MoE（3.8B 激活 + MTP + 看图，Free T4 16K 紧凑配置）"),
         ("gemma4-26b-a4b-qat", "Gemma 4 26B-A4B QAT (Colab Free/Pro)", "Google", 990, 16384, ["text", "image"], "Gemma 4 26B-A4B 官方 QAT 4-bit 无损版（Free T4 16K 紧凑配置）"),
-        ("gemma4-12b-qat", "Gemma 4 12B QAT (Colab 32K Long)", "Google", 980, 32768, ["text", "image"], "Gemma 4 12B QAT 长上下文专精（Free T4 原生 32K + 3.1× MTP）"),
+        ("gemma4-12b-qat", "Gemma 4 12B QAT (Colab 32K Long)", "Google", 980, 32768, ["text", "image"], "Gemma 4 12B QAT 长上下文专精（Free T4 原生 32K + MTP / DFlash）"),
+        ("gemma4-e4b-qat", "Gemma 4 E4B QAT (极速看图 + Codex · 32K)", "Google", 979, 32768, ["text", "image"], "Gemma 4 E4B 边缘多模态（Free T4 80–120 tok/s + 看图 + 32K + 官方 MTP）"),
+        ("qwen3.5-9b", "Qwen3.5-9B (4-bit 看图 + Codex · 32K)", "Qwen", 978, 32768, ["text", "image"], "Qwen3.5-9B 原生多模态 4-bit 高精度（Free T4 32K + 零显存 ngram-mod 加速）"),
         ("gpt-oss-20b", "GPT-OSS-20B MXFP4 (Colab 32K Logic)", "OpenAI", 978, 32768, ["text"], "GPT-OSS-20B 原生 4-bit MoE（Free T4 32K 全显存逻辑推理，可选 EAGLE-3）"),
         ("inkling-2-mini", "Inkling-2-Mini + DSpark (Agent 新王)", "Thinking Machines", 977, 16384, ["text", "image"], "Inkling-2-Mini 26.4B-A3.4B Looped MoE（SWE-bench 79.2% / MCP-Atlas 82.7%，Free T4 3-bit + DSpark 投机草稿）"),
         ("lfm2.5-24b-a2b", "LFM2.5-24B-A2B (32K 极速代理)", "Liquid AI", 976, 32768, ["text"], "LFM2.5-24B-A2B（2.45B 极小激活 MoE，Free T4 32K 全显存高频工具调用）"),
-        ("ernie-4.5-21b-a3b", "ERNIE-4.5-21B-A3B (100+ tok/s 中文破百)", "Baidu", 975, 16384, ["text"], "ERNIE-4.5-21B-A3B 原生 4-bit MoE（Free T4 全显存 + N-gram 自投机，100–120 tok/s 中文主力）"),
-        ("ling-mini-2.0", "Ling-mini-2.0 (120–160+ tok/s 极限破百)", "inclusionAI", 974, 16384, ["text"], "Ling-mini-2.0（16B-A1.4B 超低激活，Free T4 6-bit 准无损 120–160+ tok/s 极速档）"),
+        ("ernie-4.5-21b-a3b", "ERNIE-4.5-21B-A3B (65–90 tok/s 中文写作)", "Baidu", 975, 16384, ["text"], "ERNIE-4.5-21B-A3B 原生 4-bit MoE（Free T4 全显存 + N-gram 自投机，预计 65–90 tok/s 中文写作主力）"),
+        ("ling-mini-2.0", "Ling-mini-2.0 (实测 125–135 tok/s 极速破百)", "inclusionAI", 974, 16384, ["text"], "Ling-mini-2.0（16B-A1.4B 超低激活，Free T4 6-bit 准无损实测 125–135 tok/s 极速档）"),
         ("qwen3.6-35b-a3b", "Qwen3.6-35B-A3B MTP (Agent 主力)", "Qwen", 975, 16384, ["text", "image"], "Qwen3.6-35B-A3B 官方内置 MTP 版（Terminal-Bench 51.5%，编码与 Agent 首选）"),
         ("qwen3.6-35b-a3b-abliterated", "Qwen3.6-35B-A3B 无审查 (原生 MTP)", "Qwen", 973, 16384, ["text", "image"], "huihui-ai Qwen3.6-35B-A3B 去审查内置 MTP 版（Free T4 16K 全显存）"),
         ("qwen3.5-35b-a3b", "Qwen3.5-35B-A3B MTP (Colab Free/Pro)", "Qwen", 970, 16384, ["text", "image"], "Qwen3.5-35B-A3B 官方内置 MTP 版（Free T4 16K 紧凑配置，编码与中文专精）"),

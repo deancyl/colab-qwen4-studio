@@ -1,5 +1,19 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.4 (2026-12-13) — 接入 `ngram-mod`、`draft-dflash`、高速多模态 Agent 双模型、速度校准与能力徽章
+- **全面校准 Free T4 / Pro 预估与实测 `tok/s` + 17 模型能力徽章**（`model_catalog.py` / `index.html` / `app.js` / `styles.css`）：
+  - 基于本机 `benchmarks.json` 实测数据与 Tesla T4（`sm_75` 有效带宽 ~240–265 GB/s）物理核算，更正全部虚高预估（如 `Gemma 4 12B QAT` 修正为 25–35 tok/s、`Gemma 4 26B-A4B` 修正为 35–50 tok/s、`ERNIE-4.5-21B-A3B` 修正为 65–90 tok/s、`Qwen4` 原版/Unbound 对齐实测 35–42 tok/s、Strata Compact 对齐实测 29–39 tok/s）；
+  - 为全部 17 个模型选项与底部实时摘要栏补齐直观胶囊能力徽章（`看图/截图`、`Codex 写文件`、`Codex 调工具`、`32K 长文`、`深度思考`、`无审查`、`不写文件` 等）。
+- **引擎三大硬核升级**（`remote_qwen4_worker.py` / `runtime_manager.py` / `model_catalog.py`）：
+  - **升级零显存 `--spec-type ngram-mod`**：滚动哈希变长自投机全面覆盖 `LFM2.5-24B-A2B`、`Qwen3.5-9B`、`Ling-mini-2.0`、`ERNIE-4.5-21B-A3B`，遥测与 Benchmark 明确标识 `ngram-mod n=64 (零显存)` / `ngramMod64`；
+  - **接入 `--spec-type draft-dflash`（块扩散无损投机解码）**：完整支持 `p_min=0.0`、`n_max=7`、`-md` 自动挂载与主权重扫描过滤，内置 Gemma 4 12B/26B 与 Qwen4 官方 DFlash 草稿，并在卡 1 下方新增一键 DFlash A/B 测速开关；
+  - **单文件 Qwen4 社区仓自动 `--ple` 回退**：对不含分片词表的单文件 Qwen4 仓（如 Fable-5 蒸馏仓）自动拉取共享 `engram-IQ4_NL` 并挂载 `--ple`。
+- **新增 2 款高 tok/s 原生多模态 Agent 模型**（`model_catalog.py` / `index.html` / `app.js`）：
+  - 卡 1 新增 **`Gemma 4 E4B QAT`**（`3.93 GiB + 0.92 GiB 看图 + 0.09 GiB 官方 MTP`，32K 上下文，预计 80–120 tok/s）；
+  - 卡 2 新增 **`Qwen3.5-9B`**（`UD-Q4_K_XL 5.56 GiB + 0.86 GiB 看图`，4-bit 高精度 + 32K + `ngram-mod`，预计 50–85 tok/s）；
+  - 同步写入 Codex Model Catalog（`gemma4-e4b-qat`、`qwen3.5-9b`）。
+- **TDD 验证**：新增 `V024FastMultimodalAndSpeculativeTests`（4/4 PASS），全量回归 **197/197 PASS**，`compileall` 与 `node --check` 退出码 `0`。
+
 ## v0.2.3 (2026-12-13) — 终端代理工具调用流式清洗、三态配置持久化与 `ngram-simple` 遥测加固
 - **Codex `/v1/responses` 网关 `exec_command` 脏参数清洗与流式缓冲**（`src/core/coding_gateway_adapter.py`）：
   - `_sanitize_tool_call_args()` 新增剥离 `exec_command` 上非字符串类型的 `shell` 字段（例如 LFM2.5 等小激活模型高频误传的 `{"shell": true}`，避免触发 Codex 严格 Schema 校验报错 `invalid type: boolean true, expected a string`）；
