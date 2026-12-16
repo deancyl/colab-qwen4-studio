@@ -1919,7 +1919,7 @@ class TestCodingAgentsAndSpeedOptimizations(unittest.TestCase):
             self.assertEqual(plan["mtp_draft_max"], 3)
             self.assertFalse(plan["enable_vision"])
             self.assertEqual(plan["ctx_size"], 32768)
-            self.assertEqual(plan["kv_cache_type"], "q4_0")
+            self.assertEqual(plan["kv_cache_type"], "k8v4")
             self.assertEqual(plan["cache_ram_mb"], 2048)
 
             script = build_remote_worker_script({
@@ -8504,7 +8504,7 @@ class Inkling2AndLfm25V020Tests(unittest.TestCase):
         self.assertEqual(ink_txt["model_alias"], "inkling-2-mini")
         self.assertEqual(ink_txt["quant"], "UD-Q3_K_XL")
         self.assertEqual(ink_txt["ctx_size"], 16384)
-        self.assertEqual(ink_txt["kv_cache_type"], "q4_0")
+        self.assertEqual(ink_txt["kv_cache_type"], "k8v4")
         self.assertEqual(ink_txt["batch_size"], 512)
         self.assertEqual(ink_txt["ubatch"], 256)
         self.assertEqual(ink_txt["spec_type"], "draft-dspark")
@@ -9266,6 +9266,690 @@ class V024FastMultimodalAndSpeculativeTests(unittest.TestCase):
         self.assertIn('id="toggle-gemma-dflash"', html_txt)
         self.assertIn('id="qwen35-var-qwen35-9b"', html_txt)
         self.assertIn("variant-cap-tags", html_txt)
+
+
+class V025StrataAndQwen4EngramTests(unittest.TestCase):
+    """Tests for v0.2.5 Strata 0.2.30/0.1.79 P0 fixes and Qwen4 Engram precision switching."""
+
+    def _load_worker_ns(self, cfg_dict, work_dir):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        script = build_remote_worker_script(cfg_dict)
+        marker = 'if __name__ == "__main__":'
+        body = script.split(marker, 1)[0]
+        ns = {}
+        exec(compile(body, "<remote_worker_v025>", "exec"), ns)
+        ns["WORK_DIR"] = str(work_dir)
+        ns["MODEL_DIR"] = str(Path(work_dir) / "models")
+        ns["LLAMA_DIR"] = str(Path(work_dir) / "llama")
+        ns["STATUS_FILE"] = str(Path(work_dir) / "status.json")
+        ns["STRATA_LOG"] = str(Path(work_dir) / "strata.log")
+        ns["TUNNEL_LOG"] = str(Path(work_dir) / "tunnel.log")
+        Path(ns["MODEL_DIR"]).mkdir(parents=True, exist_ok=True)
+        return ns
+
+    def test_01_strata_asset_url_feed_releases_and_v0230_fallback(self):
+        import io
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata"}, td)
+            resolve_fn = ns["_resolve_strata_q4_lite_asset_url"]
+
+            class _FakeResp:
+                def __init__(self, payload):
+                    self._data = json.dumps(payload).encode("utf-8")
+                def read(self):
+                    return self._data
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            # 1) strata-feed.json hit
+            feed_payload = {
+                "shape_engines": {
+                    "packages": [
+                        {
+                            "shape": "q4_lite",
+                            "platform": "linux-x86_64",
+                            "backend": "cuda",
+                            "variant": "cuda12",
+                            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda12.tar.gz",
+                        },
+                        {
+                            "shape": "q4_lite",
+                            "platform": "linux-x86_64",
+                            "backend": "cuda",
+                            "variant": "cuda13",
+                            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz",
+                        },
+                    ]
+                }
+            }
+            with patch.object(ns["urllib"].request, "urlopen", return_value=_FakeResp(feed_payload)):
+                url12, name12 = resolve_fn("cuda12")
+                self.assertIn("strata-q4-lite-0.1.79", url12)
+                self.assertTrue(name12.endswith("-cuda-cuda12.tar.gz"))
+
+            # 2) strata-feed.json fails -> fallback to /releases?per_page=5 skipping v0.2.31 without Linux CUDA
+            rels_payload = [
+                {"tag_name": "v0.2.31", "draft": False, "assets": [{"name": "strata-macos-arm64.tar.gz", "browser_download_url": "https://example.com/mac.tar.gz"}]},
+                {
+                    "tag_name": "v0.2.30",
+                    "draft": False,
+                    "assets": [
+                        {
+                            "name": "strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz",
+                            "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz",
+                        }
+                    ],
+                },
+            ]
+            def _fake_urlopen(req, timeout=15):
+                u = req.full_url if hasattr(req, "full_url") else str(req)
+                if "strata-feed.json" in u:
+                    raise OSError("feed down")
+                return _FakeResp(rels_payload)
+
+            with patch.object(ns["urllib"].request, "urlopen", side_effect=_fake_urlopen):
+                url13, name13 = resolve_fn("cuda13")
+                self.assertIn("v0.2.30", url13)
+                self.assertEqual(name13, "strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz")
+
+            # 3) All network calls fail -> hardcoded v0.2.32 / 0.1.81 fallback
+            with patch.object(ns["urllib"].request, "urlopen", side_effect=OSError("offline")):
+                fb_url, fb_name = resolve_fn("cuda12")
+                self.assertEqual(
+                    fb_url,
+                    "https://github.com/Niko1221/Strata/releases/download/v0.2.32/strata-q4-lite-0.1.81-linux-x86_64-cuda-cuda12.tar.gz",
+                )
+                self.assertEqual(fb_name, "strata-q4-lite-0.1.81-linux-x86_64-cuda-cuda12.tar.gz")
+
+    def test_02_strata_cuda_mode_forces_cuda12_on_a100_h100_v100(self):
+        from core.model_catalog import DEFAULT_LLAMA_TAG
+
+        self.assertEqual(DEFAULT_LLAMA_TAG, "b13171")
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata"}, td)
+            select_fn = ns["_select_strata_cuda_mode"]
+
+            self.assertEqual(select_fn("580.65", "NVIDIA A100-SXM4-40GB")[0], "cuda12")
+            self.assertEqual(select_fn("590.10", "NVIDIA H100 80GB HBM3")[0], "cuda12")
+            self.assertEqual(select_fn("590.10", "NVIDIA H200")[0], "cuda12")
+            self.assertEqual(select_fn("585.00", "Tesla V100-SXM2-16GB")[0], "cuda12")
+            self.assertEqual(select_fn("580.65", "Tesla T4")[0], "cuda13")
+            self.assertEqual(select_fn("580.65", "NVIDIA L4")[0], "cuda13")
+            self.assertEqual(select_fn("580.65")[0], "cuda13")
+            self.assertEqual(select_fn("550.54", "NVIDIA A100-SXM4-40GB")[0], "fallback")
+
+    def test_03_engram_skip_shard2_whitelist_and_bartowski_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "llama.cpp"}, td)
+            filter_fn = ns["_apply_engram_skip_shard2_filters"]
+
+            whitelist = [
+                "unsloth/Qwen4-35B-A3B-GGUF",
+                "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+                "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+                "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+                "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+            ]
+            for repo in whitelist:
+                pats, igs, skipped = filter_fn(
+                    repo,
+                    ["UD-IQ2_XXS/*", "UD-IQ2_XXS/*-00002-of-00002.gguf", "ngram/*"],
+                    "q8_0",
+                    ignore_patterns=["MTP/*"],
+                )
+                self.assertTrue(skipped, f"Expected skip for {repo}")
+                self.assertEqual(pats, ["UD-IQ2_XXS/*"])
+                self.assertIn("*-00002-of-00002.gguf", igs)
+                self.assertIn("engram/*", igs)
+                self.assertIn("ngram/*", igs)
+
+            # bartowski MUST NOT skip 00002
+            b_pats, b_igs, b_skipped = filter_fn(
+                "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF",
+                ["*IQ2_XXS*.gguf"],
+                "bf16",
+                ignore_patterns=["MTP/*"],
+            )
+            self.assertFalse(b_skipped)
+            self.assertEqual(b_pats, ["*IQ2_XXS*.gguf"])
+            self.assertNotIn("*-00002-of-00002.gguf", b_igs)
+
+            # default precision never skips
+            d_pats, d_igs, d_skipped = filter_fn("unsloth/Qwen4-35B-A3B-GGUF", ["UD-IQ2_XXS/*"], "default")
+            self.assertFalse(d_skipped)
+            self.assertEqual(d_pats, ["UD-IQ2_XXS/*"])
+
+    def test_04_shared_engram_disk_precheck_prune_and_cache_protection(self):
+        from collections import namedtuple
+        from unittest.mock import patch
+
+        Usage = namedtuple("Usage", ["total", "used", "free"])
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "llama.cpp"}, td)
+            ensure_fn = ns["_ensure_shared_qwen4_engram_file"]
+
+            pruned = []
+            def _fake_prune(min_free_gb=28.0):
+                pruned.append(min_free_gb)
+
+            # Low disk triggers prune then raises clear Chinese RuntimeError
+            low_usage = Usage(total=100 * 1024**3, used=90 * 1024**3, free=10 * 1024**3)
+            with patch.object(ns["shutil"], "disk_usage", return_value=low_usage):
+                with self.assertRaises(RuntimeError) as ctx:
+                    ensure_fn("q8_0", prune_fn=_fake_prune)
+                self.assertIn("磁盘空间不足", str(ctx.exception))
+                self.assertIn("22.3 GiB", str(ctx.exception))
+            self.assertEqual(len(pruned), 1)
+            self.assertGreaterEqual(pruned[0], 22.0)
+
+            # Verify _prune_old_caches_if_low_disk protects _shared_qwen4_engram
+            worker_src = (TOOL_ROOT / "src" / "core" / "remote_qwen4_worker.py").read_text(encoding="utf-8")
+            self.assertIn('"_shared_qwen4_engram"', worker_src)
+            self.assertIn('if nm in {repo_slug, "_mmproj", "_mtp", "_lora", "_shared_qwen4_engram"}:', worker_src)
+
+    def test_05_strata_gguf_fallback_and_native_strata_high_engram(self):
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata", "qwen4_engram_precision": "q8_0"}, td)
+            run_strata = ns["_run_strata_pro_beta"]
+            notes = []
+            rc = run_strata(
+                stats={"driver_version": "580.65", "gpu_name": "Tesla T4", "vram_total_mb": 15360},
+                model_repo="SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                quant="UD-IQ2_XXS",
+                download_patterns=["UD-IQ2_XXS/*"],
+                repo_model_dir=str(Path(td) / "models" / "sc117"),
+                ctx_size=8192,
+                port=8081,
+                api_key="",
+                enable_tunnel=False,
+                model_alias="qwen4-sc117",
+                kv_cache_type="q8_0",
+                strata_format="gguf",
+                qwen4_variant="sc117",
+                qwen4_engram_precision="q8_0",
+                fallback_note_out=notes,
+            )
+            self.assertIsNone(rc)
+            self.assertEqual(len(notes), 1)
+            self.assertIn("#9111", notes[0])
+            self.assertIn("llama.cpp", notes[0])
+
+            # Native strata skips PLE-Q4 and routes via --ple-gguf direct config when q8_0/bf16 selected
+            worker_src = (TOOL_ROOT / "src" / "core" / "remote_qwen4_worker.py").read_text(encoding="utf-8")
+            self.assertIn("use_shared_high_engram = engram_prec in {\"q8_0\", \"bf16\"}", worker_src)
+            self.assertIn("is_custom_strata_pack = (remote_pack_file != os.path.basename(canonical_pack)) or use_shared_high_engram", worker_src)
+
+    def test_06_runtime_manager_studio_router_and_ui_engram_wiring(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from routers.studio_router import create_studio_router
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(
+                adapter=FakeAdapter(),
+                data_dir=Path(td),
+                cfg={"default_enable_tunnel": False},
+            )
+            accounts = [{"name": "free1", "tier": "FREE", "is_pro": False}]
+
+            plan_q8 = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free1"],
+                    "model_repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+                    "quant": "UD-IQ2_XXS",
+                    "qwen4_engram_precision": "q8_0",
+                },
+                accounts=accounts,
+            )
+            self.assertEqual(plan_q8["qwen4_engram_precision"], "q8_0")
+
+            # Non-Qwen4 model normalizes precision to default
+            plan_gemma = mgr.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free1"],
+                    "model_repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+                    "quant": "UD-IQ3_XXS",
+                    "qwen4_engram_precision": "bf16",
+                },
+                accounts=accounts,
+            )
+            self.assertEqual(plan_gemma["qwen4_engram_precision"], "default")
+
+            # Invalid value raises ValueError
+            with self.assertRaises(ValueError):
+                mgr.validate_deploy_request(
+                    {
+                        "mode": "free",
+                        "accounts": ["free1"],
+                        "model_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+                        "quant": "UD-IQ2_XXS",
+                        "qwen4_engram_precision": "fp32",
+                    },
+                    accounts=accounts,
+                )
+
+            # Studio router config persistence roundtrip
+            cfg = {"port": 18795, "default_qwen4_engram_precision": "default"}
+            app = FastAPI()
+            app.include_router(
+                create_studio_router(
+                    app_id="colab-qwen4-gui",
+                    app_title="Colab Qwen4 Studio",
+                    src_dir=TOOL_ROOT / "src",
+                    data_dir=Path(td),
+                    startup_build_id="test",
+                    adapter=FakeAdapter(),
+                    runtime_mgr=mgr,
+                    upstream=None,
+                    chat_store=None,
+                    agent_engine=None,
+                    cfg=cfg,
+                    runtime_state={"port": 18795},
+                )
+            )
+            client = TestClient(app)
+            r_post = client.post("/api/studio/config", json={"default_qwen4_engram_precision": "bf16"})
+            self.assertEqual(r_post.status_code, 200)
+            self.assertEqual(r_post.json()["saved"]["default_qwen4_engram_precision"], "bf16")
+            r_get = client.get("/api/studio/config")
+            self.assertEqual(r_get.status_code, 200)
+            self.assertEqual(r_get.json()["config"]["default_qwen4_engram_precision"], "bf16")
+
+        # UI wiring check
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="qwen4-engram-precision"', html_txt)
+        self.assertIn('value="q8_0"', html_txt)
+        self.assertIn('value="bf16"', html_txt)
+        self.assertIn("default_qwen4_engram_precision", js_txt)
+        self.assertIn("qwen4_engram_precision", js_txt)
+        self.assertIn("知识表 Engram Q8_0", js_txt)
+        self.assertIn("知识表 Engram BF16", js_txt)
+        self.assertIn("--ple 覆盖", js_txt)
+        self.assertIn("if (res.status.is_qwen4)", js_txt)
+
+    def test_07_review_fixes_native_strata_low_disk_failfast_reuse_and_config_preservation(self):
+        from collections import namedtuple
+        from unittest.mock import patch
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from routers.studio_router import create_studio_router
+
+        Usage = namedtuple("Usage", ["total", "used", "free"])
+
+        # 1) native_strata + q8_0 on low disk must fail-fast BEFORE downloading .strata and NOT fallback to llama.cpp
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata", "qwen4_engram_precision": "q8_0"}, td)
+            run_strata = ns["_run_strata_pro_beta"]
+            disk_err_cls = ns["_EngramDiskSpaceError"]
+            fake_bin = Path(td) / "strata"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_setup = Path(td) / "setup.py"
+            fake_setup.write_text("", encoding="utf-8")
+            dl_calls = []
+
+            def _record_dl(**kwargs):
+                dl_calls.append(kwargs)
+
+            notes = []
+            low_usage = Usage(total=100 * 1024**3, used=90 * 1024**3, free=10 * 1024**3)
+            with patch.dict(
+                ns,
+                {
+                    "_locate_strata_bin": lambda: str(fake_bin),
+                    "_locate_strata_bundle": lambda _b: (td, "python3", str(fake_setup)),
+                    "_ensure_hf_transfer_deps": lambda: None,
+                    "_snapshot_download_with_progress": _record_dl,
+                },
+            ), patch.object(ns["shutil"], "disk_usage", return_value=low_usage):
+                with self.assertRaises(disk_err_cls):
+                    run_strata(
+                        stats={"driver_version": "580.65", "gpu_name": "Tesla T4", "vram_total_mb": 15360},
+                        model_repo="unsloth/Qwen4-35B-A3B-GGUF",
+                        quant="UD-IQ2_XXS",
+                        download_patterns=["UD-IQ2_XXS/*"],
+                        repo_model_dir=str(Path(td) / "models" / "official"),
+                        ctx_size=8192,
+                        port=8081,
+                        api_key="",
+                        enable_tunnel=False,
+                        model_alias="qwen4-35b-a3b",
+                        kv_cache_type="q8_0",
+                        strata_format="native_strata",
+                        qwen4_variant="official",
+                        qwen4_engram_precision="q8_0",
+                        fallback_note_out=notes,
+                    )
+            self.assertEqual(dl_calls, [], "Should fail-fast on low disk before downloading .strata pack")
+            self.assertEqual(notes, [], "Low disk must NOT trigger silent fallback to llama.cpp")
+
+        # 2) _ensure_shared_qwen4_engram_file cache-hit reuse and download paths
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "llama.cpp"}, td)
+            ensure_fn = ns["_ensure_shared_qwen4_engram_file"]
+            shared_file = Path(td) / "models" / "_shared_qwen4_engram" / "engram" / "Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+            dl_calls = []
+
+            def _fake_download(**kwargs):
+                dl_calls.append(kwargs)
+                shared_file.parent.mkdir(parents=True, exist_ok=True)
+                shared_file.write_bytes(b"gguf")
+
+            ok_usage = Usage(total=200 * 1024**3, used=50 * 1024**3, free=150 * 1024**3)
+            with patch.dict(ns, {"_snapshot_download_with_progress": _fake_download}), patch.object(
+                ns["shutil"], "disk_usage", return_value=ok_usage
+            ), patch.object(ns["os"].path, "getsize", return_value=20 * 1024**3):
+                p1 = ensure_fn("q8_0")
+                self.assertEqual(len(dl_calls), 1)
+                self.assertTrue(p1.endswith(".gguf") or p1.endswith(".gguf_file"))
+                # Second call must reuse cache without downloading again
+                p2 = ensure_fn("q8_0")
+                self.assertEqual(len(dl_calls), 1)
+                self.assertEqual(p1, p2)
+
+        # 3) Deploying a non-Qwen4 model must NOT clobber persisted default_qwen4_engram_precision
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(
+                adapter=FakeAdapter(),
+                data_dir=Path(td),
+                cfg={"default_enable_tunnel": False, "default_qwen4_engram_precision": "q8_0"},
+            )
+            cfg = {"port": 18795, "default_qwen4_engram_precision": "q8_0"}
+            app = FastAPI()
+            app.include_router(
+                create_studio_router(
+                    app_id="colab-qwen4-gui",
+                    app_title="Colab Qwen4 Studio",
+                    src_dir=TOOL_ROOT / "src",
+                    data_dir=Path(td),
+                    startup_build_id="test",
+                    adapter=FakeAdapter(),
+                    runtime_mgr=mgr,
+                    upstream=None,
+                    chat_store=None,
+                    agent_engine=None,
+                    cfg=cfg,
+                    runtime_state={"port": 18795},
+                )
+            )
+            client = TestClient(app)
+            fake_deploy_res = {
+                "ok": True,
+                "status": {
+                    "mode": "free",
+                    "model_repo": "unsloth/gemma-4-26B-A4B-it-GGUF",
+                    "quant": "UD-IQ3_XXS",
+                    "ctx_size": 16384,
+                    "is_qwen4": False,
+                    "qwen4_engram_precision": "default",
+                },
+            }
+            with patch.object(mgr, "start_colab_deploy", return_value=fake_deploy_res):
+                r_dep = client.post(
+                    "/api/runtime/deploy",
+                    json={"mode": "free", "model_repo": "unsloth/gemma-4-26B-A4B-it-GGUF", "qwen4_engram_precision": "q8_0"},
+                )
+                self.assertEqual(r_dep.status_code, 200)
+            self.assertEqual(cfg["default_qwen4_engram_precision"], "q8_0")
+            r_get = client.get("/api/studio/config")
+            self.assertEqual(r_get.json()["config"]["default_qwen4_engram_precision"], "q8_0")
+
+    def test_08_asymmetric_k8v4_kv_cache_and_catalog_defaults(self):
+        from core.model_catalog import resolve_scenario_deploy_config
+
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "llama.cpp", "kv_cache_type": "k8v4"}, td)
+            split_fn = ns["_split_kv_cache_types"]
+            self.assertEqual(split_fn("k8v4"), ("q8_0", "q4_0"))
+            self.assertEqual(split_fn("q8_0"), ("q8_0", "q8_0"))
+            self.assertEqual(split_fn("q4_0"), ("q4_0", "q4_0"))
+            self.assertEqual(split_fn("f16"), ("f16", "f16"))
+
+            assemble_cmd = ns["_assemble_llama_cmd"]
+            cmd = assemble_cmd(
+                server_dir="/tmp",
+                model_file="/tmp/m.gguf",
+                model_alias="qwen4-35b-a3b",
+                is_qwen4=True,
+                use_ctx=16384,
+                ubatch=1024,
+                kv_cache_type="k8v4",
+                sampling_profile="coding",
+                cache_ram_mb=2048,
+                cache_reuse=256,
+                n_parallel=1,
+                use_mtp=True,
+                mtp_draft_max=3,
+                external_mtp_path="",
+                moe_cache_mib=0,
+                moe_cache_cpu_share=0.0,
+                port=8081,
+                enable_vision=False,
+                mmproj_file="",
+                api_key="",
+                help_text="",
+                model_family="qwen4",
+                builtin_mtp=True,
+            )
+            self.assertEqual(cmd[cmd.index("-ctk") + 1], "q8_0")
+            self.assertEqual(cmd[cmd.index("-ctv") + 1], "q4_0")
+            self.assertEqual(cmd[cmd.index("--cache-type-k-draft") + 1], "q8_0")
+            self.assertEqual(cmd[cmd.index("--cache-type-v-draft") + 1], "q4_0")
+
+            # Custom Strata run config must also pass --kv k8v4
+            _, scfg = ns["_build_custom_strata_run_config"](
+                strata_home=td,
+                exe_path="/tmp/strata-q4-lite",
+                pack_path="/tmp/Unbound-Compact.strata",
+                ple_path="/tmp/engram.gguf",
+                mtp_path="",
+                vision_path="",
+                tokenizer_dir="/tmp/tok",
+                model_alias="qwen4-35b-a3b-unbound",
+                ctx_size=16384,
+                kv_cache_type="k8v4",
+            )
+            self.assertIn("--kv", scfg["args"])
+            self.assertEqual(scfg["args"][scfg["args"].index("--kv") + 1], "k8v4")
+
+            # RuntimeManager must accept k8v4
+            mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            try:
+                plan = mgr.validate_deploy_request(
+                    {"mode": "free", "accounts": ["free-1"], "kv_cache_type": "k8v4"},
+                    accounts=[{"account": "free-1", "tier": "free"}],
+                )
+                self.assertEqual(plan["kv_cache_type"], "k8v4")
+            finally:
+                mgr.shutdown()
+
+        # Free T4 hybrid-attention presets default to k8v4; Pro stays q8_0
+        self.assertEqual(resolve_scenario_deploy_config("code_vision_pro", mode="free")["kv_cache_type"], "k8v4")
+        self.assertEqual(resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="qwen36_official")["kv_cache_type"], "k8v4")
+        self.assertEqual(resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free")["kv_cache_type"], "k8v4")
+        self.assertEqual(resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="pro")["kv_cache_type"], "q8_0")
+
+    def test_09_moe_cache_auto_disables_mtp_speculation(self):
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "llama.cpp"}, td)
+            assemble_cmd = ns["_assemble_llama_cmd"]
+            cmd_offload = assemble_cmd(
+                server_dir="/tmp",
+                model_file="/tmp/m.gguf",
+                model_alias="qwen4-35b-a3b",
+                is_qwen4=True,
+                use_ctx=16384,
+                ubatch=1024,
+                kv_cache_type="k8v4",
+                sampling_profile="coding",
+                cache_ram_mb=2048,
+                cache_reuse=256,
+                n_parallel=1,
+                use_mtp=True,
+                mtp_draft_max=3,
+                external_mtp_path="/tmp/mtp.gguf",
+                moe_cache_mib=10240,
+                moe_cache_cpu_share=0.0,
+                port=8081,
+                enable_vision=False,
+                mmproj_file="",
+                api_key="",
+                help_text="",
+                model_family="qwen4",
+                builtin_mtp=True,
+            )
+            self.assertIn("--moe-cache-mib", cmd_offload)
+            self.assertNotIn("--spec-type", cmd_offload)
+            self.assertNotIn("--spec-draft-n-max", cmd_offload)
+            self.assertNotIn("-md", cmd_offload)
+
+            cmd_full_vram = assemble_cmd(
+                server_dir="/tmp",
+                model_file="/tmp/m.gguf",
+                model_alias="qwen4-35b-a3b",
+                is_qwen4=True,
+                use_ctx=16384,
+                ubatch=1024,
+                kv_cache_type="k8v4",
+                sampling_profile="coding",
+                cache_ram_mb=2048,
+                cache_reuse=256,
+                n_parallel=1,
+                use_mtp=True,
+                mtp_draft_max=3,
+                external_mtp_path="",
+                moe_cache_mib=0,
+                moe_cache_cpu_share=0.0,
+                port=8081,
+                enable_vision=False,
+                mmproj_file="",
+                api_key="",
+                help_text="",
+                model_family="qwen4",
+                builtin_mtp=True,
+            )
+            self.assertIn("--spec-type", cmd_full_vram)
+            self.assertIn("--spec-draft-n-max", cmd_full_vram)
+
+    def test_10_strata_v0232_feed_relative_url_and_main_engine_custom_setup(self):
+        from unittest.mock import patch
+
+        class _FakeResp:
+            def __init__(self, payload):
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata"}, td)
+            feed_payload = {
+                "app": {"version": "0.2.32"},
+                "shape_engines": {
+                    "packages": [
+                        {
+                            "shape": "q4_lite",
+                            "platform": "linux-x86_64",
+                            "backend": "cuda",
+                            "variant": "cuda12",
+                            "url": "strata-q4-lite-0.1.81-linux-x86_64-cuda-cuda12.tar.gz",
+                        }
+                    ]
+                },
+            }
+            with patch.object(ns["urllib"].request, "urlopen", return_value=_FakeResp(feed_payload)):
+                url, fname = ns["_resolve_strata_q4_lite_asset_url"]("cuda12")
+            self.assertEqual(fname, "strata-q4-lite-0.1.81-linux-x86_64-cuda-cuda12.tar.gz")
+            self.assertEqual(
+                url,
+                "https://github.com/Niko1221/Strata/releases/download/v0.2.32/strata-q4-lite-0.1.81-linux-x86_64-cuda-cuda12.tar.gz",
+            )
+
+            # Verify _build_strata_setup_cmd passes --gguf-dir and --mtp-sidecar for third-party .strata packs (v0.2.32 main engine)
+            setup_cmd = ns["_build_strata_setup_cmd"](
+                bundled_py="/opt/strata/python",
+                setup_py="/opt/strata/setup.py",
+                strata_format="native_strata",
+                model_build="Compact",
+                shard1="",
+                shard2="",
+                custom_label="",
+                ctx_size=16384,
+                kv_cache_type="k8v4",
+                enable_vision=False,
+                mtp_draft_max=2,
+                port=8081,
+                api_key="sk-test",
+                strata_data="/content/strata_data",
+                cuda_mode="cuda13",
+                local_strata_pack="/content/strata_data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Unbound-Compact.strata",
+                mtp_sidecar="/content/strata_data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Unbound-MTP.strata",
+            )
+            self.assertIn("--gguf-dir", setup_cmd)
+            self.assertEqual(
+                setup_cmd[setup_cmd.index("--gguf-dir") + 1],
+                "/content/strata_data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Unbound-Compact.strata",
+            )
+            self.assertIn("--mtp-sidecar", setup_cmd)
+            self.assertEqual(
+                setup_cmd[setup_cmd.index("--mtp-sidecar") + 1],
+                "/content/strata_data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Unbound-MTP.strata",
+            )
+            self.assertEqual(setup_cmd[setup_cmd.index("--kv") + 1], "k8v4")
+
+    def test_11_strata_v0232_native_iq_pack_preserves_spec_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns({"engine": "strata"}, td)
+            patch_fn = ns["_locate_and_patch_strata_run_config"]
+            cfg_path = Path(td) / "strata-qwen4-35b-a3b-compact.json"
+            raw_cfg = {
+                "exe": "/root/.local/share/strata/engines/0.1.81/strata",
+                "tokenizer": "/content/strata_data/models/qwen4-35b-a3b/tokenizer",
+                "model_name": "qwen4-35b-a3b-compact",
+                "qwen4_mtp": "/content/strata_data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Unbound-MTP.strata",
+                "args": [
+                    "generate",
+                    "--pack", "/content/strata_data/models/qwen4-35b-a3b/main/compact/pack",
+                    "--native", "/content/strata_data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Unbound-Compact.strata",
+                    "--spec", "2",
+                    "--prefill", "256",
+                    "--kv", "k8v4",
+                ],
+            }
+            cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+            _, patched_mtp = patch_fn(
+                td, "qwen4-35b-a3b-unbound", "sk-test",
+                prefer_substr="compact", n_parallel=1,
+                strata_ple_mode="mmap", strata_drafting="mtp", strata_mtp_spec=2,
+            )
+            self.assertIn("--native", patched_mtp["args"])
+            self.assertIn("--spec", patched_mtp["args"])
+            self.assertEqual(patched_mtp["args"][patched_mtp["args"].index("--spec") + 1], "2")
+            self.assertIn("--prefill", patched_mtp["args"])
+
+            # Even when drafting is off, native (IQ) pack still requires --spec T (T >= 2)
+            cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+            _, patched_off = patch_fn(
+                td, "qwen4-35b-a3b-unbound", "sk-test",
+                prefer_substr="compact", n_parallel=1,
+                strata_ple_mode="mmap", strata_drafting="off", strata_mtp_spec=2,
+            )
+            self.assertIn("--spec", patched_off["args"])
+            self.assertGreaterEqual(int(patched_off["args"][patched_off["args"].index("--spec") + 1]), 2)
 
 
 if __name__ == "__main__":

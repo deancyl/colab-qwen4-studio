@@ -59,6 +59,17 @@ DEFAULT_DFLASH_QWEN4_FILE = "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf"
 DEFAULT_LONG_DOC_VARIANT = "gemma4_12b"
 DEFAULT_SCENARIO_ID = "code_vision_pro"
 
+QWEN4_ENGRAM_PRECISIONS = ("default", "q8_0", "bf16")
+QWEN4_SHARED_ENGRAM_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+QWEN4_ENGRAM_SKIP_SHARD2_REPOS = frozenset({
+    "unsloth/qwen4-35b-a3b-gguf",
+    "sc117/qwen4-35b-a3b-abliterated-ud-gguf",
+    "nokeepai/qwen4-35b-a3b-unbound-gguf",
+    "atomicchat/qwen4-35b-a3b-uncensored-gguf",
+    "os-software/qwen4-35b-a3b-uncensored-heretic-v2-gguf",
+    "ista-daslab/qwen4-35b-a3b-gsq-rco-gguf",
+})
+
 
 def repo_has_builtin_mtp(repo_id: str) -> bool:
     """Detect whether a HuggingFace GGUF repo embeds native MTP draft tensors inside the main model."""
@@ -817,7 +828,7 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "icon": "🔓",
         "title": "无审查与自由创作（Qwen4 35B）",
         "subtitle": "预计质量 ★★★★☆ · 拒答低至 0.5%",
-        "speed_hint": "实测 35–42 tok/s · 专注低拒答与短剧创作",
+        "speed_hint": "实测 37–50 tok/s（k8v4）· 专注低拒答与短剧创作",
         "desc": "支持 Unbound v1.2 / SC117 / 短剧版 / 官方原版一键切换，适合自由创作与无审查对话。",
         "default_vision": False,
         "supports_vision": True,
@@ -1086,7 +1097,7 @@ def resolve_scenario_deploy_config(
         q_mtp_max = 3
         q_spec_type = "draft-mtp"
         q_ctx = 32768 if is_pro else 16384
-        q_kv = "q8_0" if is_pro else "q4_0"
+        q_kv = "q8_0" if is_pro else "k8v4"
         if var35 == "inkling2_mini":
             q35_repo = DEFAULT_INKLING2_MINI_REPO
             q35_alias = "inkling-2-mini"
@@ -1254,7 +1265,7 @@ def resolve_scenario_deploy_config(
             "mtp_draft_max": 3,
             "mtp_model_repo": "",
             "mtp_model_file": "",
-            "kv_cache_type": "q8_0" if is_pro else "q4_0",
+            "kv_cache_type": "q8_0" if is_pro else "k8v4",
             "sampling_profile": "coding" if var_clean == "ista_gsq" else "chat",
             "cache_reuse": 256,
             "moe_cache_enabled": False,
@@ -1355,7 +1366,7 @@ def resolve_scenario_deploy_config(
         "mtp_draft_max": 7 if use_dflash else 4,
         "mtp_model_repo": DEFAULT_DFLASH_GEMMA4_26B_REPO if use_dflash else repo,
         "mtp_model_file": mtp_file,
-        "kv_cache_type": "q8_0" if is_pro else "q4_0",
+        "kv_cache_type": "q8_0" if is_pro else "k8v4",
         "sampling_profile": "coding",
         "cache_reuse": 256,
         "moe_cache_enabled": False,

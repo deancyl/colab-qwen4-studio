@@ -109,6 +109,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "default_qwen35_variant": "qwen36_official",
     "default_long_doc_variant": "ling_mini_20",
     "default_strata_pack_tier": "auto",
+    "default_qwen4_engram_precision": "default",
     "default_model_repo": DEFAULT_MODEL_REPO,
     "default_quant_free": "UD-IQ2_XXS",
     "default_quant_pro": "UD-IQ3_XXS",

@@ -29,6 +29,7 @@
     gemmaVariant: "gemma4_26b",
     longDocVariant: "ling_mini_20",
     strataPackTier: "auto",
+    qwen4EngramPrecision: "default",
     externalMtpPresets: [],
     loraPresets: [],
     benchmarks: [],
@@ -611,10 +612,10 @@
         moeTip.textContent = "⚠️ 当前为 2-bit 轻量化档位（本体 ~11–12 GiB），本身即可全量常驻 16GB T4 显存！强行启用 -cmoe 反而会把专家踢回内存导致速度暴跌至个位数 tok/s（留 0 自动预算时后端将智能跳过 -cmoe）。动态缓存仅建议用于 4-bit (UD-Q4_K_XL) 等超显存档位。";
       } else if (isPro) {
         moeTip.className = "notice-box full-span";
-        moeTip.textContent = "Pro L4 (24GB + 53GB High-RAM) 推荐搭配 UD-Q4_K_XL：自动估算 ~16 GiB 热点专家常驻显存，剩余常驻内存，无磁盘抖动（A100/H100 ≥36GB 将自动跳过 -cmoe）。";
+        moeTip.textContent = "Pro L4 (24GB + 53GB High-RAM) 推荐搭配 UD-Q4_K_XL：自动估算 ~16 GiB 热点专家常驻显存，剩余常驻内存（开启后将自动关闭 MTP 以防总线争抢；A100/H100 ≥36GB 自动跳过 -cmoe）。";
       } else {
         moeTip.className = "notice-box notice-warn full-span";
-        moeTip.textContent = "🧪 Free T4 实验模式：通过 -cmoe --moe-cache-mib + O_DIRECT 在 16GB 显存运行 4-bit 权重；若遇冷专家 Miss 速度会波动，建议部署后用右侧「⚡ 一键测速」与 UD-IQ2_XXS 横向对比。";
+        moeTip.textContent = "🧪 Free T4 实验模式：通过 -cmoe --moe-cache-mib + O_DIRECT 在 16GB 显存运行 4-bit 权重（开启后自动关闭 MTP 防内存总线争抢掉速）；建议部署后用右侧「⚡ 一键测速」横向对比。";
       }
     }
     const visOn = Boolean($("#deploy-vision")?.checked);
@@ -764,6 +765,7 @@
       ? ($("#deploy-pro-engine")?.value === "strata" && isQwen4RepoNow)
       : (state.activeScenario === "qwen4_fast_uncensored" && Boolean($("#qwen4-strata-toggle")?.checked));
     const packTier = ($("#qwen4-strata-pack-tier")?.value || state.strataPackTier || "auto").toLowerCase();
+    const engramPrec = ($("#qwen4-engram-precision")?.value || state.qwen4EngramPrecision || "default").toLowerCase();
 
     let cfgTitle = modelName;
     let estQuality = "★★★★☆";
@@ -857,7 +859,7 @@
       if (q4 === "unbound") {
         cfgTitle = "Qwen4 Unbound v1.2 无审查";
         estQuality = "★★★★★（拒答 0.5% · 去 AI 味）";
-        estSpeed = isPro ? "70–120 tok/s" : (wantStrata ? "实测 29–39 tok/s（极速引擎）" : "实测 35–42 tok/s");
+        estSpeed = isPro ? "70–120 tok/s" : (wantStrata ? "实测 29–39 tok/s（极速引擎）" : "实测 37–50 tok/s");
         capSummary = "无审查0.5% + 看图 + 自由创作/对话 + 深度思考";
       } else if (q4 === "openuncensored") {
         cfgTitle = "Qwen4 OpenUncensored 短剧版";
@@ -882,6 +884,16 @@
         estSpeed = isPro ? "70–120 tok/s" : "35–45 tok/s";
         capSummary = "无审查9.7% + 看图 + 创作/编码 + 深度思考";
       }
+      if (engramPrec === "q8_0") {
+        extraHint = [extraHint, q4 === "openuncensored" ? "知识表 Engram Q8_0 (20.3G 共享 · --ple 覆盖)" : "知识表 Engram Q8_0 (20.3G 共享 · 跳 00002)"].filter(Boolean).join(" · ");
+      } else if (engramPrec === "bf16") {
+        extraHint = [extraHint, q4 === "openuncensored" ? "知识表 Engram BF16 (38.2G 满血共享 · --ple 覆盖)" : "知识表 Engram BF16 (38.2G 满血共享 · 跳 00002)"].filter(Boolean).join(" · ");
+      }
+    } else if (isQwen4RepoNow && (engramPrec === "q8_0" || engramPrec === "bf16")) {
+      extraHint = [
+        extraHint,
+        engramPrec === "bf16" ? "知识表 Engram BF16 (38.2G 共享)" : "知识表 Engram Q8_0 (20.3G 共享)",
+      ].filter(Boolean).join(" · ");
     }
     const parts = [
       `当前配置：${gpuLabel} · ${cfgTitle}`,
@@ -1035,7 +1047,7 @@
     let targetMtp = 4;
     let targetMtpRepo = "";
     let targetMtpFile = "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf";
-    let targetKv = "q4_0";
+    let targetKv = "k8v4";
     let targetSampling = "coding";
     let targetLora = "";
 
@@ -1069,7 +1081,7 @@
         targetMtpFile = useDflash
           ? "gemma-4-26B-A4B-it-DFlash-Q8_0.gguf"
           : (useQat ? (isPro ? "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf" : "MTP/mtp-gemma-4-26B-A4B-it-Q4_0.gguf") : "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf");
-        targetKv = isPro ? "q8_0" : "q4_0";
+        targetKv = isPro ? "q8_0" : "k8v4";
         targetSampling = "coding";
       }
     } else if (sc.id === "long_code_doc") {
@@ -1097,7 +1109,7 @@
       }
     } else if (sc.id === "qwen_agent_cn") {
       targetCtx = isPro ? 32768 : 16384;
-      targetKv = isPro ? "q8_0" : "q4_0";
+      targetKv = isPro ? "q8_0" : "k8v4";
       if (q35Var === "lfm25_24b") {
         visOn = false;
         if (visToggle) visToggle.checked = false;
@@ -1191,7 +1203,7 @@
       targetCtx = isPro ? 32768 : 16384;
       targetMtp = 3;
       targetMtpFile = "";
-      targetKv = isPro ? "q8_0" : "q4_0";
+      targetKv = isPro ? "q8_0" : "k8v4";
       targetSampling = (q4Var === "ista_gsq" && isPro) ? "coding" : "chat";
       targetLora = "";
     }
@@ -3349,6 +3361,7 @@
             : ((state.activeScenario === "qwen4_fast_uncensored" && $("#qwen4-strata-toggle")?.checked) ? "strata" : "llama.cpp"),
           strata_format: "auto",
           strata_pack_tier: ($("#qwen4-strata-pack-tier")?.value || state.strataPackTier || "auto"),
+          qwen4_engram_precision: ($("#qwen4-engram-precision")?.value || state.qwen4EngramPrecision || "default"),
           strata_ple_mode: "mmap",
           strata_drafting: state.runtimeMode === "pro" ? "mtp" : "off",
           strata_mtp_spec: 2,
@@ -3381,6 +3394,9 @@
           state.config.default_moe_cache_mib = res.status.moe_cache_mib ?? deployBody.moe_cache_mib;
           state.config.default_moe_cache_cpu_share = res.status.moe_cache_cpu_share ?? deployBody.moe_cache_cpu_share;
           state.config.default_n_parallel = res.status.n_parallel ?? deployBody.n_parallel;
+          if (res.status.is_qwen4) {
+            state.config.default_qwen4_engram_precision = res.status.qwen4_engram_precision || deployBody.qwen4_engram_precision || "default";
+          }
           if (state.config.preferred_mode === "pro") {
             state.config.default_quant_pro = res.status.quant || deployBody.quant;
             state.config.default_ctx_pro = res.status.ctx_size || deployBody.ctx_size;
@@ -3463,6 +3479,17 @@
       state.strataPackTier = $("#qwen4-strata-pack-tier")?.value || "auto";
       updateScenarioSummaryUI();
     });
+    $("#qwen4-engram-precision")?.addEventListener("change", () => {
+      const val = String($("#qwen4-engram-precision")?.value || "default").toLowerCase();
+      state.qwen4EngramPrecision = ["default", "q8_0", "bf16"].includes(val) ? val : "default";
+      state.config.default_qwen4_engram_precision = state.qwen4EngramPrecision;
+      updateScenarioSummaryUI();
+      apiJson("/api/studio/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ default_qwen4_engram_precision: state.qwen4EngramPrecision }),
+      }).catch(() => {});
+    });
     $("#btn-switch-sc117-fast")?.addEventListener("click", () => {
       setSelectedQwen4Variant("sc117");
       applyScenarioCard("qwen4_fast_uncensored", { userClicked: true, preserveSwitches: false });
@@ -3503,7 +3530,7 @@
       $("#deploy-ctx").value = "16384";
       if ($("#deploy-mtp")) $("#deploy-mtp").value = "3";
       if ($("#deploy-mtp-external")) $("#deploy-mtp-external").value = "";
-      if ($("#deploy-kv-cache")) $("#deploy-kv-cache").value = "q4_0";
+      if ($("#deploy-kv-cache")) $("#deploy-kv-cache").value = "k8v4";
       if ($("#deploy-sampling")) $("#deploy-sampling").value = "chat";
       if ($("#deploy-cache-reuse")) $("#deploy-cache-reuse").value = "256";
       if ($("#deploy-moe-cache")) $("#deploy-moe-cache").checked = false;
@@ -3511,7 +3538,7 @@
       if ($("#deploy-moe-cpu-share")) $("#deploy-moe-cpu-share").value = "0";
       if ($("#deploy-n-parallel")) $("#deploy-n-parallel").value = "1";
       syncV004ControlsUI();
-      toast(`已套用 T4 2-bit 全显存极速配置（${quantSel?.value || "2-bit"} · 关 -cmoe · 关视觉 · 内置 MTP n=3 · KV q4_0 · reuse=256）`);
+      toast(`已套用 T4 2-bit 全显存极速配置（${quantSel?.value || "2-bit"} · 关 -cmoe · 关视觉 · 内置 MTP n=3 · KV k8v4 · reuse=256）`);
     });
     $("#btn-preset-coding")?.addEventListener("click", () => {
       const isPro = state.runtimeMode === "pro";
@@ -3519,13 +3546,13 @@
       $("#deploy-ctx").value = isPro ? "65536" : "32768";
       if ($("#deploy-mtp")) $("#deploy-mtp").value = "3";
       if ($("#deploy-mtp-external")) $("#deploy-mtp-external").value = "";
-      if ($("#deploy-kv-cache")) $("#deploy-kv-cache").value = isPro ? "q8_0" : "q4_0";
+      if ($("#deploy-kv-cache")) $("#deploy-kv-cache").value = isPro ? "q8_0" : "k8v4";
       if ($("#deploy-sampling")) $("#deploy-sampling").value = "coding";
       if ($("#deploy-cache-reuse")) $("#deploy-cache-reuse").value = "256";
       if ($("#deploy-moe-cache")) $("#deploy-moe-cache").checked = false;
       if ($("#deploy-n-parallel")) $("#deploy-n-parallel").value = "1";
       syncV004ControlsUI();
-      toast(`已套用编码 Agent 极速预设：关视觉 · ${isPro ? "64K" : "32K"} · ${isPro ? "q8_0" : "q4_0"} 主/草稿 KV · reuse=256 · 内置 MTP n=3`);
+      toast(`已套用编码 Agent 极速预设：关视觉 · ${isPro ? "64K" : "32K"} · ${isPro ? "q8_0" : "k8v4"} 主/草稿 KV · reuse=256 · 内置 MTP n=3`);
     });
     $("#btn-preset-moe4bit")?.addEventListener("click", () => {
       const isPro = state.runtimeMode === "pro";
@@ -3835,6 +3862,10 @@
     state.strataPackTier = String(state.config.default_strata_pack_tier || "auto").toLowerCase();
     if ($("#qwen4-strata-pack-tier")) {
       $("#qwen4-strata-pack-tier").value = ["auto", "v2", "v3"].includes(state.strataPackTier) ? state.strataPackTier : "auto";
+    }
+    state.qwen4EngramPrecision = String(state.config.default_qwen4_engram_precision || "default").toLowerCase();
+    if ($("#qwen4-engram-precision")) {
+      $("#qwen4-engram-precision").value = ["default", "q8_0", "bf16"].includes(state.qwen4EngramPrecision) ? state.qwen4EngramPrecision : "default";
     }
     const inferredGemmaVar = savedRepoLow.includes("gemma-4-12b")
       ? "gemma4_12b"

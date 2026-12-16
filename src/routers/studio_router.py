@@ -141,6 +141,7 @@ def create_studio_router(
         "default_qwen35_variant",
         "default_long_doc_variant",
         "default_strata_pack_tier",
+        "default_qwen4_engram_precision",
         "default_model_repo",
         "default_quant_free",
         "default_quant_pro",
@@ -268,6 +269,7 @@ def create_studio_router(
                 "default_qwen35_variant": str(cfg.get("default_qwen35_variant") or "qwen36_official"),
                 "default_long_doc_variant": str(cfg.get("default_long_doc_variant") or "ling_mini_20"),
                 "default_strata_pack_tier": str(cfg.get("default_strata_pack_tier") or "auto"),
+                "default_qwen4_engram_precision": str(cfg.get("default_qwen4_engram_precision") or "default"),
                 "default_model_repo": str(cfg.get("default_model_repo") or DEFAULT_MODEL_REPO),
                 "default_quant_free": str(cfg.get("default_quant_free") or "UD-IQ2_XXS"),
                 "default_quant_pro": str(cfg.get("default_quant_pro") or "UD-IQ3_XXS"),
@@ -487,6 +489,8 @@ def create_studio_router(
                     updates["default_long_doc_variant"] = str(st.get("long_doc_variant") or p.get("long_doc_variant") or "ling_mini_20")
                 if st.get("strata_pack_tier") or p.get("strata_pack_tier"):
                     updates["default_strata_pack_tier"] = str(st.get("strata_pack_tier") or p.get("strata_pack_tier") or "auto")
+                if st.get("is_qwen4") and (st.get("qwen4_engram_precision") or p.get("qwen4_engram_precision")):
+                    updates["default_qwen4_engram_precision"] = str(st.get("qwen4_engram_precision") or p.get("qwen4_engram_precision") or "default")
                 _persist_local_cfg(updates)
             return res
         except (ValueError, RuntimeError, BridgeAdapterError) as exc:

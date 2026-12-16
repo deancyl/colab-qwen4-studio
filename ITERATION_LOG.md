@@ -1,5 +1,22 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.5 (2026-12-16) — Strata v0.2.32 主引擎统一接入、非对称 K8V4 KV Cache、MoE/MTP 互斥护栏与 Qwen4 Engram 知识表精度一键切换
+- **Strata `v0.2.32` 主引擎（`strata-engine-0.1.81`）统一接入与双 P0 修复**（`remote_qwen4_worker.py`）：
+  - 第三方 `.strata` 包（如 `Unbound-Compact.strata` / `Compact-v3.strata`，默认 `PLE-Q4`）现通过 `v0.2.32 setup.py --gguf-dir <pack.strata> --mtp-sidecar <mtp.strata>` 优先装配统一主引擎 `strata-engine-0.1.81`，若磁盘/装配失败自动平滑回退至 `strata-q4-lite-0.1.81`，同步补齐 `pkill -x strata` 进程清理与 native IQ pack 必需 `--spec >= 2` 保留保护；
+  - `_resolve_strata_q4_lite_asset_url()` 优先解析 `strata-feed.json`（支持基于 `app.version` 补全相对文件名 URL），再回退扫描 `/releases?per_page=5`，硬编码兜底升级至 `v0.2.32/strata-q4-lite-0.1.81`；
+  - `_select_strata_cuda_mode(driver_version, gpu_name="")` 新增 GPU 架构识别：检测到 `A100` / `H100` / `H200` / `V100` 时强制选用 `cuda12` 引擎包，规避 `cuda13` 包缺失 `sm_80`/`sm_90` 内核的运行时故障；保持 `DEFAULT_LLAMA_TAG = "b13171"` 且严禁对 Strata 原生包下发 `--spec 0`。
+- **非对称 KV Cache 量化 `k8v4`（`K=q8_0 + V=q4_0`）**（`remote_qwen4_worker.py` / `model_catalog.py` / `runtime_manager.py` / `index.html` / `app.js`）：
+  - 新增 `_split_kv_cache_types()`，在 `llama.cpp` 下分别输出 `-ctk q8_0 -ctv q4_0` 及草稿 `--cache-type-k-draft q8_0 --cache-type-v-draft q4_0`，并在 Strata 直启配置中透传 `--kv k8v4`；
+  - Free T4 混合注意力模型默认 KV 由对称 `q4_0` 升级为 `k8v4`（Free T4 实测 Qwen4 Unbound `IQ2_M · k8v4 · MTP3` 显存 `13887/15360 MiB`，较 `q4_0` 仅增 `112 MiB`，对话 `36.7–38.4 tok/s`、代码飙升至 `47.8–49.6 tok/s`、MTP 接受率 `62.4%`），保留 `q4_0` 为专家手动兜底档。
+- **CPU 专家卸载（`-cmoe --moe-cache-mib`）与 MTP 投机解码互斥护栏**（`remote_qwen4_worker.py` / `app.js`）：
+  - 当 `moe_cache_mib > 0` 时自动禁用投机解码，避免多草稿并行验证路由至冷专家造成 PCIe/内存总线争抢反降速，并在启动状态与 UI 提示中显性标注。
+- **Qwen4 Engram 知识表精度一键切换（`default` / `q8_0` / `bf16`）**（`model_catalog.py` / `remote_qwen4_worker.py` / `runtime_manager.py` / `studio_router.py` / `main.py` / `index.html` / `app.js`）：
+  - 共享缓存目录 `{MODEL_DIR}/_shared_qwen4_engram/` 统一从 `unsloth/Qwen4-35B-A3B-GGUF` 拉取 `engram-Q8_0.gguf_file` (20.3G) 或 `engram-BF16.gguf_file` (38.2G) 并建 `.gguf` 软链双保险，已加入 `_prune_old_caches_if_low_disk()` 保护白名单，下载前执行动态磁盘空间预检（`< 所需体积 + 2 GiB` 先清理旧缓存再复检，不足清晰中文报错）；
+  - 6 仓安全跳过白名单（`unsloth` / `SC117` / `Unbound` / `AtomicChat` / `Heretic-v2` / `ISTA-DASLab`）在选 `Q8_0`/`BF16` 时自动跳过 `00002-of-00002.gguf` 与仓内 `ngram/*`/`engram/*` 省 10.7 GiB 下载；`bartowski/OpenUncensored` 严格保留 `00002` 并通过 `--ple` 原地覆盖；
+  - `native_strata` 选中 `Q8_0`/`BF16` 时跳过原生仓 `PLE-Q4.gguf`，直接复用共享高精度文件并通过直启 `--ple-gguf` 加载（Free T4 保持 `mmap`）；`strata_format == "gguf"` 选中 `Q8_0`/`BF16` 时清晰提示并自动回退至 `llama.cpp` 挂载 `--ple`（规避上游 Issue `#9111`）；
+  - Qwen4 高级区新增 `#qwen4-engram-precision` 下拉项，联动 `#scenario-live-summary` 摘要栏，支持 `default_qwen4_engram_precision` 即时持久化与启动还原。
+- **TDD 验证**：新增 `V025StrataAndQwen4EngramTests`，全量单元测试与静态语法检查全部通过。
+
 ## v0.2.4 (2026-12-13) — 接入 `ngram-mod`、`draft-dflash`、高速多模态 Agent 双模型、速度校准与能力徽章
 - **全面校准 Free T4 / Pro 预估与实测 `tok/s` + 17 模型能力徽章**（`model_catalog.py` / `index.html` / `app.js` / `styles.css`）：
   - 基于本机 `benchmarks.json` 实测数据与 Tesla T4（`sm_75` 有效带宽 ~240–265 GB/s）物理核算，更正全部虚高预估（如 `Gemma 4 12B QAT` 修正为 25–35 tok/s、`Gemma 4 26B-A4B` 修正为 35–50 tok/s、`ERNIE-4.5-21B-A3B` 修正为 65–90 tok/s、`Qwen4` 原版/Unbound 对齐实测 35–42 tok/s、Strata Compact 对齐实测 29–39 tok/s）；

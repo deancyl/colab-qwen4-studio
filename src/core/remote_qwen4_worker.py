@@ -88,7 +88,7 @@ def _compute_auto_moe_cache_mib(
     if vtot <= 0:
         return 8192, "未读取到总显存，使用保守自动预算 8192 MiB"
     kv_low = str(kv_cache_type or "q8_0").lower()
-    kv_factor = 0.025 if kv_low == "q4_0" else (0.045 if kv_low == "q8_0" else 0.09)
+    kv_factor = 0.025 if kv_low == "q4_0" else (0.035 if kv_low == "k8v4" else (0.045 if kv_low == "q8_0" else 0.09))
     kv_reserve = int(int(ctx_size or 8192) * kv_factor)
     vision_reserve = 1100 if enable_vision else 0
     ext_mtp_reserve = 1600 if has_external_mtp else 400
@@ -103,6 +103,16 @@ def _compute_auto_moe_cache_mib(
 
 def _is_ngram_spec(spec_type):
     return str(spec_type or "").strip().lower() in {"ngram-simple", "ngram-mod"}
+
+
+def _split_kv_cache_types(kv_cache_type):
+    """Split logical KV cache preset into independent (-ctk, -ctv) types for llama.cpp."""
+    kv = str(kv_cache_type or "q8_0").strip().lower()
+    if kv == "k8v4":
+        return "q8_0", "q4_0"
+    if kv in {"q8_0", "q4_0", "f16"}:
+        return kv, kv
+    return "q8_0", "q8_0"
 
 
 def _should_enable_speculative(
@@ -174,6 +184,7 @@ def _assemble_llama_cmd(
         c.append("--no-warmup")
     if is_q4:
         c.extend(["-ot", "per_layer_token_embd=CPU"])
+    kv_k, kv_v = _split_kv_cache_types(kv_cache_type)
     eff_np = max(1, min(int(n_parallel or 1), 4))
     c.extend([
         "-ngl", "99",
@@ -181,8 +192,8 @@ def _assemble_llama_cmd(
         "-np", str(eff_np),
         "-b", str(eff_batch),
         "-ub", str(eff_ubatch),
-        "-ctk", kv_cache_type,
-        "-ctv", kv_cache_type,
+        "-ctk", kv_k,
+        "-ctv", kv_v,
         "-fa", "on",
     ])
     eff_moe_mib = int(moe_cache_mib or 0)
@@ -247,7 +258,8 @@ def _assemble_llama_cmd(
         c.extend(["--cache-reuse", str(int(cache_reuse))])
     is_ngram = _is_ngram_spec(eff_spec_type)
     mtp_capable = bool(is_q4 or builtin_mtp or external_mtp_path or is_ngram)
-    if use_mtp and mtp_capable and int(mtp_draft_max or 0) > 0 and ((not help_text) or ("--spec-type" in help_text)):
+    # Guard: CPU-offloaded MoE experts (-cmoe --moe-cache-mib) + speculative drafting thrashes PCIe/RAM bus
+    if use_mtp and mtp_capable and eff_moe_mib <= 0 and int(mtp_draft_max or 0) > 0 and ((not help_text) or ("--spec-type" in help_text)):
         c.extend(["--spec-type", eff_spec_type, "--spec-draft-n-max", str(int(mtp_draft_max))])
         if not is_ngram:
             default_p_min = 0.0 if eff_spec_type in {"draft-dspark", "draft-dflash"} else 0.2
@@ -262,9 +274,9 @@ def _assemble_llama_cmd(
             if eff_p_min > 0.0 and ((not help_text) or ("--spec-draft-p-min" in help_text)):
                 c.extend(["--spec-draft-p-min", f"{eff_p_min:.2f}"])
             if (not help_text) or ("--cache-type-k-draft" in help_text):
-                c.extend(["--cache-type-k-draft", kv_cache_type])
+                c.extend(["--cache-type-k-draft", kv_k])
             if (not help_text) or ("--cache-type-v-draft" in help_text):
-                c.extend(["--cache-type-v-draft", kv_cache_type])
+                c.extend(["--cache-type-v-draft", kv_v])
             if external_mtp_path:
                 c.extend(["-md", external_mtp_path])
                 if (not help_text) or ("--gpu-layers-draft" in help_text) or ("-ngld" in help_text):
@@ -572,14 +584,21 @@ def _parse_driver_version(ver):
     return (int(m.group(1)), int(m.group(2) or 0))
 
 
-def _select_strata_cuda_mode(driver_version):
+def _select_strata_cuda_mode(driver_version, gpu_name=""):
     drv = _parse_driver_version(driver_version)
     raw = str(driver_version or "").strip() or "未知"
+    if drv < (575, 51):
+        return ("fallback", f"当前 Colab 节点驱动版本过旧（{raw} < 575.51），自动回退至 llama.cpp 继续部署")
+    gpu_raw = str(gpu_name or "").strip()
+    gpu_up = gpu_raw.upper()
+    if any(tok in gpu_up for tok in ("A100", "H100", "H200", "V100")):
+        return (
+            "cuda12",
+            f"检测到 {gpu_raw}（Strata CUDA 13 引擎包缺少 sm_80/sm_90 内核），自动启用 Strata CUDA 12 兼容引擎 (STRATA_CUDA=12)",
+        )
     if drv >= (580, 65):
         return ("cuda13", f"节点驱动 {raw} >= 580.65，启用 Strata 默认 CUDA 13 引擎")
-    if drv >= (575, 51):
-        return ("cuda12", f"节点驱动 {raw}（575.51~580.64），自动启用 Strata CUDA 12 兼容引擎 (STRATA_CUDA=12)")
-    return ("fallback", f"当前 Colab 节点驱动版本过旧（{raw} < 575.51），自动回退至 llama.cpp 继续部署")
+    return ("cuda12", f"节点驱动 {raw}（575.51~580.64），自动启用 Strata CUDA 12 兼容引擎 (STRATA_CUDA=12)")
 
 
 def _locate_strata_bin():
@@ -691,22 +710,64 @@ def _find_strata_q4_lite_exe(strata_home):
 
 
 def _resolve_strata_q4_lite_asset_url(cuda_mode="cuda13"):
-    """Resolve latest Linux x86_64 CUDA strata-q4-lite tarball URL from GitHub Releases (with v0.2.29 fallback)."""
+    """Resolve latest Linux x86_64 CUDA strata-q4-lite tarball URL via strata-feed.json -> recent releases -> v0.2.32 fallback."""
     cm = "cuda12" if str(cuda_mode or "").strip().lower() == "cuda12" else "cuda13"
     suffix = f"-linux-x86_64-cuda-{cm}.tar.gz"
-    fallback = f"https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77{suffix}"
+    fallback = f"https://github.com/Niko1221/Strata/releases/download/v0.2.32/strata-q4-lite-0.1.81{suffix}"
+    headers = {"User-Agent": "colab-qwen4-studio"}
+    # 1) Prefer official strata-feed.json manifest (survives releases that omit Linux CUDA assets)
     try:
         req = urllib.request.Request(
-            "https://api.github.com/repos/Niko1221/Strata/releases/latest",
-            headers={"User-Agent": "colab-qwen4-studio"},
+            "https://github.com/Niko1221/Strata/releases/latest/download/strata-feed.json",
+            headers=headers,
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
-            rel = json.loads(resp.read().decode("utf-8", errors="replace"))
-        for asset in (rel.get("assets") or []):
-            name = str(asset.get("name") or "")
-            url = str(asset.get("browser_download_url") or "")
-            if name.startswith("strata-q4-lite-") and name.endswith(suffix) and url:
-                return url, name
+            feed = json.loads(resp.read().decode("utf-8", errors="replace"))
+        app_info = feed.get("app") if isinstance(feed, dict) else None
+        app_ver = str(app_info.get("version") or "").strip().lstrip("v") if isinstance(app_info, dict) else ""
+        base_dl = (
+            f"https://github.com/Niko1221/Strata/releases/download/v{app_ver}/"
+            if app_ver
+            else "https://github.com/Niko1221/Strata/releases/latest/download/"
+        )
+        shape_engines = feed.get("shape_engines") if isinstance(feed, dict) else None
+        packages = shape_engines.get("packages") if isinstance(shape_engines, dict) else None
+        if isinstance(packages, list):
+            for pkg in packages:
+                if not isinstance(pkg, dict):
+                    continue
+                if (
+                    str(pkg.get("shape") or "").strip().lower() == "q4_lite"
+                    and str(pkg.get("platform") or "").strip().lower() == "linux-x86_64"
+                    and str(pkg.get("backend") or "").strip().lower() == "cuda"
+                    and str(pkg.get("variant") or "").strip().lower() == cm
+                ):
+                    raw_url = str(pkg.get("url") or pkg.get("download_url") or pkg.get("browser_download_url") or "").strip()
+                    if raw_url:
+                        url = raw_url if raw_url.startswith(("http://", "https://")) else (base_dl + raw_url.lstrip("/"))
+                        fname = str(pkg.get("filename") or pkg.get("name") or "").strip() or os.path.basename(url.split("?")[0])
+                        return url, fname
+    except Exception:
+        pass
+    # 2) Fallback: scan recent GitHub releases (?per_page=5)
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/Niko1221/Strata/releases?per_page=5",
+            headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            rels = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if isinstance(rels, list):
+            for rel in rels:
+                if not isinstance(rel, dict) or rel.get("draft"):
+                    continue
+                for asset in (rel.get("assets") or []):
+                    if not isinstance(asset, dict):
+                        continue
+                    name = str(asset.get("name") or "")
+                    url = str(asset.get("browser_download_url") or "")
+                    if name.startswith("strata-q4-lite-") and name.endswith(suffix) and url:
+                        return url, name
     except Exception:
         pass
     return fallback, os.path.basename(fallback)
@@ -813,8 +874,8 @@ def _build_custom_strata_run_config(
         "--max-ctx", str(int(ctx_size)),
     ]
     kv_low = str(kv_cache_type or "").strip().lower()
-    if kv_low in {"q8_0", "int8", "f16", "fp16"}:
-        args.extend(["--kv", "int8" if kv_low in {"q8_0", "int8"} else "fp16"])
+    if kv_low in {"q8_0", "int8", "f16", "fp16", "k8v4"}:
+        args.extend(["--kv", _map_strata_kv(kv_low)])
     if vision_path and os.path.isfile(vision_path):
         args.extend(["--vision", str(vision_path)])
     exe_dir = os.path.dirname(str(exe_path))
@@ -845,6 +906,159 @@ def _build_custom_strata_run_config(
         json.dump(cfg, wf, ensure_ascii=False, indent=2)
     os.replace(tmp_p, cfg_path)
     return cfg_path, cfg
+
+
+_QWEN4_ENGRAM_SKIP_SHARD2_REPOS = frozenset({
+    "unsloth/qwen4-35b-a3b-gguf",
+    "sc117/qwen4-35b-a3b-abliterated-ud-gguf",
+    "nokeepai/qwen4-35b-a3b-unbound-gguf",
+    "atomicchat/qwen4-35b-a3b-uncensored-gguf",
+    "os-software/qwen4-35b-a3b-uncensored-heretic-v2-gguf",
+    "ista-daslab/qwen4-35b-a3b-gsq-rco-gguf",
+})
+
+_QWEN4_SHARED_ENGRAM_SPECS = {
+    "q8_0": {
+        "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+        "rel_path": "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+        "size_gb": 20.3,
+        "min_valid_bytes": int(15 * 1024**3),
+        "label": "高准确 Q8_0 (20.3G)",
+    },
+    "bf16": {
+        "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
+        "rel_path": "engram/Qwen4-35B-A3B-engram-BF16.gguf_file",
+        "size_gb": 38.2,
+        "min_valid_bytes": int(30 * 1024**3),
+        "label": "满血无损 BF16 (38.2G)",
+    },
+}
+
+
+def _apply_engram_skip_shard2_filters(model_repo, patterns, qwen4_engram_precision, ignore_patterns=None):
+    """When Q8_0/BF16 shared Engram is selected on whitelisted repos, skip 00002-of-00002.gguf and repo engram/ngram."""
+    prec = str(qwen4_engram_precision or "default").strip().lower()
+    repo_low = str(model_repo or "").strip().lower()
+    base_patterns = list(patterns or [])
+    base_ignores = list(ignore_patterns or [])
+    if prec not in _QWEN4_SHARED_ENGRAM_SPECS or repo_low not in _QWEN4_ENGRAM_SKIP_SHARD2_REPOS:
+        return base_patterns, base_ignores, False
+    filtered = []
+    for p in base_patterns:
+        pl = str(p or "").strip().lower().replace("\\", "/")
+        if not pl:
+            continue
+        if "00002-of-00002" in pl or pl.startswith(("ngram/", "engram/")) or "/ngram/" in pl or "/engram/" in pl:
+            continue
+        filtered.append(p)
+    if not filtered:
+        filtered = base_patterns
+    extra_ignores = [
+        "*-00002-of-00002.gguf",
+        "*/*-00002-of-00002.gguf",
+        "ngram/*",
+        "engram/*",
+    ]
+    merged_ignores = list(base_ignores)
+    for ig in extra_ignores:
+        if ig not in merged_ignores:
+            merged_ignores.append(ig)
+    return filtered, merged_ignores, True
+
+
+def _ensure_engram_gguf_symlink(engram_path):
+    """Create a sibling .gguf symlink next to .gguf_file for double safety with tooling expecting .gguf."""
+    if not engram_path or not str(engram_path).lower().endswith(".gguf_file"):
+        return ""
+    link_path = str(engram_path)[:-len("_file")]
+    if os.path.exists(link_path) or os.path.islink(link_path):
+        return link_path
+    try:
+        os.symlink(engram_path, link_path)
+        return link_path
+    except OSError:
+        return ""
+
+
+class _EngramDiskSpaceError(RuntimeError):
+    """Raised when Colab node disk space is insufficient for shared Qwen4 Q8_0/BF16 Engram."""
+
+
+def _cleanup_stale_shared_engram_symlinks(repo_model_dir):
+    """Remove stale 00002-of-00002.gguf symlinks pointing into _shared_qwen4_engram when returning to default precision."""
+    if not repo_model_dir or not os.path.isdir(repo_model_dir):
+        return
+    for root_d, _, fnames in os.walk(repo_model_dir):
+        for fn in fnames:
+            if not fn.lower().endswith("-00002-of-00002.gguf"):
+                continue
+            fp = os.path.join(root_d, fn)
+            if os.path.islink(fp):
+                try:
+                    target = os.readlink(fp)
+                    if "_shared_qwen4_engram" in target.replace("\\", "/"):
+                        os.unlink(fp)
+                except OSError:
+                    pass
+
+
+def _ensure_shared_qwen4_engram_file(precision, prune_fn=None):
+    """Ensure shared Qwen4 Q8_0/BF16 Engram file exists under {MODEL_DIR}/_shared_qwen4_engram with disk pre-check."""
+    prec = str(precision or "default").strip().lower()
+    spec = _QWEN4_SHARED_ENGRAM_SPECS.get(prec)
+    if not spec:
+        return ""
+    shared_dir = f"{MODEL_DIR}/_shared_qwen4_engram"
+    os.makedirs(shared_dir, exist_ok=True)
+    rel_path = spec["rel_path"]
+    target_path = os.path.join(shared_dir, rel_path)
+    min_valid = int(spec["min_valid_bytes"])
+    if os.path.isfile(target_path) and os.path.getsize(target_path) >= min_valid:
+        link_path = _ensure_engram_gguf_symlink(target_path)
+        write_status(
+            "downloading_model",
+            f"复用节点缓存的共享 Qwen4 Engram 知识表（{spec['label']} · 免重复下载）...",
+            progress={"phase": "downloading_model", "phase_label": f"复用共享 Engram ({prec.upper()})", "percent": 100.0, "overall_percent": 58.0},
+        )
+        return link_path if (link_path and os.path.isfile(link_path)) else target_path
+
+    need_gb = float(spec["size_gb"]) + 2.0
+    try:
+        free_gb = shutil.disk_usage(MODEL_DIR).free / (1024 ** 3)
+    except Exception:
+        free_gb = need_gb + 1.0
+    if free_gb < need_gb and callable(prune_fn):
+        try:
+            prune_fn(min_free_gb=need_gb)
+        except Exception:
+            pass
+        try:
+            free_gb = shutil.disk_usage(MODEL_DIR).free / (1024 ** 3)
+        except Exception:
+            pass
+    if free_gb < need_gb:
+        raise _EngramDiskSpaceError(
+            f"节点剩余磁盘空间不足以拉取共享 Qwen4 Engram 知识表（{spec['label']}）："
+            f"当前仅剩 {free_gb:.1f} GiB，需至少 {need_gb:.1f} GiB（请切回「默认极速 (10.7G)」或使用 Pro 高配磁盘节点）"
+        )
+
+    write_status(
+        "downloading_model",
+        f"正在拉取共享 Qwen4 Engram 知识表（{spec['label']} · 首次拉取后同节点切换不同 Qwen4 版本直接复用）...",
+        progress={"phase": "downloading_model", "phase_label": f"下载共享 Engram ({prec.upper()})", "percent": 2.0, "overall_percent": 54.0},
+    )
+    _snapshot_download_with_progress(
+        repo_id=spec["repo_id"],
+        allow_patterns=[rel_path],
+        local_dir=shared_dir,
+        label=f"共享 Qwen4 Engram ({spec['label']})",
+        overall_start=54.0,
+        overall_end=60.0,
+    )
+    if not (os.path.isfile(target_path) and os.path.getsize(target_path) >= min_valid):
+        raise RuntimeError(f"共享 Qwen4 Engram 文件下载不完整或缺失：{target_path}")
+    link_path = _ensure_engram_gguf_symlink(target_path)
+    return link_path if (link_path and os.path.isfile(link_path)) else target_path
 
 
 def _find_external_ple_file(repo_model_dir, model_file):
@@ -970,6 +1184,8 @@ def _build_strata_setup_cmd(
     api_key,
     strata_data,
     cuda_mode,
+    local_strata_pack="",
+    mtp_sidecar="",
 ):
     cmd = [
         bundled_py,
@@ -992,6 +1208,10 @@ def _build_strata_setup_cmd(
         cmd.extend(["--api-key", str(api_key)])
     if strata_format == "native_strata":
         cmd.extend(["--ple", "q4"])
+        if local_strata_pack:
+            cmd.extend(["--gguf-dir", str(local_strata_pack)])
+        if mtp_sidecar and int(mtp_draft_max or 0) > 0:
+            cmd.extend(["--mtp-sidecar", str(mtp_sidecar)])
     else:
         cmd.extend([
             "--gguf-dir", os.path.dirname(str(shard1)),
@@ -1131,6 +1351,15 @@ def _locate_and_patch_strata_run_config(
         except (TypeError, ValueError):
             spec_val = 4
 
+        orig_spec_val = None
+        for idx, tok in enumerate(args):
+            if str(tok) == "--spec" and idx + 1 < len(args):
+                try:
+                    orig_spec_val = max(2, int(args[idx + 1]))
+                except (TypeError, ValueError):
+                    orig_spec_val = 2
+                break
+
         cleaned_args = _strip_strata_flags(args)
         cleaned_user_args = _strip_strata_flags(cfg.get("user_args") if isinstance(cfg.get("user_args"), list) else [])
 
@@ -1159,6 +1388,11 @@ def _locate_and_patch_strata_run_config(
             cfg["mtp"] = False
             cfg["qwen4_mtp_mode"] = "off"
             cfg.pop("qwen4_mtp_spec", None)
+
+        # Strata v0.2.32 unified main engine requires --spec T (T >= 2) alongside --native for native (IQ) packs
+        if "--native" in cleaned_args and "--spec" not in cleaned_args:
+            native_spec = spec_val if draft_mode == "mtp" else (orig_spec_val or 2)
+            cleaned_args.extend(["--spec", str(max(2, native_spec))])
 
         cfg["args"] = cleaned_args
         if cleaned_user_args:
@@ -1201,8 +1435,8 @@ def _listen_pids(port):
 def _kill_stale_strata():
     if os.name == "nt":
         return
-    # NOTE: the server runs as `python3.12 .../strata.py serve`, so a plain `strata serve` pattern never matches
-    for pat in (["pkill", "-f", "strata(.py)? serve"], ["pkill", "-x", "strata-q4-lite"]):
+    # NOTE: the server runs as `python3.12 .../strata.py serve`; v0.2.32 unified engine binary is `strata`
+    for pat in (["pkill", "-f", "strata(.py)? serve"], ["pkill", "-x", "strata-q4-lite"], ["pkill", "-x", "strata"]):
         try:
             subprocess.run(pat, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL, timeout=5)
         except Exception:
@@ -1277,6 +1511,8 @@ def _run_strata_pro_beta(
     strata_format="auto",
     qwen4_variant="",
     strata_pack_tier="auto",
+    qwen4_engram_precision="default",
+    prune_fn=None,
     fallback_note_out=None,
 ):
     strata_home = os.path.join(WORK_DIR, "strata_home")
@@ -1319,7 +1555,16 @@ def _run_strata_pro_beta(
         )
         return None
 
-    cuda_mode, cuda_note = _select_strata_cuda_mode(stats.get("driver_version"))
+    engram_prec = str(qwen4_engram_precision or "default").strip().lower()
+    if engram_prec not in {"default", "q8_0", "bf16"}:
+        engram_prec = "default"
+    if eff_format == "gguf" and engram_prec in {"q8_0", "bf16"}:
+        return _fallback(
+            f"Strata GGUF 模式不支持混搭高精度共享 Engram ({engram_prec.upper()} · 上游 Issue #9111)，已自动切换至 llama.cpp 通过 --ple 加载（白名单仓跳过 00002 分片）",
+            cleanup=False,
+        )
+
+    cuda_mode, cuda_note = _select_strata_cuda_mode(stats.get("driver_version"), stats.get("gpu_name"))
     if cuda_mode == "fallback":
         return _fallback(cuda_note, cleanup=False)
 
@@ -1437,19 +1682,27 @@ def _run_strata_pro_beta(
                 except OSError:
                     pass
 
+            use_shared_high_engram = engram_prec in {"q8_0", "bf16"}
             native_patterns = [
                 remote_pack_file,
-                "Qwen4-35B-A3B-PLE-Q4.gguf",
                 "tokenizer/*",
             ]
+            if not use_shared_high_engram:
+                native_patterns.append("Qwen4-35B-A3B-PLE-Q4.gguf")
             if strata_drafting != "off":
                 native_patterns.append(remote_mtp_file)
             if enable_vision:
                 native_patterns.append("Qwen4-35B-A3B-Vision.strata")
 
+            ple_desc = f"共享高精度 Engram ({engram_prec.upper()})" if use_shared_high_engram else "PLE-Q4"
+            if use_shared_high_engram:
+                # Fail fast on low disk BEFORE downloading the multi-GB .strata pack
+                ple_fp = _ensure_shared_qwen4_engram_file(engram_prec, prune_fn=prune_fn)
+            else:
+                ple_fp = os.path.join(native_dir, "Qwen4-35B-A3B-PLE-Q4.gguf")
             write_status(
                 "downloading_model",
-                f"正在拉取 Strata 原生权重 {remote_pack_file} + PLE-Q4（免转换 · 对 12.7GB 内存友好）...",
+                f"正在拉取 Strata 原生权重 {remote_pack_file}（{ple_desc} · 免转换）...",
                 engine="strata",
                 progress={"phase": "downloading_model", "phase_label": f"下载原生 .strata ({pack_label})", "percent": 2.0, "overall_percent": 16.0},
             )
@@ -1457,16 +1710,15 @@ def _run_strata_pro_beta(
                 repo_id=native_spec["repo_id"],
                 allow_patterns=native_patterns,
                 local_dir=native_dir,
-                label=f"{remote_pack_file} + PLE-Q4",
+                label=f"{remote_pack_file} ({ple_desc})",
                 overall_start=16.0,
                 overall_end=58.0,
             )
             target_pack_fp = os.path.join(native_dir, remote_pack_file)
             mtp_remote_fp = os.path.join(native_dir, remote_mtp_file)
-            ple_fp = os.path.join(native_dir, "Qwen4-35B-A3B-PLE-Q4.gguf")
             vision_fp = os.path.join(native_dir, "Qwen4-35B-A3B-Vision.strata") if enable_vision else ""
             tokenizer_dir = os.path.join(native_dir, "tokenizer")
-            is_custom_strata_pack = (remote_pack_file != os.path.basename(canonical_pack))
+            is_custom_strata_pack = (remote_pack_file != os.path.basename(canonical_pack)) or use_shared_high_engram
             if not is_custom_strata_pack:
                 mtp_local_fp = os.path.join(native_dir, "Qwen4-35B-A3B-MTP.strata")
                 if os.path.isfile(mtp_remote_fp) and not os.path.isfile(mtp_local_fp):
@@ -1514,16 +1766,15 @@ def _run_strata_pro_beta(
             custom_label = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(model_alias or "qwen4-custom")).strip("-").lower()[:40] or "qwen4-custom"
             prefer_substr = "custom-"
 
-        custom_direct_cfg_path = ""
-        if eff_format == "native_strata" and locals().get("is_custom_strata_pack"):
+        def _direct_q4_lite_launch():
             exe_path = _find_strata_q4_lite_exe(strata_home)
             if not exe_path:
                 try:
                     exe_path = _download_strata_q4_lite_engine(strata_home, cuda_mode=cuda_mode)
                 except Exception as dl_exc:
-                    return _fallback(f"直下 strata-q4-lite 引擎失败: {dl_exc}", cleanup=False)
+                    return "", f"直下 strata-q4-lite 引擎失败: {dl_exc}"
             if not exe_path:
-                return _fallback(f"未找到 strata-q4-lite 引擎二进制以直启 {remote_pack_file}", cleanup=False)
+                return "", f"未找到 strata-q4-lite 引擎二进制以直启 {remote_pack_file}"
             exe_dir = os.path.dirname(exe_path)
             if exe_dir:
                 prev_ld = env.get("LD_LIBRARY_PATH") or ""
@@ -1537,8 +1788,8 @@ def _run_strata_pro_beta(
                     out_parent=os.path.join(native_dir, "strata_tok_out"),
                 )
             except Exception as tok_exc:
-                return _fallback(f"转换 Strata Qwen4 词表失败: {tok_exc}", cleanup=False)
-            custom_direct_cfg_path, _ = _build_custom_strata_run_config(
+                return "", f"转换 Strata Qwen4 词表失败: {tok_exc}"
+            cfg_p, _ = _build_custom_strata_run_config(
                 strata_home=strata_home,
                 exe_path=exe_path,
                 pack_path=target_pack_fp,
@@ -1555,8 +1806,17 @@ def _run_strata_pro_beta(
                 port=port,
                 strata_build=strata_build,
             )
+            return cfg_p, ""
+
+        custom_direct_cfg_path = ""
+        use_direct_q4_lite = bool(eff_format == "native_strata" and locals().get("use_shared_high_engram"))
+        if use_direct_q4_lite:
+            custom_direct_cfg_path, direct_err = _direct_q4_lite_launch()
+            if direct_err:
+                return _fallback(direct_err, cleanup=False)
             prefer_substr = os.path.basename(custom_direct_cfg_path).lower()
         else:
+            is_third_party_pack = bool(eff_format == "native_strata" and locals().get("is_custom_strata_pack"))
             setup_cmd = _build_strata_setup_cmd(
                 bundled_py=bundled_py,
                 setup_py=setup_py,
@@ -1573,10 +1833,12 @@ def _run_strata_pro_beta(
                 api_key=api_key,
                 strata_data=strata_data,
                 cuda_mode=cuda_mode,
+                local_strata_pack=(target_pack_fp if is_third_party_pack else ""),
+                mtp_sidecar=(mtp_remote_fp if (is_third_party_pack and strata_drafting != "off" and os.path.isfile(mtp_remote_fp)) else ""),
             )
 
             prep_desc = (
-                f"正在装配 Strata 原生引擎与配置（{strata_build} · {cuda_mode.upper()} · 拉取签名 CUDA 引擎）..."
+                f"正在装配 Strata v0.2.32 主引擎与配置（{strata_build} · {cuda_mode.upper()} · 拉取签名 CUDA 引擎）..."
                 if eff_format == "native_strata"
                 else f"正在执行 Strata GGUF 装配（拉取签名 CUDA 引擎 + 切分 40 层主干 + 构建专家包 + 提取内置 MTP · 约 1~3 分钟）..."
             )
@@ -1639,7 +1901,18 @@ def _run_strata_pro_beta(
                         tail = " | ".join(lines[-3:])[-400:]
                 except Exception:
                     pass
-                return _fallback(f"Strata setup.py 装配退出 (code={setup_rc}): {tail or '请检查 strata_setup.log'}", cleanup=True)
+                if is_third_party_pack:
+                    # Smooth fallback to direct strata-q4-lite-0.1.81 if main-engine prep fails (e.g. tight disk)
+                    custom_direct_cfg_path, direct_err = _direct_q4_lite_launch()
+                    if not direct_err and custom_direct_cfg_path:
+                        prefer_substr = os.path.basename(custom_direct_cfg_path).lower()
+                    else:
+                        return _fallback(
+                            f"Strata 主引擎装配退出 (code={setup_rc}: {tail or '见 strata_setup.log'})，且 q4-lite 回退失败: {direct_err}",
+                            cleanup=True,
+                        )
+                else:
+                    return _fallback(f"Strata setup.py 装配退出 (code={setup_rc}): {tail or '请检查 strata_setup.log'}", cleanup=True)
 
         try:
             strata_np = max(1, min(int(CFG.get("n_parallel") or 1), 4))
@@ -1918,6 +2191,8 @@ def _run_strata_pro_beta(
             progress={"phase": "ready", "phase_label": "服务就绪", "percent": 100.0, "overall_percent": 100.0},
         )
         return 0
+    except _EngramDiskSpaceError:
+        raise
     except Exception as exc:
         return _fallback(str(exc), cleanup=True)
 
@@ -1982,7 +2257,7 @@ def main():
         lora_file = str(CFG.get("lora_file") or "").strip().replace("\\", "/")
         lora_scale = max(0.1, min(float(CFG.get("lora_scale") or 1.0), 2.0))
         kv_cache_type = str(CFG.get("kv_cache_type") or "q8_0").strip().lower()
-        if kv_cache_type not in {"q8_0", "q4_0", "f16"}:
+        if kv_cache_type not in {"q8_0", "k8v4", "q4_0", "f16"}:
             kv_cache_type = "q8_0"
         sampling_profile = str(CFG.get("sampling_profile") or "chat").strip().lower()
         if sampling_profile not in {"chat", "coding"}:
@@ -1997,6 +2272,54 @@ def main():
         repo_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", model_repo).strip("_") or "qwen4"
         repo_model_dir = f"{MODEL_DIR}/{repo_slug}"
         os.makedirs(repo_model_dir, exist_ok=True)
+
+        def _prune_old_caches_if_low_disk(min_free_gb=28.0):
+            try:
+                free_gb = shutil.disk_usage(MODEL_DIR).free / (1024 ** 3)
+            except Exception:
+                return
+            if free_gb >= min_free_gb:
+                return
+            keep_llama = {f"llama-{llama_tag}", f"cudart-llama-{llama_tag}-bin-ubuntu-cuda-12.8-x64"}
+            try:
+                for nm in os.listdir(LLAMA_DIR):
+                    if nm in keep_llama:
+                        continue
+                    fp = os.path.join(LLAMA_DIR, nm)
+                    if os.path.isdir(fp):
+                        shutil.rmtree(fp, ignore_errors=True)
+                    else:
+                        try:
+                            os.remove(fp)
+                        except OSError:
+                            pass
+            except Exception:
+                pass
+            try:
+                for nm in os.listdir(MODEL_DIR):
+                    if nm in {repo_slug, "_mmproj", "_mtp", "_lora", "_shared_qwen4_engram"}:
+                        continue
+                    fp = os.path.join(MODEL_DIR, nm)
+                    if os.path.isdir(fp):
+                        shutil.rmtree(fp, ignore_errors=True)
+            except Exception:
+                pass
+            try:
+                if shutil.disk_usage(MODEL_DIR).free / (1024 ** 3) >= min_free_gb:
+                    return
+                q_keep = {quant.lower(), quant.lower().split("/")[0]}
+                for nm in os.listdir(repo_model_dir):
+                    fp = os.path.join(repo_model_dir, nm)
+                    if os.path.isdir(fp) and nm.lower() not in q_keep and nm.lower() != "mtp":
+                        shutil.rmtree(fp, ignore_errors=True)
+            except Exception:
+                pass
+
+        qwen4_engram_precision = str(CFG.get("qwen4_engram_precision") or "default").strip().lower()
+        if qwen4_engram_precision not in {"default", "q8_0", "bf16"}:
+            qwen4_engram_precision = "default"
+        if not is_qwen4:
+            qwen4_engram_precision = "default"
 
         engine_name = str(CFG.get("engine") or "llama.cpp").strip().lower()
         strata_fallback_notes = []
@@ -2018,6 +2341,8 @@ def main():
                 strata_format=str(CFG.get("strata_format") or "auto"),
                 qwen4_variant=str(CFG.get("qwen4_variant") or ""),
                 strata_pack_tier=str(CFG.get("strata_pack_tier") or "auto"),
+                qwen4_engram_precision=qwen4_engram_precision,
+                prune_fn=_prune_old_caches_if_low_disk,
                 fallback_note_out=strata_fallback_notes,
             )
             if strata_rc is not None:
@@ -2103,58 +2428,36 @@ def main():
         )
         _ensure_hf_transfer_deps()
 
-        def _prune_old_caches_if_low_disk(min_free_gb=28.0):
-            try:
-                free_gb = shutil.disk_usage(MODEL_DIR).free / (1024 ** 3)
-            except Exception:
-                return
-            if free_gb >= min_free_gb:
-                return
-            keep_llama = {f"llama-{llama_tag}", f"cudart-llama-{llama_tag}-bin-ubuntu-cuda-12.8-x64"}
-            try:
-                for nm in os.listdir(LLAMA_DIR):
-                    if nm in keep_llama:
-                        continue
-                    fp = os.path.join(LLAMA_DIR, nm)
-                    if os.path.isdir(fp):
-                        shutil.rmtree(fp, ignore_errors=True)
-                    else:
-                        try:
-                            os.remove(fp)
-                        except OSError:
-                            pass
-            except Exception:
-                pass
-            try:
-                for nm in os.listdir(MODEL_DIR):
-                    if nm in {repo_slug, "_mmproj", "_mtp", "_lora"}:
-                        continue
-                    fp = os.path.join(MODEL_DIR, nm)
-                    if os.path.isdir(fp):
-                        shutil.rmtree(fp, ignore_errors=True)
-            except Exception:
-                pass
-            try:
-                if shutil.disk_usage(MODEL_DIR).free / (1024 ** 3) >= min_free_gb:
-                    return
-                q_keep = {quant.lower(), quant.lower().split("/")[0]}
-                for nm in os.listdir(repo_model_dir):
-                    fp = os.path.join(repo_model_dir, nm)
-                    if os.path.isdir(fp) and nm.lower() not in q_keep and nm.lower() != "mtp":
-                        shutil.rmtree(fp, ignore_errors=True)
-            except Exception:
-                pass
-
         _prune_old_caches_if_low_disk()
 
         patterns = list(download_patterns)
         same_mmproj_repo = bool(enable_vision and mmproj_file_name and mmproj_repo.lower() == model_repo.lower())
         if same_mmproj_repo and mmproj_file_name not in patterns:
             patterns.append(mmproj_file_name)
+        dl_ignores = ["MTP/*", "mtp_patch/*", "*LoRA*", "*lora*"]
+        skipped_engram_shard2 = False
+        shared_ple_override = ""
+        if is_qwen4 and qwen4_engram_precision in {"q8_0", "bf16"}:
+            # Ensure shared high-precision Engram (with disk pre-check) BEFORE downloading the main GGUF
+            shared_ple_override = _ensure_shared_qwen4_engram_file(
+                qwen4_engram_precision,
+                prune_fn=_prune_old_caches_if_low_disk,
+            )
+            patterns, dl_ignores, skipped_engram_shard2 = _apply_engram_skip_shard2_filters(
+                model_repo, patterns, qwen4_engram_precision, ignore_patterns=dl_ignores
+            )
+            if skipped_engram_shard2:
+                write_status(
+                    "downloading_model",
+                    f"已启用共享高精度 Engram ({qwen4_engram_precision.upper()})，自动跳过原仓 00002-of-00002.gguf（省 10.7 GiB 磁盘与下载）...",
+                    progress={"phase": "downloading_model", "phase_label": "跳过 00002 主权重下载", "percent": 1.0, "overall_percent": 15.5},
+                )
+        elif is_qwen4:
+            _cleanup_stale_shared_engram_symlinks(repo_model_dir)
         _snapshot_download_with_progress(
             repo_id=model_repo,
             allow_patterns=patterns,
-            ignore_patterns=["MTP/*", "mtp_patch/*", "*LoRA*", "*lora*"],
+            ignore_patterns=dl_ignores,
             local_dir=repo_model_dir,
             label=f"{model_repo} ({quant}){vision_note}",
             overall_start=16.0,
@@ -2299,7 +2602,9 @@ def main():
         except Exception:
             help_text = ""
 
-        ple_file = _find_external_ple_file(repo_model_dir, model_file) if is_qwen4 else ""
+        ple_file = shared_ple_override
+        if not ple_file:
+            ple_file = _find_external_ple_file(repo_model_dir, model_file) if is_qwen4 else ""
         if is_qwen4 and (not ple_file) and model_file and ("-00001-of-" not in os.path.basename(model_file).lower()):
             try:
                 m_sz = os.path.getsize(model_file)
@@ -2333,7 +2638,14 @@ def main():
             idx_tag = base1.lower().find("-00001-of-")
             if idx_tag > 0:
                 link_s2 = os.path.join(os.path.dirname(model_file), base1[:idx_tag] + "-00002-of-00002.gguf")
-                if not os.path.exists(link_s2):
+                if os.path.islink(link_s2):
+                    try:
+                        if os.path.realpath(link_s2) != os.path.realpath(ple_file):
+                            os.unlink(link_s2)
+                            os.symlink(ple_file, link_s2)
+                    except OSError:
+                        pass
+                elif not os.path.exists(link_s2):
                     try:
                         os.symlink(ple_file, link_s2)
                     except OSError:
@@ -2428,7 +2740,9 @@ def main():
                         if cur_hw.get("vram_total_mb")
                         else ""
                     )
-                    if use_mtp and _is_ngram_spec(cfg_spec_type):
+                    if eff_moe_mib > 0 and use_mtp:
+                        mtp_tag = "MTP=已因MoE卸载自动关闭"
+                    elif use_mtp and _is_ngram_spec(cfg_spec_type):
                         mtp_tag = f"{cfg_spec_type} n={mtp_draft_max}"
                     elif use_mtp and cfg_spec_type == "draft-dflash":
                         mtp_tag = f"DFlash n={mtp_draft_max}"

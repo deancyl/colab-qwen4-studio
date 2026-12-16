@@ -539,7 +539,7 @@ class RuntimeManager:
             ctx_size = _opt_int(payload.get("ctx_size"), default_ctx)
             def_vis = False if coding_mode else bool(self.cfg.get("default_enable_vision_free", False))
             enable_vision = bool(payload.get("enable_vision", def_vis))
-            default_kv = "q4_0" if coding_mode else str(self.cfg.get("default_kv_cache_type") or "q8_0")
+            default_kv = "k8v4" if coding_mode else str(self.cfg.get("default_kv_cache_type") or "q8_0")
             default_cache_ram = 2048
         else:
             gpu = str(payload.get("gpu") or "L4").strip().upper()
@@ -563,7 +563,7 @@ class RuntimeManager:
         ctx_size = max(2048, min(ctx_size, 131072))
 
         kv_cache_type = str(payload.get("kv_cache_type") or default_kv).strip().lower()
-        if kv_cache_type not in {"q8_0", "q4_0", "f16"}:
+        if kv_cache_type not in {"q8_0", "k8v4", "q4_0", "f16"}:
             raise ValueError(f"不支持的 KV Cache 量化类型: {kv_cache_type}")
 
         default_sampling = "coding" if coding_mode else str(self.cfg.get("default_sampling_profile") or "chat")
@@ -680,6 +680,12 @@ class RuntimeManager:
         if raw_strata_pack_tier not in {"auto", "v2", "v3"}:
             raise ValueError(f"不支持的 Strata 权重包代际: {raw_strata_pack_tier}")
         strata_pack_tier = raw_strata_pack_tier if engine == "strata" else "auto"
+        raw_engram_precision = str(
+            payload.get("qwen4_engram_precision") or self.cfg.get("default_qwen4_engram_precision") or "default"
+        ).strip().lower()
+        if raw_engram_precision not in {"default", "q8_0", "bf16"}:
+            raise ValueError(f"不支持的 Qwen4 Engram 知识表精度: {raw_engram_precision}")
+        qwen4_engram_precision = raw_engram_precision if is_qwen4 else "default"
         default_drafting = "mtp" if mode == "pro" else "off"
         raw_strata_drafting = str(
             payload.get("strata_drafting") or self.cfg.get("default_strata_drafting") or default_drafting
@@ -768,6 +774,7 @@ class RuntimeManager:
             "engine": engine,
             "strata_format": strata_format,
             "strata_pack_tier": strata_pack_tier,
+            "qwen4_engram_precision": qwen4_engram_precision,
             "strata_ple_mode": strata_ple_mode,
             "strata_drafting": strata_drafting,
             "strata_mtp_spec": strata_mtp_spec,
@@ -899,6 +906,7 @@ class RuntimeManager:
                 "engine": plan["engine"],
                 "strata_format": plan.get("strata_format") or "auto",
                 "strata_pack_tier": plan.get("strata_pack_tier") or "auto",
+                "qwen4_engram_precision": plan.get("qwen4_engram_precision") or "default",
                 "strata_ple_mode": plan.get("strata_ple_mode") or "mmap",
                 "strata_drafting": plan.get("strata_drafting") or "",
                 "strata_mtp_spec": int(plan.get("strata_mtp_spec") or 2),
@@ -1165,6 +1173,7 @@ class RuntimeManager:
             "qwen4_variant": str(plan.get("qwen4_variant") or ""),
             "strata_format": str(plan.get("strata_format") or "auto"),
             "strata_pack_tier": str(plan.get("strata_pack_tier") or "auto"),
+            "qwen4_engram_precision": str(plan.get("qwen4_engram_precision") or "default"),
             "strata_ple_mode": str(plan.get("strata_ple_mode") or "mmap"),
             "strata_drafting": str(plan.get("strata_drafting") or ("mtp" if plan.get("mode") == "pro" else "off")),
             "strata_mtp_spec": int(plan.get("strata_mtp_spec") or 2),

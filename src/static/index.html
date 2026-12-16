@@ -481,7 +481,7 @@
                   <input id="qwen4-var-unbound" type="radio" name="qwen4-variant" value="unbound">
                   <span class="variant-radio-copy">
                     <strong>⚡ Unbound v1.2 无审查（新推荐）</strong>
-                    <small>预计质量 ★★★★★（拒答 0.5% · 去 AI 味） · 实测 35–42 tok/s</small>
+                    <small>预计质量 ★★★★★（拒答 0.5% · 去 AI 味） · 实测 37–50 tok/s</small>
                     <span class="variant-cap-tags">
                       <span class="cap-tag cap-warn">无审查 0.5%</span>
                       <span class="cap-tag cap-ok">看图/截图</span>
@@ -553,6 +553,14 @@
                     <option value="auto">自动（免费选速度 · Pro 选质量）</option>
                     <option value="v2">速度优先（v2 · 实测 29–39 tok/s）</option>
                     <option value="v3">质量优先（v3 · 精度更高 · 建议实测）</option>
+                  </select>
+                </label>
+                <label id="wrap-qwen4-engram-precision" class="inline-select-chip" for="qwen4-engram-precision" style="display:inline-flex;align-items:center;gap:6px;font-size:12px;">
+                  <span>知识表精度 (Engram)：</span>
+                  <select id="qwen4-engram-precision" class="input-ctrl" style="width:auto;min-width:210px;padding:4px 8px;font-size:12px;">
+                    <option value="default">默认极速 (10.7G · 省下载)</option>
+                    <option value="q8_0">高准确 Q8_0 (20.3G · 共享复用)</option>
+                    <option value="bf16">满血无损 BF16 (38.2G · 共享复用)</option>
                   </select>
                 </label>
               </div>
@@ -682,7 +690,8 @@
                 <label>
                   <span>KV Cache 显存量化</span>
                   <select id="deploy-kv-cache" class="input-ctrl">
-                    <option value="q4_0" selected>q4_0（极限省显存 · T4 推荐）</option>
+                    <option value="k8v4" selected>k8v4（K=q8_0 + V=q4_0 · 省显存保精度 · T4 推荐）</option>
+                    <option value="q4_0">q4_0（极限省显存 · 仅压线兜底）</option>
                     <option value="q8_0">q8_0（质量/显存平衡）</option>
                     <option value="f16">f16（高精度 · 仅大显存推荐）</option>
                   </select>
