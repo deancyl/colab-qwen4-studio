@@ -9952,5 +9952,242 @@ class V025StrataAndQwen4EngramTests(unittest.TestCase):
             self.assertGreaterEqual(int(patched_off["args"][patched_off["args"].index("--spec") + 1]), 2)
 
 
+class V026ProvisioningQueueAndGuardTests(unittest.TestCase):
+    def test_01_classify_create_runtime_error_categories(self):
+        from core.runtime_manager import _classify_create_runtime_error
+
+        cat, reason = _classify_create_runtime_error("HTTP 503 NO_RUNTIMES: No GPU backend available")
+        self.assertEqual(cat, "transient_stock")
+        self.assertIn("无空闲库存", reason)
+
+        cat, reason = _classify_create_runtime_error("RESOURCE_EXHAUSTED: rate limited")
+        self.assertEqual(cat, "transient_stock")
+
+        cat, reason = _classify_create_runtime_error("QUOTA_EXCEEDED_USAGE_TIME: cannot currently connect to a GPU due to usage limits")
+        self.assertEqual(cat, "quota_or_auth")
+        self.assertIn("额度", reason)
+
+        cat, reason = _classify_create_runtime_error("401 UNAUTHENTICATED: token expired")
+        self.assertEqual(cat, "quota_or_auth")
+        self.assertIn("登录", reason)
+
+        cat, reason = _classify_create_runtime_error("HTTP 412 TOO_MANY_ACTIVE_RUNTIMES")
+        self.assertEqual(cat, "too_many_active")
+        self.assertIn("活跃", reason)
+
+        cat, reason = _classify_create_runtime_error("Session already exists for account")
+        self.assertEqual(cat, "already_exists")
+
+        cat, reason = _classify_create_runtime_error("unexpected opaque internal boom")
+        self.assertEqual(cat, "other")
+
+    def test_02_stockout_queue_only_retries_transient_accounts_and_skips_quota_exhausted(self):
+        class QueueAdapter(FakeAdapter):
+            def __init__(self):
+                super().__init__()
+                self.attempts: list[str] = []
+
+            def create_runtime(self, *, account: str, **kwargs: Any) -> Dict[str, Any]:
+                self.attempts.append(account)
+                if account == "free-1":
+                    raise RuntimeError("QUOTA_EXCEEDED_USAGE_TIME: usage limits reached")
+                if account == "free-2" and self.attempts.count("free-2") == 1:
+                    raise RuntimeError("NO_RUNTIMES: T4 temporarily out of stock (503)")
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "transport": "kernel_relay", "gpu_name": "Tesla T4"}) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = QueueAdapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={
+                    "deploy_poll_interval_sec": 0.05,
+                    "deploy_timeout_sec": 10.0,
+                    "queue_retry_wait_sec": 0.05,
+                    "queue_max_wait_sec": 5.0,
+                },
+            )
+            try:
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1", "free-2"]})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                st = rt.get_public_status()
+                self.assertEqual(st["stage"], "ready")
+                self.assertEqual(st["account"], "free-2")
+                self.assertEqual(ad.attempts, ["free-1", "free-2", "free-2"])
+                self.assertIn("free-1", st.get("account_cooldowns") or {})
+            finally:
+                rt.shutdown()
+
+    def test_03_all_quota_or_auth_fails_fast_without_queueing(self):
+        import time
+
+        class QuotaFailAdapter(FakeAdapter):
+            def __init__(self):
+                super().__init__()
+                self.attempts: list[str] = []
+
+            def create_runtime(self, *, account: str, **kwargs: Any) -> Dict[str, Any]:
+                self.attempts.append(account)
+                raise RuntimeError("QUOTA_EXCEEDED_USAGE_TIME: no remaining quota")
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = QuotaFailAdapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={
+                    "deploy_poll_interval_sec": 0.05,
+                    "queue_retry_wait_sec": 10.0,
+                    "queue_max_wait_sec": 60.0,
+                },
+            )
+            try:
+                t0 = time.monotonic()
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1", "free-2"]})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=3.0)
+                elapsed = time.monotonic() - t0
+                st = rt.get_public_status()
+                self.assertEqual(st["stage"], "failed")
+                self.assertEqual(ad.attempts, ["free-1", "free-2"])
+                self.assertLess(elapsed, 2.0, "All quota_or_auth failures must fail fast instead of waiting in queue")
+            finally:
+                rt.shutdown()
+
+    def test_04_stockout_queue_cancels_immediately_on_stop(self):
+        import threading
+        import time
+
+        class AlwaysStockoutAdapter(FakeAdapter):
+            def __init__(self):
+                super().__init__()
+                self.first_try_done = threading.Event()
+
+            def create_runtime(self, *, account: str, **kwargs: Any) -> Dict[str, Any]:
+                self.first_try_done.set()
+                raise RuntimeError("503 NO_RUNTIMES: out of stock")
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = AlwaysStockoutAdapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={
+                    "deploy_poll_interval_sec": 0.05,
+                    "queue_retry_wait_sec": 30.0,
+                    "queue_max_wait_sec": 600.0,
+                },
+            )
+            try:
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1"]})
+                self.assertTrue(ad.first_try_done.wait(timeout=2.0))
+                time.sleep(0.1)
+                t0 = time.monotonic()
+                rt.stop_active_runtime(release_colab=False)
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=2.0)
+                self.assertFalse(rt._deploy_thread.is_alive())
+                self.assertLess(time.monotonic() - t0, 1.5, "Stopping during stockout queue wait must cancel immediately")
+            finally:
+                rt.shutdown()
+
+    def test_05_cooldown_accounts_deprioritized_on_next_deploy(self):
+        class CooldownOrderAdapter(FakeAdapter):
+            def __init__(self):
+                super().__init__()
+                self.attempts: list[str] = []
+
+            def create_runtime(self, *, account: str, **kwargs: Any) -> Dict[str, Any]:
+                self.attempts.append(account)
+                if account == "free-1":
+                    raise RuntimeError("401 UNAUTHENTICATED: token expired")
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "transport": "kernel_relay"}) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = CooldownOrderAdapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={"deploy_poll_interval_sec": 0.05, "queue_retry_wait_sec": 0.05},
+            )
+            try:
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1", "free-2"]})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                self.assertEqual(ad.attempts, ["free-1", "free-2"])
+                rt.stop_active_runtime(release_colab=False)
+
+                ad.attempts.clear()
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1", "free-2"]})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                self.assertEqual(ad.attempts, ["free-2"])
+            finally:
+                rt.shutdown()
+
+    def test_06_pro_idle_auto_stop_skips_when_relay_busy(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = FakeAdapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={"heartbeat_interval_sec": 30.0},
+            )
+            stopped_calls: list[bool] = []
+            orig_stop = rt.stop_active_runtime
+
+            def spy_stop(*, release_colab: bool = True):
+                stopped_calls.append(release_colab)
+                return orig_stop(release_colab=release_colab)
+
+            rt.stop_active_runtime = spy_stop  # type: ignore[method-assign]
+            try:
+                with rt._lock:
+                    rt._state.update({
+                        "mode": "pro",
+                        "ready": True,
+                        "account": "pro-1",
+                        "session_name": "qwen4-studio",
+                        "pro_idle_stop_minutes": 1,
+                        "last_activity_at": time.time() - 3600.0,
+                        "last_heartbeat_at": time.time(),
+                    })
+                with rt.relay_busy():
+                    # Directly trigger one check via helper or heartbeat step
+                    did_stop = rt._check_pro_idle_stop_once()
+                    self.assertFalse(did_stop, "Pro idle auto-stop must NOT trigger while relay is busy")
+                    self.assertEqual(stopped_calls, [])
+                    # Activity timestamp should be refreshed when busy
+                    self.assertLess(time.time() - rt._state["last_activity_at"], 5.0)
+
+                # Once idle and not busy, it should trigger stop
+                with rt._lock:
+                    rt._state["last_activity_at"] = time.time() - 3600.0
+                did_stop_idle = rt._check_pro_idle_stop_once()
+                self.assertTrue(did_stop_idle)
+                self.assertEqual(stopped_calls, [True])
+            finally:
+                rt.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

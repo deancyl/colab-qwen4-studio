@@ -1,5 +1,16 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.6 (2026-12-18) — 建卡错误精准分流、多账号池缺货自动排队与 Pro 忙态防误停
+- **建卡失败原因精准分流与账号冷却降权**（`runtime_manager.py`）：
+  - 新增 `_classify_create_runtime_error()`，精准区分 `already_exists`、`transient_stock`（`NO_RUNTIMES` / `503` / `RESOURCE_EXHAUSTED` / `429` 等暂时无库存/限流）、`quota_or_auth`（额度耗尽 / 登录失效 / 账号受限）、`too_many_active`（活跃卡达上限 / `412`）与 `other`；
+  - 对 `quota_or_auth` 账号自动写入 10 分钟内存冷却（`account_cooldowns`），下次多账号池启动时将其稳定降权至候选队尾（不硬删、成功建卡后自动清除冷却），避免反复先撞已耗尽/失效账号。
+- **多账号池条件化缺货自动排队**（`runtime_manager.py`）：
+  - 抽取 `_acquire_runtime_from_pool()`：当一轮账号池扫描结束仍未拿到卡时，仅当池内至少仍有 1 个账号属于 `transient_stock` 才进入后台自动排队（默认每 40 秒重扫一轮、最长 20 分钟，支持 `auto_queue_on_stockout` 开关），后续轮次只重扫暂时没货的账号，自动跳过额度耗尽/失效账号；
+  - 若全池均为额度耗尽或登录失效则立即快速失败、绝不空等；排队期间通过 `cancel_ev.wait()` 支持点「停止」秒级中断。
+- **Pro 闲置自动停机在途任务保护**（`runtime_manager.py`）：
+  - 抽取 `_check_pro_idle_stop_once()`，触发 Pro 闲置停机前先核查 `is_relay_busy()`；若当前有在途推理或 Agent 请求，自动顺延活跃时间戳并跳过本次停机，杜绝长任务中途被误停。
+- **TDD 验证**：新增 `V026ProvisioningQueueAndGuardTests`（6 个专项用例），全量 214 项单元测试与静态编译检查全部通过。
+
 ## v0.2.5 (2026-12-16) — Strata v0.2.32 主引擎统一接入、非对称 K8V4 KV Cache、MoE/MTP 互斥护栏与 Qwen4 Engram 知识表精度一键切换
 - **Strata `v0.2.32` 主引擎（`strata-engine-0.1.81`）统一接入与双 P0 修复**（`remote_qwen4_worker.py`）：
   - 第三方 `.strata` 包（如 `Unbound-Compact.strata` / `Compact-v3.strata`，默认 `PLE-Q4`）现通过 `v0.2.32 setup.py --gguf-dir <pack.strata> --mtp-sidecar <mtp.strata>` 优先装配统一主引擎 `strata-engine-0.1.81`，若磁盘/装配失败自动平滑回退至 `strata-q4-lite-0.1.81`，同步补齐 `pkill -x strata` 进程清理与 native IQ pack 必需 `--spec >= 2` 保留保护；

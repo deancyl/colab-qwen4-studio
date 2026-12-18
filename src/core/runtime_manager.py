@@ -115,6 +115,40 @@ def _is_deterministic_remote_error(err_text: Any) -> bool:
     return any(tok in low for tok in _DETERMINISTIC_REMOTE_ERR_TOKENS)
 
 
+def _classify_create_runtime_error(err_text: Any) -> tuple[str, str]:
+    """Classify Colab runtime provisioning errors for smart multi-account routing & stockout queueing."""
+    low = str(err_text or "").strip().lower()
+    if not low:
+        return "other", "申请失败（未知错误）"
+    if "already exists" in low or "同名会话" in low:
+        return "already_exists", "存在同名在线会话"
+    if any(tok in low for tok in (
+        "too_many_active_runtimes", "too many active", "too many sessions",
+        "活跃运行时", "会话数已达上限", "http 412", "status 412", "412 ",
+    )):
+        return "too_many_active", "活跃运行时已达上限（请释放闲置会话或换号）"
+    if any(tok in low for tok in (
+        "unauthenticated", "invalid_grant", "token expired", "unauthorized",
+        "access_token_scope_insufficient", "service_disabled", "401", "登录状态失效", "授权失效",
+    )):
+        return "quota_or_auth", "账号登录/授权已失效（请重新绑定登录）"
+    if any(tok in low for tok in ("denylisted", "permission_denied", "403", "被限制使用")):
+        return "quota_or_auth", "账号权限受限或被风控限制"
+    if any(tok in low for tok in (
+        "quota_exceeded", "usage_time", "usage limit", "usage limits",
+        "cannot currently connect to a gpu due to usage", "compute units", "额度已用完", "额度不足", "配额",
+    )):
+        return "quota_or_auth", "该账号 GPU 使用额度已耗尽"
+    if any(tok in low for tok in (
+        "no_runtimes", "resource_exhausted", "no backend", "no gpu", "no_gpu",
+        "out of stock", "temporarily unavailable", "unavailable", "failed_precondition",
+        "capacity", "503", "502", "504", "429", "too many requests",
+        "deadline_exceeded", "timed out", "timeout", "没货", "无可用",
+    )):
+        return "transient_stock", "当前显卡暂时无空闲库存或触发限流"
+    return "other", "申请失败（请查看日志详情）"
+
+
 _STAGE_PLAIN_MAP = {
     "idle": "待机中（尚未连接推理引擎）",
     "provisioning": "正在向 Google Colab 申请 GPU 算力节点...",
@@ -179,6 +213,7 @@ class RuntimeManager:
         self._hb_consecutive_failures = 0
         self._hb_next_retry_at = 0.0
         self._relay_inflight = 0
+        self._account_cooldowns: Dict[str, Dict[str, Any]] = {}
         self._logs: List[Dict[str, Any]] = []
         self._log_seq = 0
 
@@ -322,11 +357,51 @@ class RuntimeManager:
         with self._lock:
             return self._relay_inflight > 0
 
+    def _mark_account_cooldown(self, account: str, category: str, reason: str, ttl_sec: float = 600.0) -> None:
+        if not account or ttl_sec <= 0:
+            return
+        with self._lock:
+            self._account_cooldowns[account] = {
+                "category": category,
+                "reason": reason,
+                "until": time.time() + float(ttl_sec),
+            }
+
+    def _clear_account_cooldown(self, account: str) -> None:
+        if not account:
+            return
+        with self._lock:
+            self._account_cooldowns.pop(account, None)
+
+    def _get_active_cooldowns(self) -> Dict[str, Dict[str, Any]]:
+        now_ts = time.time()
+        active: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            expired = [k for k, v in self._account_cooldowns.items() if float(v.get("until") or 0.0) <= now_ts]
+            for k in expired:
+                self._account_cooldowns.pop(k, None)
+            for k, v in self._account_cooldowns.items():
+                active[k] = {
+                    "category": str(v.get("category") or ""),
+                    "reason": str(v.get("reason") or ""),
+                    "remaining_sec": max(1, int(float(v.get("until") or 0.0) - now_ts)),
+                }
+        return active
+
+    def _sort_accounts_by_cooldown(self, accounts: List[str]) -> List[str]:
+        active = self._get_active_cooldowns()
+        if not active or len(accounts) <= 1:
+            return list(accounts)
+        healthy = [a for a in accounts if a not in active]
+        cooled = [a for a in accounts if a in active]
+        return healthy + cooled if healthy else list(accounts)
+
     def get_public_status(self) -> Dict[str, Any]:
         with self._lock:
             st = dict(self._state)
         # Never leak secret upstream bearer key in general status responses
         st["has_api_key"] = bool(st.pop("api_key", ""))
+        st["account_cooldowns"] = self._get_active_cooldowns()
         st["plain_stage"] = _STAGE_PLAIN_MAP.get(st["stage"], st["stage"])
         idle_sec = max(0.0, time.time() - float(st.get("last_activity_at") or time.time()))
         st["idle_seconds"] = int(idle_sec)
@@ -780,6 +855,7 @@ class RuntimeManager:
             "strata_mtp_spec": strata_mtp_spec,
             "enable_pro_ssh_tunnel": enable_pro_ssh_tunnel,
             "reuse_existing": bool(payload.get("reuse_existing", True)),
+            "auto_queue_on_stockout": bool(payload.get("auto_queue_on_stockout", self.cfg.get("auto_queue_on_stockout", True))),
             "session_name": session_name,
             "pro_idle_stop_minutes": max(5, min(_opt_int(payload.get("pro_idle_stop_minutes"), int(self.cfg.get("pro_idle_stop_minutes") or 30)), 240)),
         }
@@ -834,6 +910,8 @@ class RuntimeManager:
             )
             if can_reuse_prev and prev_account != plan["accounts"][0]:
                 plan["accounts"] = [prev_account] + [a for a in plan["accounts"] if a != prev_account]
+            elif len(plan["accounts"]) > 1:
+                plan["accounts"] = self._sort_accounts_by_cooldown(plan["accounts"])
 
             self._deploy_cancel_event.set()
             self._deploy_gen += 1
@@ -1128,6 +1206,185 @@ class RuntimeManager:
         except Exception as exc:
             return False, f"现有内核探活失败: {exc}"
 
+    def _acquire_runtime_from_pool(
+        self,
+        *,
+        candidate_accounts: List[str],
+        plan: Dict[str, Any],
+        deploy_gen: int,
+        cancel_ev: threading.Event,
+        reuse_hint: Optional[tuple[str, str]],
+        reuse_allowed: bool,
+        queue_deadline: float,
+    ) -> tuple[Optional[str], bool, List[str], str, str]:
+        """Try to reuse or provision a runtime across candidate accounts with error classification & stockout queue.
+
+        Returns (account_or_none, reused_existing, remaining_accounts_after_acc, last_err, last_fail_reason).
+        """
+        auto_queue = bool(plan.get("auto_queue_on_stockout", True))
+        queue_retry_wait_sec = max(0.05, float(self.cfg.get("queue_retry_wait_sec") or 40.0))
+        queue_max_wait_sec = max(
+            0.0,
+            float(self.cfg.get("queue_max_wait_sec") if self.cfg.get("queue_max_wait_sec") is not None else 1200.0),
+        )
+        accounts_to_try = list(candidate_accounts)
+        queue_round = 0
+        last_err = ""
+        last_fail_reason = ""
+
+        while accounts_to_try:
+            next_round_stockout: List[str] = []
+            for acc_idx, acc in enumerate(accounts_to_try):
+                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                    return None, False, [], "", ""
+                if acc_idx > 0 or queue_round > 0:
+                    with self._lock:
+                        if self._deploy_gen == deploy_gen:
+                            self._state["deploy_started_at"] = time.time()
+                reused_existing = False
+                if queue_round == 0 and reuse_allowed and reuse_hint == (acc, plan["session_name"]):
+                    ok_reuse, reuse_info = self._try_reuse_existing_runtime(acc, plan, deploy_gen, cancel_ev)
+                    if ok_reuse:
+                        reused_existing = True
+                        self.append_log(
+                            f"已沿用账号 [{acc}] 在线同名会话 '{plan['session_name']}'（GPU: {reuse_info}），免重申算力卡并保留本地引擎/模型缓存...",
+                            f"REUSED EXISTING RUNTIME: account={acc} session={plan['session_name']} gpu={reuse_info}",
+                        )
+                    else:
+                        self.append_log(
+                            f"账号 [{acc}] 原会话无法直接沿用（{reuse_info}），转为重新申请 {plan['gpu']} 运行时...",
+                            f"REUSE HINT MISS on {acc}: {reuse_info}",
+                            level="warn",
+                        )
+
+                if not reused_existing:
+                    self.append_log(
+                        f"正在向账号 [{acc}] 申请 {plan['gpu']} 运行时...",
+                        f"create_runtime(account={acc}, gpu={plan['gpu']}, high_mem={plan['high_mem']})",
+                    )
+                    try:
+                        self.adapter.create_runtime(
+                            account=acc,
+                            session_name=plan["session_name"],
+                            gpu=plan["gpu"],
+                            high_mem=plan["high_mem"],
+                            auto_failover=False,
+                        )
+                    except Exception as exc:
+                        err_txt = str(exc)
+                        err_cat, err_zh = _classify_create_runtime_error(err_txt)
+                        if err_cat == "already_exists" and not self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                            reuse_reason = "已强制重新申请"
+                            if reuse_allowed:
+                                ok_reuse, reuse_info = self._try_reuse_existing_runtime(acc, plan, deploy_gen, cancel_ev)
+                                if ok_reuse:
+                                    reused_existing = True
+                                    self.append_log(
+                                        f"检测到账号 [{acc}] 同名会话 '{plan['session_name']}' 算力卡未释放且规格匹配（{reuse_info}），直接沿用该节点（免重申 GPU、保留已缓存引擎与模型）！",
+                                        f"REUSED ON SESSION_EXISTS: account={acc} session={plan['session_name']} gpu={reuse_info}",
+                                    )
+                                else:
+                                    reuse_reason = reuse_info
+                            if not reused_existing:
+                                self.append_log(
+                                    f"检测到账号 [{acc}] 存在同名会话 '{plan['session_name']}'（无法沿用：{reuse_reason}），自动清理后重新申请...",
+                                    f"Cleaning stale/mismatched session on {acc} ({reuse_reason}): {err_txt}",
+                                    level="warn",
+                                )
+                                with contextlib.suppress(Exception):
+                                    self.adapter.stop_runtime(
+                                        account=acc,
+                                        session_name=plan["session_name"],
+                                        stop_all_for_account=False,
+                                    )
+                                cancel_ev.wait(0.15)
+                                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                                    return None, False, [], "", ""
+                                try:
+                                    self.adapter.create_runtime(
+                                        account=acc,
+                                        session_name=plan["session_name"],
+                                        gpu=plan["gpu"],
+                                        high_mem=plan["high_mem"],
+                                        auto_failover=False,
+                                    )
+                                except Exception as retry_exc:
+                                    last_err = str(retry_exc)
+                                    r_cat, r_zh = _classify_create_runtime_error(last_err)
+                                    last_fail_reason = r_zh
+                                    if r_cat == "transient_stock":
+                                        next_round_stockout.append(acc)
+                                    elif r_cat == "quota_or_auth":
+                                        self._mark_account_cooldown(acc, r_cat, r_zh)
+                                    self.append_log(
+                                        f"账号 [{acc}] 清理重试后仍申请失败（{r_zh}），尝试池内下一个账号...",
+                                        f"create_runtime retry failed on {acc} [{r_cat}]: {retry_exc}",
+                                        level="warn",
+                                    )
+                                    continue
+                        else:
+                            last_err = err_txt
+                            last_fail_reason = err_zh
+                            if err_cat == "transient_stock":
+                                next_round_stockout.append(acc)
+                                self.append_log(
+                                    f"账号 [{acc}] 暂时拿不到 {plan['gpu']}（{err_zh}），继续尝试池内下一个账号...",
+                                    f"create_runtime stockout on {acc} [{err_cat}]: {exc}",
+                                    level="warn",
+                                )
+                            elif err_cat == "quota_or_auth":
+                                self._mark_account_cooldown(acc, err_cat, err_zh)
+                                self.append_log(
+                                    f"账号 [{acc}] {err_zh}，已移出本轮排队并尝试下一个账号...",
+                                    f"create_runtime skipped on {acc} [{err_cat}]: {exc}",
+                                    level="warn",
+                                )
+                            else:
+                                self.append_log(
+                                    f"账号 [{acc}] {err_zh}，尝试池内下一个账号...",
+                                    f"create_runtime failed on {acc} [{err_cat}]: {exc}",
+                                    level="warn",
+                                )
+                            continue
+
+                self._clear_account_cooldown(acc)
+                remaining = accounts_to_try[acc_idx + 1:] + [a for a in next_round_stockout if a != acc]
+                return acc, reused_existing, remaining, "", ""
+
+            if (
+                auto_queue
+                and next_round_stockout
+                and queue_max_wait_sec > 0.0
+                and not self._is_deploy_cancelled(deploy_gen, cancel_ev)
+                and (time.time() + queue_retry_wait_sec) <= queue_deadline
+            ):
+                queue_round += 1
+                wait_label = f"{int(round(queue_retry_wait_sec))}秒" if queue_retry_wait_sec >= 1.0 else f"{queue_retry_wait_sec:.2f}秒"
+                q_msg = (
+                    f"{plan['gpu']} 暂时无空闲库存，排队自动重试中（第 {queue_round} 轮 · "
+                    f"候选 {len(next_round_stockout)} 个账号 · {wait_label}后重试，可随时点停止取消）"
+                )
+                with self._lock:
+                    if self._deploy_gen == deploy_gen:
+                        self._state.update({
+                            "stage": "provisioning",
+                            "message": q_msg,
+                            "deploy_progress": {
+                                "phase": "provisioning",
+                                "phase_label": f"缺货排队中 (第{queue_round}轮)",
+                                "overall_percent": 4.0,
+                            },
+                        })
+                self.append_log(q_msg, f"STOCKOUT QUEUE round={queue_round} accounts={next_round_stockout} wait={queue_retry_wait_sec}s", level="warn")
+                cancel_ev.wait(queue_retry_wait_sec)
+                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                    return None, False, [], "", ""
+                accounts_to_try = next_round_stockout
+                continue
+            break
+
+        return None, False, [], last_err, last_fail_reason
+
     def _deploy_worker_loop(
         self,
         plan: Dict[str, Any],
@@ -1197,97 +1454,38 @@ class RuntimeManager:
         poll_interval_sec = max(0.05, float(self.cfg.get("deploy_poll_interval_sec") or 4.0))
         progress_log_interval_sec = max(0.0, float(self.cfg.get("deploy_progress_log_interval_sec") if self.cfg.get("deploy_progress_log_interval_sec") is not None else 12.0))
         reuse_allowed = bool(plan.get("reuse_existing", True))
+        queue_max_wait_sec = max(
+            0.0,
+            float(self.cfg.get("queue_max_wait_sec") if self.cfg.get("queue_max_wait_sec") is not None else 1200.0),
+        )
+        queue_deadline = time.time() + queue_max_wait_sec
+        remaining_accounts = list(plan["accounts"])
+        last_fail_reason = ""
+        first_attempt = True
 
         try:
-            for acc_idx, acc in enumerate(plan["accounts"]):
+            while remaining_accounts:
+                acc, reused_existing, next_remaining, acq_err, acq_reason = self._acquire_runtime_from_pool(
+                    candidate_accounts=remaining_accounts,
+                    plan=plan,
+                    deploy_gen=deploy_gen,
+                    cancel_ev=cancel_ev,
+                    reuse_hint=reuse_hint if first_attempt else None,
+                    reuse_allowed=reuse_allowed,
+                    queue_deadline=queue_deadline,
+                )
+                first_attempt = False
                 if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                    if acc:
+                        self._safe_release_runtime(acc, plan["session_name"], f"部署已取消，自动释放刚分配的 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
                     return
-                if acc_idx > 0:
-                    with self._lock:
-                        if self._deploy_gen == deploy_gen:
-                            self._state["deploy_started_at"] = time.time()
-                reused_existing = False
-                if reuse_allowed and reuse_hint == (acc, plan["session_name"]):
-                    ok_reuse, reuse_info = self._try_reuse_existing_runtime(acc, plan, deploy_gen, cancel_ev)
-                    if ok_reuse:
-                        reused_existing = True
-                        self.append_log(
-                            f"已沿用账号 [{acc}] 在线同名会话 '{plan['session_name']}'（GPU: {reuse_info}），免重申算力卡并保留本地引擎/模型缓存...",
-                            f"REUSED EXISTING RUNTIME: account={acc} session={plan['session_name']} gpu={reuse_info}",
-                        )
-                    else:
-                        self.append_log(
-                            f"账号 [{acc}] 原会话无法直接沿用（{reuse_info}），转为重新申请 {plan['gpu']} 运行时...",
-                            f"REUSE HINT MISS on {acc}: {reuse_info}",
-                            level="warn",
-                        )
-
-                if not reused_existing:
-                    self.append_log(
-                        f"正在向账号 [{acc}] 申请 {plan['gpu']} 运行时...",
-                        f"create_runtime(account={acc}, gpu={plan['gpu']}, high_mem={plan['high_mem']})",
-                    )
-                    try:
-                        self.adapter.create_runtime(
-                            account=acc,
-                            session_name=plan["session_name"],
-                            gpu=plan["gpu"],
-                            high_mem=plan["high_mem"],
-                            auto_failover=False,
-                        )
-                    except Exception as exc:
-                        err_txt = str(exc)
-                        if "already exists" in err_txt.lower() and not self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                            reuse_reason = "已强制重新申请"
-                            if reuse_allowed:
-                                ok_reuse, reuse_info = self._try_reuse_existing_runtime(acc, plan, deploy_gen, cancel_ev)
-                                if ok_reuse:
-                                    reused_existing = True
-                                    self.append_log(
-                                        f"检测到账号 [{acc}] 同名会话 '{plan['session_name']}' 算力卡未释放且规格匹配（{reuse_info}），直接沿用该节点（免重申 GPU、保留已缓存引擎与模型）！",
-                                        f"REUSED ON SESSION_EXISTS: account={acc} session={plan['session_name']} gpu={reuse_info}",
-                                    )
-                                else:
-                                    reuse_reason = reuse_info
-                            if not reused_existing:
-                                self.append_log(
-                                    f"检测到账号 [{acc}] 存在同名会话 '{plan['session_name']}'（无法沿用：{reuse_reason}），自动清理后重新申请...",
-                                    f"Cleaning stale/mismatched session on {acc} ({reuse_reason}): {err_txt}",
-                                    level="warn",
-                                )
-                                with contextlib.suppress(Exception):
-                                    self.adapter.stop_runtime(
-                                        account=acc,
-                                        session_name=plan["session_name"],
-                                        stop_all_for_account=False,
-                                    )
-                                cancel_ev.wait(0.15)
-                                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                                    return
-                                try:
-                                    self.adapter.create_runtime(
-                                        account=acc,
-                                        session_name=plan["session_name"],
-                                        gpu=plan["gpu"],
-                                        high_mem=plan["high_mem"],
-                                        auto_failover=False,
-                                    )
-                                except Exception as retry_exc:
-                                    last_err = str(retry_exc)
-                                    self.append_log(
-                                        f"账号 [{acc}] 清理重试后仍申请失败，尝试池内下一个账号...",
-                                        f"create_runtime retry failed on {acc}: {retry_exc}",
-                                        level="warn",
-                                    )
-                                    continue
-                        else:
-                            last_err = err_txt
-                            self.append_log(f"账号 [{acc}] 申请失败，尝试池内下一个账号...", f"create_runtime failed on {acc}: {exc}", level="warn")
-                            continue
-
-                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                    self._safe_release_runtime(acc, plan["session_name"], f"部署已取消，自动释放刚分配的 [{acc}] 节点...", owner_deploy_gen=deploy_gen)
-                    return
+                if not acc:
+                    if acq_err:
+                        last_err = acq_err
+                    if acq_reason:
+                        last_fail_reason = acq_reason
+                    break
+                remaining_accounts = next_remaining
 
                 stale_gen = False
                 with self._lock:
@@ -1432,7 +1630,7 @@ class RuntimeManager:
                     last_err = str(exc)
                     self.append_log(f"账号 [{acc}] 上传/启动远端脚本失败: {exc}", level="error")
                     self._safe_release_runtime(acc, plan["session_name"], f"部署异常，自动释放 [{acc}] 运行时...", owner_deploy_gen=deploy_gen)
-                    if plan["mode"] == "free" and acc_idx < len(plan["accounts"]) - 1:
+                    if plan["mode"] == "free" and remaining_accounts:
                         self.append_log("Free 池自动切换下一个候选账号重试...", level="warn")
                         continue
                     with self._lock:
@@ -1649,7 +1847,7 @@ class RuntimeManager:
                         f"FAIL_FAST deterministic remote error: {last_err}",
                         level="warn",
                     )
-                elif plan["mode"] == "free" and acc_idx < len(plan["accounts"]) - 1:
+                elif plan["mode"] == "free" and remaining_accounts:
                     self.append_log("Free 池自动切换下一个候选账号重试...", level="warn")
                     continue
 
@@ -1668,10 +1866,11 @@ class RuntimeManager:
 
             with self._lock:
                 if self._deploy_gen == deploy_gen:
+                    reason_prefix = f"（{last_fail_reason}）" if last_fail_reason else ""
                     self._state.update({
                         "stage": "failed",
                         "ready": False,
-                        "message": f"未能申请到可用 GPU 运行时：{last_err}",
+                        "message": f"未能申请到可用 GPU 运行时{reason_prefix}：{last_err}",
                         "error": last_err,
                     })
             self.append_log(f"所有候选账号均未能完成部署：{last_err}", level="error")
@@ -1882,6 +2081,26 @@ class RuntimeManager:
             self._heartbeat_thread = t
             t.start()
 
+    def _check_pro_idle_stop_once(self) -> bool:
+        with self._lock:
+            mode = self._state["mode"]
+            ready = self._state["ready"]
+            account = self._state["account"]
+            last_act = float(self._state["last_activity_at"] or time.time())
+            pro_limit = int(self._state["pro_idle_stop_minutes"] or 30) * 60
+
+        if not ready or mode != "pro" or not account or pro_limit <= 0:
+            return False
+        if (time.time() - last_act) < pro_limit:
+            return False
+        if self.is_relay_busy():
+            self.mark_activity()
+            return False
+        self.append_log("Pro 节点闲置已达设定时长，自动停机释放以节约 CCU...", level="warn")
+        with contextlib.suppress(Exception):
+            self.stop_active_runtime(release_colab=True)
+        return True
+
     def _heartbeat_loop(self) -> None:
         interval = max(30.0, float(self.cfg.get("heartbeat_interval_sec") or 120.0))
         while not self._stop_event.wait(min(15.0, interval)):
@@ -1891,17 +2110,12 @@ class RuntimeManager:
                 account = self._state["account"]
                 session_name = self._state["session_name"]
                 last_hb = float(self._state["last_heartbeat_at"] or 0.0)
-                last_act = float(self._state["last_activity_at"] or time.time())
-                pro_limit = int(self._state["pro_idle_stop_minutes"] or 30) * 60
                 hb_gen = self._deploy_gen
 
             if not ready or mode not in {"free", "pro"} or not account:
                 continue
 
-            if mode == "pro" and pro_limit > 0 and (time.time() - last_act) >= pro_limit:
-                self.append_log("Pro 节点闲置已达设定时长，自动停机释放以节约 CCU...", level="warn")
-                with contextlib.suppress(Exception):
-                    self.stop_active_runtime(release_colab=True)
+            if self._check_pro_idle_stop_once():
                 continue
 
             now_ts = time.time()
