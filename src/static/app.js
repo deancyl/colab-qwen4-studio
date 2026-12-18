@@ -43,6 +43,7 @@
     agentRunId: null,
     logSeq: 0,
     logMode: "plain",
+    intentionalShutdown: false,
     logPaused: false,
     logEntries: [],
     loginFlowId: "",
@@ -2307,12 +2308,27 @@
     }
   }
 
+  function markIntentionalShutdown(msg) {
+    state.intentionalShutdown = true;
+    const rb = $("#restartBanner");
+    if (rb) rb.hidden = true;
+    const badge = $("#status-badge");
+    if (badge) {
+      badge.textContent = "已安全退出";
+      badge.className = "badge badge-idle";
+    }
+    const msgEl = $("#telemetry-message");
+    if (msgEl) msgEl.textContent = msg || "后台服务已安全退出，可关闭此窗口并重新双击 run-gui.vbs 启动。";
+  }
+
   async function pollRuntimeAndLogs() {
+    if (state.intentionalShutdown) return;
     try {
       const [stRes, logRes] = await Promise.all([
         apiJson("/api/runtime/status"),
         apiJson(`/api/runtime/logs?since=${state.logSeq}`),
       ]);
+      if (state.intentionalShutdown) return;
       if (stRes.status) updateRuntimeUI(stRes.status);
       if (logRes.last_seq > state.logSeq) {
         state.logSeq = logRes.last_seq;
@@ -2321,10 +2337,11 @@
       _pollFailCount = 0;
       setLocalBackendDown(false);
       _healthPollTick += 1;
-      if (_healthPollTick % 5 === 0) {
+      if (_healthPollTick % 15 === 0) {
         checkHealthBanner();
       }
     } catch {
+      if (state.intentionalShutdown) return;
       // tolerate transient blips; 3 consecutive failures (~10s) = local backend gone
       _pollFailCount += 1;
       if (_pollFailCount >= 3) setLocalBackendDown(true);
@@ -3318,6 +3335,8 @@
     const deployBtn = $("#btn-deploy-colab");
     deployBtn.addEventListener("click", async () => {
       if (deployBtn.disabled) return;
+      const isForceTakeover = Boolean(state._pendingForceTakeover);
+      state._pendingForceTakeover = false;
       const selected = $$('input[name="deploy-account"]:checked').map((el) => el.value);
       if (selected.length === 0) {
         toast("请至少勾选一个 Colab 账号");
@@ -3428,10 +3447,9 @@
           enable_pro_ssh_tunnel: state.runtimeMode === "pro" ? Boolean($("#deploy-pro-ssh-tunnel")?.checked) : false,
           pro_idle_stop_minutes: Number($("#deploy-pro-idle").value || 30),
           acquire_strategy: ($("#deploy-acquire-strategy")?.value || "sequential"),
-          force_takeover: Boolean(state._pendingForceTakeover),
-          force_replace: needsReplace || Boolean(state._pendingForceTakeover),
+          force_takeover: isForceTakeover,
+          force_replace: needsReplace || isForceTakeover,
         };
-        state._pendingForceTakeover = false;
         if (state.inspectedRepo && state.inspectedRepo.repo_id === repoVal) {
           deployBody.mmproj_repo = state.inspectedRepo.mmproj_repo || "";
           deployBody.mmproj_file = state.inspectedRepo.mmproj_file || "";
@@ -3843,14 +3861,16 @@
     $("#btn-shutdown").addEventListener("click", async () => {
       const ok = await confirmAction("退出 Colab Qwen4 Studio", "确定关闭本地服务与 API 网关？（如当前运行 Pro 节点将自动释放止费）");
       if (!ok) return;
+      markIntentionalShutdown("本地后台服务已安全退出（Free 算力保留，Pro 已自动止费）。可关闭此窗口，需要时双击 run-gui.vbs 重新启动。");
       await apiJson("/api/system/shutdown", { method: "POST" }).catch(() => {});
-      toast("服务正在退出...");
+      toast("服务已安全退出");
     });
     $("#btn-restart-shutdown")?.addEventListener("click", async () => {
       const ok = await confirmAction("安全退出以加载新版", "将安全关闭当前旧版后台服务（Free 运行时保留热复用，Pro 节点自动止费）。退出后请重新双击 run-gui.vbs 启动新版，确定继续？");
       if (!ok) return;
+      markIntentionalShutdown("旧版后台已安全退出，请关闭此窗口并重新双击 run-gui.vbs 启动新版。");
       await apiJson("/api/system/shutdown", { method: "POST" }).catch(() => {});
-      toast("旧版后台正在安全退出，请稍后重新双击 run-gui.vbs 启动新版...");
+      toast("旧版后台已安全退出，请重新双击 run-gui.vbs 启动新版");
     });
   }
 
@@ -3860,12 +3880,18 @@
 
     const cfgRes = await apiJson("/api/studio/config");
     state.config = cfgRes.config || state.config;
-    const cliVer = state.config.cli_version;
-    if (cliVer && cliVer.outdated) {
-      const banner = $("#cli-version-banner");
-      const txt = $("#cli-version-text");
-      if (txt) txt.textContent = `当前 v${cliVer.version}`;
-      if (banner) banner.hidden = false;
+    const stratSel = $("#deploy-acquire-strategy");
+    if (stratSel) {
+      stratSel.value = state.config.acquire_strategy === "race" ? "race" : "sequential";
+      stratSel.addEventListener("change", () => {
+        const val = stratSel.value === "race" ? "race" : "sequential";
+        state.config.acquire_strategy = val;
+        apiJson("/api/studio/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ acquire_strategy: val }),
+        }).catch(() => {});
+      });
     }
     $("#btn-retry-now")?.addEventListener("click", async () => {
       try {

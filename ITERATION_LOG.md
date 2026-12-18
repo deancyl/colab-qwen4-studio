@@ -1,5 +1,18 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.9 (2026-12-18) — `/ponytail-audit` 全量审计修复：退出防孤儿进程、Pro 野卡闭环、2×2 竞速领养与交互打磨
+- **网页退出孤儿进程根治**（`studio_router.py`）：`POST /api/system/shutdown` 在 `runtime_mgr.shutdown()` 完成 Pro 停卡后顺序调用 `adapter.close()`，彻底回收常驻 `--serve` 桥接池子进程，避免 `os._exit(0)` 遗留无主进程。
+- **Pro 崩溃野卡保护闭环**（`runtime_manager.py` / `studio_router.py`）：`RuntimeManager.shutdown()` 合并当前活跃 Pro 会话与 `pending_pro_sessions.json` 登记会话去重停机并清空文件；`POST /api/runtimes/stop-all` 联动调用 `clear_all_pending_pro()`；启动检测到残留记录时写告警日志提示。
+- **2×2 错峰竞速 HTTP 412 安全领养**（`runtime_manager.py`）：`_acquire_via_race()` 在整批并发结束且无新卡胜出后，单线程对 `too_many_active`（412）或 `already_exists` 账号执行 `_try_reuse_existing_runtime()` 安全领养并透传 `reused_existing=True`，避免破坏 Free 热复用且零并发竞态。
+- **前端交互闭环与托盘体验打磨**（`app.js` / `studio_router.py` / `desktop_shell.py` / `remote_qwen4_worker.py`）：
+  - `deployBtn` 入口立即消费并清零 `state._pendingForceTakeover`，杜绝取消/校验失败后强杀标志位泄漏到下一次正常部署；
+  - `acquire_strategy` 接入 `local_override_keys`、`GET /api/studio/config`、`POST /api/runtime/deploy` 与前端 `bootstrap()` / `change` 即时落盘；
+  - 新增 `intentionalShutdown` 守卫：主动点「退出服务」或「安全退出以重启」后停止轮询并展示温和引导文案，不再 10 秒后误弹红色断连条；
+  - 删除 `bootstrap()` 重复的 CLI 版本横幅代码、`/api/health` 缓存静态 `ffmpeg` 探测、健康检查轮询放宽至每 15 轮；
+  - 托盘右键「退出服务」先 `icon.stop()` 即时隐藏图标，`_shutdown_all()` 加幂等锁并补齐「已优雅退出」日志；
+  - 去除 `remote_qwen4_worker.py` Strata 装配进度文案中的硬编码 `v0.2.32`。
+- **TDD 验证**：新增 `V029AuditFixesTests`（5 项专项用例，先红后绿），全量 **230/230** 单元测试、`compileall` 与 `node --check` 全部通过。
+
 ## v0.2.8 (2026-12-18) — 统一底座收尾：常驻 Worker 传输异常精准淘汰重建与前端旧版后台提醒横幅
 - **常驻 `--serve` Worker 传输层异常淘汰重建**（`bridge_adapter.py`）：
   - 吸收 `_is_transport_pool_error(text, code="")` 覆盖休眠/代理切换引起的 `SSLEOFError`、`ConnectionResetError`、`RemoteDisconnected`、`ProxyError`、`ReadTimeout`、`Broken pipe`、`HTTPSConnectionPool` 等传输错误（保留 `_is_transient_network_ssl` 向后兼容）；

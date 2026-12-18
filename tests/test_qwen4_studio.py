@@ -10608,5 +10608,196 @@ class V027TailGapClosureTests(unittest.TestCase):
         self.assertIn("btn-restart-shutdown", js)
 
 
+class V029AuditFixesTests(unittest.TestCase):
+    def test_01_api_shutdown_closes_adapter_after_runtime_shutdown(self):
+        import threading
+        from unittest import mock
+        from fastapi.testclient import TestClient
+        from main import create_app
+
+        events = []
+
+        class FakeAdapter:
+            def health_check(self):
+                return {"ok": True}
+
+            def get_cli_version(self):
+                return {"version": "0.8.1", "outdated": False, "min_required": "0.8.1"}
+
+            def close(self):
+                events.append("adapter_close")
+
+            def close_stream_daemon(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            app = create_app(
+                data_dir_override=Path(td),
+                adapter_override=FakeAdapter(),
+                config_override={"port": 18795},
+            )
+            orig_shutdown = app.state.runtime_mgr.shutdown
+
+            def _tracked_shutdown():
+                events.append("runtime_shutdown")
+                orig_shutdown()
+
+            app.state.runtime_mgr.shutdown = _tracked_shutdown
+            exit_codes = []
+            exit_ev = threading.Event()
+
+            def _fake_exit(code=0):
+                exit_codes.append(code)
+                exit_ev.set()
+
+            with mock.patch("routers.studio_router.os._exit", side_effect=_fake_exit):
+                with TestClient(app) as client:
+                    resp = client.post("/api/system/shutdown")
+                    self.assertEqual(resp.status_code, 200)
+                self.assertTrue(exit_ev.wait(timeout=2.0), "Background os._exit(0) timer did not fire")
+            self.assertEqual(events, ["runtime_shutdown", "adapter_close"])
+            self.assertEqual(exit_codes, [0])
+
+    def test_02_pending_pro_sessions_released_on_shutdown_and_cleared_on_stop_all(self):
+        from fastapi.testclient import TestClient
+        from core.runtime_manager import RuntimeManager
+        from main import create_app
+
+        stopped_calls = []
+
+        class ProTrackAdapter:
+            def list_accounts(self, refresh_usage=False):
+                return {"accounts": [{"account": "pro-a", "tier": "pro"}, {"account": "pro-b", "tier": "pro"}]}
+
+            def stop_runtime(self, account=None, session_name=None, endpoint=None, stop_all_for_account=False):
+                stopped_calls.append((account, session_name, stop_all_for_account))
+                return {"ok": True}
+
+            def close_stream_daemon(self):
+                pass
+
+            def health_check(self):
+                return {"ok": True}
+
+            def get_cli_version(self):
+                return {"version": "0.8.1", "outdated": False, "min_required": "0.8.1"}
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=ProTrackAdapter(), data_dir=Path(td), cfg={"preferred_mode": "pro"})
+            mgr._register_pending_pro("pro-a", "qwen4-studio", "L4")
+            mgr._register_pending_pro("pro-b", "qwen4-studio-e1", "L4")
+            with mgr._lock:
+                mgr._state["mode"] = "pro"
+                mgr._state["stage"] = "ready"
+                mgr._state["ready"] = True
+                mgr._state["account"] = "pro-a"
+                mgr._state["session_name"] = "qwen4-studio"
+            mgr.shutdown()
+            pairs = [(a, s) for a, s, _ in stopped_calls]
+            self.assertEqual(len(pairs), 2, f"Expected deduplicated 2 Pro stops, got {pairs}")
+            self.assertIn(("pro-a", "qwen4-studio"), pairs)
+            self.assertIn(("pro-b", "qwen4-studio-e1"), pairs)
+            saved = json.loads((Path(td) / "pending_pro_sessions.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved.get("sessions"), [])
+
+            # Also verify POST /api/runtimes/stop-all clears pending_pro_sessions.json
+            app = create_app(data_dir_override=Path(td), adapter_override=ProTrackAdapter(), config_override={"port": 18795})
+            app.state.runtime_mgr._register_pending_pro("pro-b", "qwen4-studio", "L4")
+            client = TestClient(app)
+            resp = client.post("/api/runtimes/stop-all")
+            self.assertEqual(resp.status_code, 200)
+            saved2 = json.loads((Path(td) / "pending_pro_sessions.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved2.get("sessions"), [])
+
+    def test_03_race_mode_adopts_existing_runtime_on_412(self):
+        from core.runtime_manager import RuntimeManager
+
+        class Race412AdoptAdapter:
+            def create_runtime(self, **kwargs):
+                raise RuntimeError("HTTP 412 TOO_MANY_ACTIVE_RUNTIMES")
+
+            def list_runtimes(self, account=None, sync_remote=True):
+                if account == "free-2":
+                    return {
+                        "runtimes": [
+                            {
+                                "account": "free-2",
+                                "session_name": "qwen4-studio",
+                                "managed": True,
+                                "sync_status": "online",
+                                "hardware": "T4",
+                                "machine_shape": "standard",
+                            }
+                        ]
+                    }
+                return {"runtimes": []}
+
+            def exec_code(self, code, account=None, session_name=None, **kwargs):
+                if account == "free-2":
+                    return {"stdout": "__Q4_ALIVE__Tesla T4, 15360\n"}
+                raise RuntimeError("no kernel")
+
+            def close_stream_daemon(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=Race412AdoptAdapter(), data_dir=Path(td), cfg={"race_stagger_sec": 0.01})
+            plan = {"gpu": "T4", "high_mem": False, "session_name": "qwen4-studio", "mode": "free"}
+            res = mgr._acquire_via_race(
+                accounts=["free-1", "free-2"],
+                plan=plan,
+                deploy_gen=mgr._deploy_gen,
+                cancel_ev=mgr._deploy_cancel_event,
+                is_pro=False,
+                force_takeover=False,
+                reuse_allowed=True,
+            )
+            self.assertEqual(len(res), 6)
+            winner, reused_existing, _stockout, c412, _err, _reason = res
+            self.assertEqual(winner, "free-2")
+            self.assertTrue(reused_existing)
+            self.assertEqual(c412, [])
+
+    def test_04_acquire_strategy_persisted_and_restored_in_studio_config(self):
+        from fastapi.testclient import TestClient
+        from main import create_app
+
+        class DummyAdapter:
+            def health_check(self):
+                return {"ok": True}
+
+            def get_cli_version(self):
+                return {"version": "0.8.1", "outdated": False, "min_required": "0.8.1"}
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            app = create_app(data_dir_override=Path(td), adapter_override=DummyAdapter(), config_override={"port": 18795})
+            client = TestClient(app)
+            resp = client.post("/api/studio/config", json={"acquire_strategy": "race"})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.json()["saved"].get("acquire_strategy"), "race")
+            cfg_resp = client.get("/api/studio/config")
+            self.assertEqual(cfg_resp.status_code, 200)
+            self.assertEqual(cfg_resp.json()["config"].get("acquire_strategy"), "race")
+            local_cfg = json.loads((Path(td) / "local_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(local_cfg.get("acquire_strategy"), "race")
+
+    def test_05_frontend_and_worker_audit_invariants(self):
+        base = Path(__file__).resolve().parent.parent
+        js = (base / "src" / "static" / "app.js").read_text(encoding="utf-8-sig")
+        worker_src = (base / "src" / "core" / "remote_qwen4_worker.py").read_text(encoding="utf-8-sig")
+        self.assertIn("const isForceTakeover = Boolean(state._pendingForceTakeover);", js)
+        self.assertIn("intentionalShutdown", js)
+        self.assertIn("state.config.acquire_strategy", js)
+        # Ensure duplicate CLI banner rendering in bootstrap() was removed (only 1 assignment to #cli-version-text)
+        self.assertEqual(js.count('const txt = $("#cli-version-text")'), 1)
+        self.assertNotIn("Strata v0.2.32 主引擎", worker_src)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 # Colab Qwen4 Studio
 
-[![Release](https://img.shields.io/badge/release-v0.2.8-blue)](https://github.com/deancyl/colab-qwen4-studio/releases/tag/v0.2.8)
+[![Release](https://img.shields.io/badge/release-v0.2.9-blue)](https://github.com/deancyl/colab-qwen4-studio/releases/tag/v0.2.9)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB)](#)
 [![Platform](https://img.shields.io/badge/Windows-Desktop%20WebUI-0078D6)](#)
 
@@ -26,7 +26,7 @@
   - **🥇 全能默认与看图（Gemma 4）**：`Gemma 4 26B-A4B`（全能看图/编码）与 `Gemma 4 12B QAT`（`32K` 长文读图最稳）两档一键切换。
   - **🛠️ 终端编码与 Agent 工具（Codex / OpenCode）**：全员经 GGUF `chat_template` 与多轮工具调用核验，聚合 `LFM2.5-24B-A2B`（`32K` 实测 `66–70 tok/s`）、`Qwen3.6-35B-A3B`（官方 / 无审查）、`Qwen3.5-35B-A3B`、`Inkling-2-Mini`（`3-bit + DSpark`）与 `GPT-OSS-20B`（原生 `MXFP4` 逻辑推理）。
   - **⚡ 极速破百 · 纯对话与写作（100+ tok/s）**：`Ling-mini-2.0`（实测 `125–135 tok/s`）与 `ERNIE-4.5-21B-A3B`，开启零显存 `ngram-simple` 加速，显式标注「非 Agent 写文件」边界防误选。
-  - **🔓 无审查与自由创作（Qwen4 35B）**：内置 `Unbound v1.2`（拒答低至 `0.5%`）、`SC117`、`OpenUncensored 短剧版` 与官方原版一键切换；支持 **Strata `v0.2.32` 主引擎** 与 **Engram 知识表精度一键切换**（默认 `10.7G` / 共享 `Q8_0` / `BF16`）。
+  - **🔓 无审查与自由创作（Qwen4 35B）**：内置 `Unbound v1.2`（拒答低至 `0.5%`）、`SC117`、`OpenUncensored 短剧版` 与官方原版一键切换；支持 **Strata 统一主引擎** 与 **Engram 知识表精度一键切换**（默认 `10.7G` / 共享 `Q8_0` / `BF16`）。
 - 展开「⚙️ 高级专家参数」支持粘贴任意 HuggingFace 链接或 `owner/repo` 自动探测量化分片、独立 `MTP`、轻量 `LoRA` 与多模态投影文件。
 
 ### 3. Colab 端零显存文档解析 + Google Drive 文档库
@@ -94,7 +94,7 @@ wscript.exe .\run-gui.vbs
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前版本包含 **225 项端到端与单元测试**（覆盖常驻 `--serve` 桥接池与 `_is_transport_pool_error` 休眠/代理异常淘汰重建、2×2 错峰竞速抢卡与冗余卡原子归还、HTTP 412 冲突保护与确认接管、缺货自动排队与立即重问、Pro 待建卡预登记与忙态防误停、前端 `buildStale` `#restartBanner` 与 CLI 版本提醒、Strata `v0.2.32` 主引擎与 Qwen4 Engram 精度切换、非对称 `k8v4` KV Cache、`ngram-mod` / `draft-dflash` / MTP 投机解码、Codex `/v1/responses` + OpenCode `/v1/chat/completions` + Anthropic `/v1/messages` + Ollama 多协议网关、多模型预设与能力徽章、一键 Benchmark 及零显存文档解析）。
+当前版本包含 **230 项端到端与单元测试**（覆盖常驻 `--serve` 桥接池与 `_is_transport_pool_error` 休眠/代理异常淘汰重建、网页退出防孤儿进程回收、2×2 错峰竞速抢卡与 412 安全领养、HTTP 412 冲突保护与确认接管、缺货自动排队与立即重问、Pro `pending_pro_sessions.json` 崩溃野卡闭环释放与忙态防误停、前端 `buildStale` `#restartBanner` 与 CLI 版本提醒、Strata 统一主引擎与 Qwen4 Engram 精度切换、非对称 `k8v4` KV Cache、`ngram-mod` / `draft-dflash` / MTP 投机解码、Codex `/v1/responses` + OpenCode `/v1/chat/completions` + Anthropic `/v1/messages` + Ollama 多协议网关、多模型预设与能力徽章、一键 Benchmark 及零显存文档解析）。
 
 ---
 

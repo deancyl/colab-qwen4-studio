@@ -170,7 +170,9 @@ def create_studio_router(
         "drive_account",
         "drive_root_folder",
         "drive_quota_projects",
+        "acquire_strategy",
     )
+    cached_ffmpeg = find_ffmpeg_binaries()
 
     def _persist_local_cfg(updates: Dict[str, Any]) -> Dict[str, Any]:
         with cfg_lock:
@@ -214,7 +216,7 @@ def create_studio_router(
                 if callable(getattr(adapter, "get_cli_version", None))
                 else {"version": "unknown", "outdated": False, "min_required": "0.8.1"}
             ),
-            "ffmpeg": find_ffmpeg_binaries(),
+            "ffmpeg": cached_ffmpeg,
             "bridge": adapter.health_check(),
             "runtime": runtime_mgr.get_public_status(),
         }
@@ -238,7 +240,7 @@ def create_studio_router(
             "data_dir": str(data_dir),
             "runtime": runtime_mgr.get_public_status(),
             "bridge": adapter.health_check(),
-            "ffmpeg": find_ffmpeg_binaries(),
+            "ffmpeg": cached_ffmpeg,
             "logs": {name: _tail_log_file(resolved_logs_dir / name, max_lines=lines) for name in log_names},
         }
 
@@ -306,6 +308,7 @@ def create_studio_router(
                 "drive_enabled": bool(cfg.get("drive_enabled", True)),
                 "drive_account": str(cfg.get("drive_account") or "auto"),
                 "drive_root_folder": str(cfg.get("drive_root_folder") or "ColabQwen4Studio"),
+                "acquire_strategy": "race" if str(cfg.get("acquire_strategy") or "").strip().lower() == "race" else "sequential",
                 "model_presets": MODEL_PRESETS,
                 "scenario_presets": SCENARIO_PRESETS,
                 "external_mtp_presets": EXTERNAL_MTP_PRESETS,
@@ -349,6 +352,9 @@ def create_studio_router(
             for ev in agent_cancel_events.values():
                 ev.set()
         runtime_mgr.shutdown()
+        if callable(getattr(adapter, "close", None)):
+            with contextlib.suppress(Exception):
+                adapter.close()
         cleanup_fn = runtime_state.get("cleanup_fn")
         if callable(cleanup_fn):
             with contextlib.suppress(Exception):
@@ -461,6 +467,9 @@ def create_studio_router(
                     errors.append(f"{acc_name}: {exc}")
             with contextlib.suppress(Exception):
                 runtime_mgr.stop_active_runtime(release_colab=False)
+            if callable(getattr(runtime_mgr, "clear_all_pending_pro", None)):
+                with contextlib.suppress(Exception):
+                    runtime_mgr.clear_all_pending_pro()
             return {"ok": True, "stopped": stopped, "errors": errors}
         except BridgeAdapterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -520,6 +529,7 @@ def create_studio_router(
                     "default_moe_cache_mib": int(st.get("moe_cache_mib") or 0),
                     "default_moe_cache_cpu_share": float(st.get("moe_cache_cpu_share") or 0.0),
                     "default_n_parallel": int(st.get("n_parallel") or 1),
+                    "acquire_strategy": "race" if str(st.get("acquire_strategy") or p.get("acquire_strategy") or cfg.get("acquire_strategy") or "").strip().lower() == "race" else "sequential",
                 }
                 if dep_mode == "pro":
                     updates["default_quant_pro"] = str(st.get("quant") or cfg.get("default_quant_pro") or "UD-IQ3_XXS")

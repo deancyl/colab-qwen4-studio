@@ -1838,7 +1838,7 @@ def _run_strata_pro_beta(
             )
 
             prep_desc = (
-                f"正在装配 Strata v0.2.32 主引擎与配置（{strata_build} · {cuda_mode.upper()} · 拉取签名 CUDA 引擎）..."
+                f"正在装配 Strata 统一主引擎与配置（{strata_build} · {cuda_mode.upper()} · 拉取签名 CUDA 引擎）..."
                 if eff_format == "native_strata"
                 else f"正在执行 Strata GGUF 装配（拉取签名 CUDA 引擎 + 切分 40 层主干 + 构建专家包 + 提取内置 MTP · 约 1~3 分钟）..."
             )

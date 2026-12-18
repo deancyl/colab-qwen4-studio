@@ -292,6 +292,18 @@ class RuntimeManager:
         }
         self._restore_persisted_direct()
         self._pro_ssh_tunnel = ProSshTunnelManager()
+        if self._touched_pro_sessions:
+            rem_desc = ", ".join(
+                f"{s.get('account')}/{s.get('session_name')}"
+                for s in self._touched_pro_sessions
+                if isinstance(s, dict) and s.get("account")
+            )
+            if rem_desc:
+                self.append_log(
+                    f"检测到上次异常退出残留的 Pro 会话记录（{rem_desc}），如仍在线请点击「释放全部运行时」避免 CCU 空耗。",
+                    f"RESIDUAL_PENDING_PRO_SESSIONS: {rem_desc}",
+                    level="warn",
+                )
 
     def _restore_persisted_direct(self) -> None:
         saved = safe_read_json(self.state_file)
@@ -450,6 +462,11 @@ class RuntimeManager:
                 s for s in self._touched_pro_sessions
                 if not (s.get("account") == account and (not session_name or s.get("session_name") == session_name))
             ]
+        self._persist_pending_pro_sessions()
+
+    def clear_all_pending_pro(self) -> None:
+        with self._lock:
+            self._touched_pro_sessions = []
         self._persist_pending_pro_sessions()
 
     def _effective_session_name(self, account: str, base_session: str, is_pro: bool) -> str:
@@ -1303,7 +1320,8 @@ class RuntimeManager:
         cancel_ev: threading.Event,
         is_pro: bool,
         force_takeover: bool,
-    ) -> tuple[Optional[str], List[str], List[str], str, str]:
+        reuse_allowed: bool = True,
+    ) -> tuple[Optional[str], bool, List[str], List[str], str, str]:
         """2-by-2 staggered race: wake immediately on first winner and atomically release excess late wins."""
         stagger_sec = max(0.0, float(self.cfg.get("race_stagger_sec") if self.cfg.get("race_stagger_sec") is not None else 1.5))
         gpu = plan["gpu"]
@@ -1319,7 +1337,7 @@ class RuntimeManager:
 
         for batch_start in range(0, len(accounts), 2):
             if self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                return None, [], [], "", ""
+                return None, False, [], [], "", ""
             batch = accounts[batch_start: batch_start + 2]
             win_lock = threading.Lock()
             win_ev = threading.Event()
@@ -1408,7 +1426,29 @@ class RuntimeManager:
                 win_ev.wait(0.05)
 
             if winner_holder:
-                return winner_holder[0], stockout_accs, conflict_412_accs, "", ""
+                return winner_holder[0], False, stockout_accs, conflict_412_accs, "", ""
+
+            adopt_candidates: List[tuple[str, str]] = []
+            for acc_e, cat_e, zh_e, txt_e in batch_errs:
+                if (not force_takeover) and (
+                    cat_e == "too_many_active" or (cat_e == "already_exists" and reuse_allowed)
+                ):
+                    adopt_candidates.append((acc_e, cat_e))
+
+            for acc_c, cat_c in adopt_candidates:
+                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                    return None, False, [], [], "", ""
+                ok_adopt, adopt_info = self._try_reuse_existing_runtime(acc_c, plan, deploy_gen, cancel_ev)
+                if ok_adopt:
+                    if is_pro:
+                        self._register_pending_pro(acc_c, plan["session_name"], gpu)
+                        self._mark_pro_active(acc_c, plan["session_name"])
+                    self._clear_account_cooldown(acc_c)
+                    self.append_log(
+                        f"竞速安全领养：账号 [{acc_c}] 复用在线同名会话（{adopt_info}），免强杀直连成功！",
+                        f"RACE_ADOPTED account={acc_c} cat={cat_c} gpu={adopt_info}",
+                    )
+                    return acc_c, True, stockout_accs, [], "", ""
 
             for acc_e, cat_e, zh_e, txt_e in batch_errs:
                 last_err = txt_e
@@ -1419,7 +1459,7 @@ class RuntimeManager:
                     conflict_412_accs.append(acc_e)
                 self.append_log(f"竞速账号 [{acc_e}] 申请未成功（{zh_e}）", f"RACE fail {acc_e} [{cat_e}]: {txt_e}", level="warn")
 
-        return None, stockout_accs, conflict_412_accs, last_err, last_reason
+        return None, False, stockout_accs, conflict_412_accs, last_err, last_reason
 
     def _acquire_runtime_from_pool(
         self,
@@ -1461,20 +1501,22 @@ class RuntimeManager:
                 and len(accounts_to_try) > 1
                 and not (queue_round == 0 and reuse_allowed and reuse_hint is not None)
             ):
-                winner, r_stockout, r_412, r_err, r_reason = self._acquire_via_race(
+                winner, r_reused, r_stockout, r_412, r_err, r_reason = self._acquire_via_race(
                     accounts=accounts_to_try,
                     plan=plan,
                     deploy_gen=deploy_gen,
                     cancel_ev=cancel_ev,
                     is_pro=is_pro,
                     force_takeover=force_takeover,
+                    reuse_allowed=reuse_allowed,
                 )
                 if self._is_deploy_cancelled(deploy_gen, cancel_ev):
                     return None, False, [], "", "", []
                 if winner:
-                    plan["session_name"] = self._effective_session_name(winner, plan["session_name"], is_pro)
+                    if not r_reused:
+                        plan["session_name"] = self._effective_session_name(winner, plan["session_name"], is_pro)
                     rem = [a for a in accounts_to_try if a != winner]
-                    return winner, False, rem, "", "", []
+                    return winner, r_reused, rem, "", "", []
                 next_round_stockout.extend(r_stockout)
                 conflict_412_accounts.extend(r_412)
                 if r_err:
@@ -2514,7 +2556,25 @@ class RuntimeManager:
         if callable(getattr(self.adapter, "close_stream_daemon", None)):
             with contextlib.suppress(Exception):
                 self.adapter.close_stream_daemon()
-        # Pro mode: always auto-release on exit if ready or mid-deploy to protect CCU
+        # Pro mode: always auto-release on exit if ready, mid-deploy, or tracked in pending_pro_sessions
+        pro_targets: List[tuple[str, str]] = []
+        seen_pro: set[tuple[str, str]] = set()
         if mode == "pro" and account and (ready or stage not in {"idle", "failed"}):
+            pair = (account, session_name)
+            seen_pro.add(pair)
+            pro_targets.append(pair)
+        with self._lock:
+            pending_snapshot = list(self._touched_pro_sessions)
+        for item in pending_snapshot:
+            if not isinstance(item, dict):
+                continue
+            p_acc = str(item.get("account") or "").strip()
+            p_sess = str(item.get("session_name") or "").strip()
+            if p_acc and (p_acc, p_sess) not in seen_pro:
+                seen_pro.add((p_acc, p_sess))
+                pro_targets.append((p_acc, p_sess))
+        for p_acc, p_sess in pro_targets:
             with contextlib.suppress(Exception):
-                self.adapter.stop_runtime(account=account, session_name=session_name)
+                self.adapter.stop_runtime(account=p_acc, session_name=p_sess or None)
+        if pending_snapshot:
+            self.clear_all_pending_pro()

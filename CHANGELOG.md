@@ -1,0 +1,52 @@
+# Changelog — Colab Qwen4 Studio
+
+本文档采用 **「大白话体验说明 + 底层技术细节」** 双轨记录重要版本变更，方便日常使用快速了解变化，也方便开发者查阅工程实现。
+
+---
+
+## v0.2.9 (2026-12-18) — 全链路审计加固：退出零残留、Pro 野卡真兜底、竞速热复用与交互打磨
+
+### 1. 退出再也不会偷偷留下一堆后台残余进程
+- **大白话**：以前在网页右上角点「退出服务」或顶部新版横幅点「安全退出以重启」，虽然主程序退了，但后台还会漏下几个看不见的 Python 桥接进程占着内存。现在点退出会干干净净一并收掉。
+- **技术细节**：在 `src/routers/studio_router.py` 的 `POST /api/system/shutdown` 中，严格按照「先停云端 Pro、再关本地进程池」的顺序，在 `runtime_mgr.shutdown()` 之后补充调用 `adapter.close()`，确保在 `os._exit(0)` 跳过 `atexit` 前主动释放 `_PersistentBridgeWorkerPool` 内的全部 `--serve` 常驻子进程。
+
+### 2. Pro 付费算力「防野卡扣费」保护真正闭环生效
+- **大白话**：如果你用 Pro 付费卡，在刚点启动、卡还在申请中的节骨眼突然点了退出，以前可能会漏掉正在申请中的那张卡导致云端空跑扣 CCU；现在无论卡是刚在申请还是已经跑起来，退出或点「释放全部运行时」都会统一停掉并清空登记。万一电脑断电崩了，下次打开也会在日志里提醒你检查残留。
+- **技术细节**：
+  - `src/core/runtime_manager.py` 的 `RuntimeManager.shutdown()` 汇总当前活跃 Pro `(account, session_name)` 与 `pending_pro_sessions.json` 中记录的全部待建/活跃会话，去重后逐一调用 `adapter.stop_runtime()`，最后调用新增的 `clear_all_pending_pro()` 原子清空落盘文件；
+  - `POST /api/runtimes/stop-all` 联动调用 `runtime_mgr.clear_all_pending_pro()`；
+  - `__init__()` 启动加载若发现未清空的残留记录，仅写入 `warn` 级日志告警，不阻塞启动流程。
+
+### 3. 遇到 HTTP 412 冲突时「点取消不再误伤」&「开竞速也能无缝复用热卡」
+- **大白话**：
+  - 以前遇到 412 冲突点「确认接管」后，如果中途反悔点取消，这个“强杀接管”标记会偷偷残留到下一次正常启动，导致下一次误杀浏览器里的 Colab 笔记本；现在取消就彻底作废。
+  - 以前开启「2×2 错峰竞速」抢卡时，如果上次退出特意留着一张 Free T4 热复用，竞速模式会直接报 412 拦住你；现在竞速模式也会先安全领养你自己在线的同名热卡，直接秒复用。
+- **技术细节**：
+  - `src/static/app.js` 在 `#btn-deploy-colab` 点击回调入口立即将 `state._pendingForceTakeover` 读入局部变量 `isForceTakeover` 并清零，消除任何提前 `return` 分支带来的状态泄漏；
+  - `src/core/runtime_manager.py` 的 `_acquire_via_race()` 在整批并发 `_racer` 线程全部结束且无新卡胜出后，在主线程单线程顺序对 `too_many_active`（412）或 `already_exists` 账号调用 `_try_reuse_existing_runtime()`，领养成功直接透传 `reused_existing=True`（零并发竞态、绝不误杀已有实例）。
+
+### 4. 抢卡策略记住你的选择 + 主动退出不再误弹红色崩溃提示
+- **大白话**：
+  - 下拉框切到「2×2 错峰竞速」后，刷新页面或重启软件终于不会悄悄跳回「顺序轮询」了；
+  - 主动点「退出服务」或「安全退出以重启」后，窗口会温和显示「已安全退出，可关闭此窗口」，10 秒后不再误报吓人的红色「本地后台已断开」警告；
+  - 右键右下角托盘点「退出服务」时，托盘图标会立刻消失给你反馈，同时后台保证只执行一次退出清理并完整写入日志；
+  - 后台挂机时减少不必要的磁盘扫描，Strata 启动提示也不再写死旧版本号。
+- **技术细节**：
+  - `acquire_strategy` 接入 `studio_router.py` 的 `local_override_keys`、`GET /api/studio/config`、`POST /api/runtime/deploy` 与 `app.js` 的 `bootstrap()` 还原和 `change` 即时落盘；
+  - `app.js` 新增 `state.intentionalShutdown` 与 `markIntentionalShutdown()`，短路 `pollRuntimeAndLogs()`；删除 `bootstrap()` 中重复的 CLI 版本横幅渲染代码并将 `/api/health` 轮询放宽至每 15 轮（约 52.5 秒）；
+  - `studio_router.py` 初始化缓存 `find_ffmpeg_binaries()` 供 `/api/health` 与 `/api/debug/info` 复用；
+  - `src/core/desktop_shell.py` 为 `_shutdown_all()` 增加 `_shutdown_lock` + `_shutdown_done` 幂等保护，托盘 `on_exit` 先 `icon.stop()` 再收尾并补齐「已优雅退出」日志；
+  - `src/core/remote_qwen4_worker.py` 将装配进度文案去硬编码为 `"正在装配 Strata 统一主引擎与配置..."`。
+
+### 5. 自动化回归验证
+- 新增 `V029AuditFixesTests`（5 项专项用例，红灯先行 TDD），全量 **230/230** 单元测试、`compileall` 与 `node --check` 全部通过。
+
+---
+
+## v0.2.8 (2026-12-18) — 统一底座收尾：传输异常淘汰重建与旧版后台提醒横幅
+- **大白话**：电脑休眠唤醒或切代理后，后台常驻连接坏掉会自动换新重连，不再卡死报错；更新完本地代码如果忘了重启后台，页面顶部会自动弹出温和横幅提醒并支持一键安全退出重启。
+- **技术细节**：`bridge_adapter.py` 新增 `_is_transport_pool_error()` 与 `_PersistentBridgeWorkerPool.release(..., healthy=True)`（传输异常标 `healthy=False` 淘汰重建并自动重试幂等读，HTTP 412 等业务错误继续复用）；前端接入 `/api/health` 的 `buildStale` 字段渲染 `#restartBanner` 与 `#btn-restart-shutdown`；全量 225/225 单测通过。
+
+## v0.2.7 (2026-12-18) — 范式 A 统一底座升级
+- **大白话**：账号和算力查询从每次冷启子进程变成常驻热池响应更快；支持 2×2 错峰竞速抢卡、HTTP 412 网页端冲突防误杀接管、缺货排队「立即重问」、网页端解绑账号与一键释放全部运行时，右下角托盘新增「释放云端 GPU」和「打开日志目录」。
+- **技术细节**：`bridge_worker_cli.py` 新增 `--serve` 常驻模式（`os.dup(1)` 独占协议输出隔离第三方噪声）与 `remove_account`；`bridge_adapter.py` 新增 4 进程常驻池与零子进程 `detect_colab_cli_version()`；`runtime_manager.py` 新增 `_acquire_via_race`、HTTP 412 保护（`stage="conflict_412"`）、`trigger_retry_now()`、`pending_pro_sessions.json` 与 `pro_session_epochs`；`desktop_shell.py` 新增 `ensure_valid_stdio()` 与 4 项托盘菜单。

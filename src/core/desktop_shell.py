@@ -302,8 +302,11 @@ def run_tray_main_loop(
             with contextlib.suppress(Exception):
                 log_fn("收到托盘菜单「退出服务」，本地后台即将退出（Free 远端算力保留，Pro 远端自动止费）。")
             stop_event.set()
+            with contextlib.suppress(Exception):
+                icon.stop()
             on_shutdown()
-            icon.stop()
+            with contextlib.suppress(Exception):
+                log_fn(f"{shell_cfg.app_title} 已优雅退出")
             os._exit(0)
 
         items = [pystray.MenuItem(f"打开 {shell_cfg.app_title}", on_open, default=True)]
@@ -408,7 +411,15 @@ def run_desktop_main(
 
         threading.Thread(target=_open_when_ready, daemon=True).start()
 
+    _shutdown_lock = threading.Lock()
+    _shutdown_done = False
+
     def _shutdown_all():
+        nonlocal _shutdown_done
+        with _shutdown_lock:
+            if _shutdown_done:
+                return
+            _shutdown_done = True
         with contextlib.suppress(Exception):
             app.state.runtime_mgr.shutdown()
         if hasattr(app.state, "adapter") and callable(getattr(app.state.adapter, "close", None)):
