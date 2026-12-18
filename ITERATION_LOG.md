@@ -1,5 +1,18 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.7 (2026-12-18) — 范式 A 统一底座升级：常驻 `--serve` 桥接池、2×2 错峰竞速、HTTP 412 交互接管与托盘一键止费
+- **常驻 `--serve` NDJSON 桥接池与零子进程 CLI 探测**（`bridge_worker_cli.py` / `bridge_adapter.py`）：
+  - `bridge_worker_cli.py` 新增 `--serve` 常驻模式（`os.dup(1)` 独占协议输出隔离第三方 `print` 噪声）与 `remove_account` 动作，100% 兼容原有 `--stream-daemon` 与单次调用；
+  - `bridge_adapter.py` 新增 `_PersistentBridgeWorkerPool`（最大 4 常驻进程、传输异常自动淘汰重建、`atexit` 对称回收）与 `detect_colab_cli_version()`（零子进程检测 `google-colab-cli >= 0.8.1`）。
+- **范式 A 算力抢占与容错增强**（`runtime_manager.py`）：
+  - 新增可选 `acquire_strategy="race"` **2×2 错峰 1.5s 竞速抢卡**：首个胜出账号立即唤醒主线程部署，迟到胜出的冗余卡在后台原子调用 `stop_runtime` 归还额度；
+  - 新增 **HTTP 412 网页端冲突保护**：遇 412 先安全领养，领养失败不擅自强杀浏览器端实例，进入 `stage="conflict_412"` 等待用户确认接管（`force_takeover=True`）；
+  - 新增 `trigger_retry_now()` 毫秒级唤醒缺货排队；新增 Pro `pending_pro_sessions.json` 原子落盘防崩溃野卡及 `pro_session_epochs` 失败轮换。
+- **桌面外壳、托盘与轻量前端接线**（`desktop_shell.py` / `main.py` / `studio_router.py` / `index.html` / `app.js`）：
+  - 新增 `ensure_valid_stdio()` 防 `pythonw.exe` 无控制台写流崩溃，托盘右键新增「释放云端 GPU」与「打开日志目录」（保留 `SO_EXCLUSIVEADDRUSE` 与退出留 Free 热复用）；
+  - 新增 `DELETE /api/accounts/{account}`、`POST /api/runtimes/stop-all`、`POST /api/runtime/retry-now` 及前端 CLI 版本横幅、账号解绑、释放全部、竞速切换、412 接管横幅与「立即重问」按钮。
+- **TDD 验证**：新增 `V027UnifiedBaselineTests`（8 项专项用例），全量 222 项单元测试与 `compileall` / `node --check` 全部通过。
+
 ## v0.2.6 (2026-12-18) — 建卡错误精准分流、多账号池缺货自动排队与 Pro 忙态防误停
 - **建卡失败原因精准分流与账号冷却降权**（`runtime_manager.py`）：
   - 新增 `_classify_create_runtime_error()`，精准区分 `already_exists`、`transient_stock`（`NO_RUNTIMES` / `503` / `RESOURCE_EXHAUSTED` / `429` 等暂时无库存/限流）、`quota_or_auth`（额度耗尽 / 登录失效 / 账号受限）、`too_many_active`（活跃卡达上限 / `412`）与 `other`；

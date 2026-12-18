@@ -76,6 +76,7 @@ from core.chat_store import ChatStore  # noqa: E402
 from core.desktop_shell import (  # noqa: E402
     AppShellConfig,
     compute_disk_build_id,
+    ensure_valid_stdio,
     launch_edge_app,
     load_shell_config,
     run_desktop_main,
@@ -360,6 +361,7 @@ def create_app(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    ensure_valid_stdio()
     return run_desktop_main(
         SHELL_CFG,
         argv=argv,

@@ -209,6 +209,11 @@ def create_studio_router(
             "build_id": startup_build_id,
             "disk_build_id": disk_id,
             "buildStale": bool(disk_id != startup_build_id),
+            "cli_version": (
+                adapter.get_cli_version()
+                if callable(getattr(adapter, "get_cli_version", None))
+                else {"version": "unknown", "outdated": False, "min_required": "0.8.1"}
+            ),
             "ffmpeg": find_ffmpeg_binaries(),
             "bridge": adapter.health_check(),
             "runtime": runtime_mgr.get_public_status(),
@@ -259,6 +264,11 @@ def create_studio_router(
             "ok": True,
             "config": {
                 "port": port,
+                "cli_version": (
+                    adapter.get_cli_version()
+                    if callable(getattr(adapter, "get_cli_version", None))
+                    else {"version": "unknown", "outdated": False, "min_required": "0.8.1"}
+                ),
                 "openai_base_url": f"http://127.0.0.1:{port}/v1",
                 "ollama_base_url": f"http://127.0.0.1:{port}",
                 "gateway_api_key": str(cfg.get("gateway_api_key") or ""),
@@ -417,6 +427,48 @@ def create_studio_router(
             return {"ok": True, "data": res}
         except BridgeAdapterError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/api/accounts/{account}")
+    def api_remove_account(account: str):
+        acc = str(account or "").strip()
+        if not acc:
+            raise HTTPException(status_code=400, detail="account 不能为空")
+        if not callable(getattr(adapter, "remove_account", None)):
+            raise HTTPException(status_code=501, detail="当前适配器不支持解绑账号")
+        try:
+            res = adapter.remove_account(acc)
+            return {"ok": True, "data": res}
+        except BridgeAdapterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/runtimes/stop-all")
+    def api_stop_all_colab_runtimes():
+        try:
+            acc_resp = adapter.list_accounts(refresh_usage=False)
+            accounts = acc_resp.get("accounts") if isinstance(acc_resp, dict) else []
+            stopped: List[str] = []
+            errors: List[str] = []
+            for item in (accounts or []):
+                if not isinstance(item, dict):
+                    continue
+                acc_name = str(item.get("account") or "").strip()
+                if not acc_name:
+                    continue
+                try:
+                    adapter.stop_runtime(account=acc_name, stop_all_for_account=True)
+                    stopped.append(acc_name)
+                except Exception as exc:
+                    errors.append(f"{acc_name}: {exc}")
+            with contextlib.suppress(Exception):
+                runtime_mgr.stop_active_runtime(release_colab=False)
+            return {"ok": True, "stopped": stopped, "errors": errors}
+        except BridgeAdapterError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/api/runtime/retry-now")
+    def api_runtime_retry_now():
+        triggered = bool(runtime_mgr.trigger_retry_now()) if callable(getattr(runtime_mgr, "trigger_retry_now", None)) else False
+        return {"ok": True, "triggered": triggered}
 
     @router.post("/api/runtimes/stop")
     def api_stop_colab_runtime(payload: Dict[str, Any]):

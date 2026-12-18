@@ -10189,5 +10189,331 @@ class V026ProvisioningQueueAndGuardTests(unittest.TestCase):
                 rt.shutdown()
 
 
+class V027UnifiedBaselineTests(unittest.TestCase):
+    def test_01_persistent_serve_worker_pid_reuse_and_stdout_isolation(self):
+        import os
+        from core.bridge_adapter import _PersistentBridgeWorker
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_cli = Path(td) / "fake_serve_cli.py"
+            fake_cli.write_text(
+                "import json, os, sys\n"
+                "proto_fd = os.dup(1)\n"
+                "proto_out = os.fdopen(proto_fd, 'w', encoding='utf-8', buffering=1)\n"
+                "sys.stdout = sys.stderr\n"
+                "for raw in sys.stdin:\n"
+                "    line = raw.strip()\n"
+                "    if not line:\n"
+                "        continue\n"
+                "    req = json.loads(line)\n"
+                "    print('NOISY LIB PRINT THAT MUST NOT POLLUTE NDJSON')\n"
+                "    if req.get('action') == '__shutdown__':\n"
+                "        proto_out.write(json.dumps({'id': req.get('id'), 'ok': True, 'data': {'shutdown': True}}) + '\\n')\n"
+                "        break\n"
+                "    proto_out.write(json.dumps({'id': req.get('id'), 'ok': True, 'data': {'pid': os.getpid(), 'echo': req.get('action')}}) + '\\n')\n",
+                encoding="utf-8",
+            )
+            w = _PersistentBridgeWorker(sys.executable, str(fake_cli), os.environ.copy(), ("k",), cwd=td)
+            try:
+                r1 = w.call("list_accounts", {}, timeout_sec=10.0)
+                r2 = w.call("list_runtimes", {}, timeout_sec=10.0)
+                self.assertTrue(r1.get("ok"))
+                self.assertTrue(r2.get("ok"))
+                self.assertEqual(r1["data"]["pid"], r2["data"]["pid"], "Persistent worker must reuse same subprocess PID")
+                self.assertEqual(r2["data"]["echo"], "list_runtimes")
+            finally:
+                w.close()
+
+    def test_02_detect_colab_cli_version_outdated_and_ok(self):
+        from core.bridge_adapter import detect_colab_cli_version
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            py_dir = root / ".venv" / "Scripts"
+            sp_dir = root / ".venv" / "Lib" / "site-packages"
+            py_dir.mkdir(parents=True)
+            sp_dir.mkdir(parents=True)
+            py_exe = py_dir / "python.exe"
+            py_exe.write_bytes(b"")
+
+            (sp_dir / "google_colab_cli-0.7.9.dist-info").mkdir()
+            res_old = detect_colab_cli_version(py_exe)
+            self.assertEqual(res_old["version"], "0.7.9")
+            self.assertTrue(res_old["outdated"])
+
+            (sp_dir / "google_colab_cli-0.7.9.dist-info").rmdir()
+            (sp_dir / "google_colab_cli-0.8.2.dist-info").mkdir()
+            res_ok = detect_colab_cli_version(py_exe)
+            self.assertEqual(res_ok["version"], "0.8.2")
+            self.assertFalse(res_ok["outdated"])
+
+    def test_03_race_2x2_wins_first_and_atomically_releases_excess_win(self):
+        import threading
+        import time
+
+        class Race2x2Adapter(FakeAdapter):
+            def __init__(self):
+                super().__init__()
+                self.stopped: list[tuple[str, str]] = []
+                self.late_released = threading.Event()
+                self.lock = threading.Lock()
+
+            def create_runtime(self, *, account: str, session_name: str = "qwen4-studio", **kwargs: Any) -> Dict[str, Any]:
+                if account == "free-1":
+                    time.sleep(0.05)
+                    return {"ok": True}
+                # free-2 wins slightly later; must be atomically released as excess
+                time.sleep(0.18)
+                return {"ok": True}
+
+            def stop_runtime(self, *, account: str, session_name: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+                with self.lock:
+                    self.stopped.append((account, str(session_name or "")))
+                if account == "free-2":
+                    self.late_released.set()
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "transport": "kernel_relay", "gpu_name": "Tesla T4"}) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = Race2x2Adapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={"deploy_poll_interval_sec": 0.05, "race_stagger_sec": 0.02},
+            )
+            try:
+                rt.start_colab_deploy({
+                    "mode": "free",
+                    "accounts": ["free-1", "free-2"],
+                    "acquire_strategy": "race",
+                })
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                st = rt.get_public_status()
+                self.assertEqual(st["stage"], "ready")
+                self.assertEqual(st["account"], "free-1")
+                self.assertTrue(ad.late_released.wait(timeout=2.0), "Late excess race winner free-2 must be atomically released")
+                self.assertTrue(any(a == "free-2" for a, _ in ad.stopped))
+            finally:
+                rt.shutdown()
+
+    def test_04_http_412_conflict_protects_external_session_until_force_takeover(self):
+        class Conflict412Adapter(FakeAdapter):
+            def __init__(self):
+                super().__init__()
+                self.stopped_accounts: list[str] = []
+                self.cleared = False
+
+            def list_runtimes(self, account: Optional[str] = None, sync_remote: bool = True) -> Dict[str, Any]:
+                return {"runtimes": []}
+
+            def stop_runtime(self, *, account: str, stop_all_for_account: bool = False, **kwargs: Any) -> Dict[str, Any]:
+                self.stopped_accounts.append(account)
+                if stop_all_for_account:
+                    self.cleared = True
+                return {"ok": True}
+
+            def create_runtime(self, *, account: str, **kwargs: Any) -> Dict[str, Any]:
+                if not self.cleared:
+                    raise RuntimeError("HTTP 412 TOO_MANY_ACTIVE_RUNTIMES: external browser session active")
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "transport": "kernel_relay"}) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = Conflict412Adapter()
+            rt = RuntimeManager(adapter=ad, data_dir=Path(td), cfg={"deploy_poll_interval_sec": 0.05})
+            try:
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1"]})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                st1 = rt.get_public_status()
+                self.assertEqual(st1["stage"], "conflict_412")
+                self.assertEqual(st1.get("conflict_412_accounts"), ["free-1"])
+                self.assertEqual(ad.stopped_accounts, [], "Must NOT kill external 412 session without force_takeover")
+
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1"], "force_takeover": True, "force_replace": True})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                st2 = rt.get_public_status()
+                self.assertEqual(st2["stage"], "ready")
+                self.assertIn("free-1", ad.stopped_accounts)
+            finally:
+                rt.shutdown()
+
+    def test_05_trigger_retry_now_wakes_stockout_queue_immediately(self):
+        import threading
+        import time
+
+        class RetryNowAdapter(FakeAdapter):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+                self.first_failed = threading.Event()
+
+            def create_runtime(self, *, account: str, **kwargs: Any) -> Dict[str, Any]:
+                self.calls += 1
+                if self.calls == 1:
+                    self.first_failed.set()
+                    raise RuntimeError("503 NO_RUNTIMES: out of stock")
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "transport": "kernel_relay"}) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = RetryNowAdapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={"deploy_poll_interval_sec": 0.05, "queue_retry_wait_sec": 45.0, "queue_max_wait_sec": 600.0},
+            )
+            try:
+                t0 = time.monotonic()
+                rt.start_colab_deploy({"mode": "free", "accounts": ["free-1"]})
+                self.assertTrue(ad.first_failed.wait(timeout=2.0))
+                time.sleep(0.15)
+                self.assertTrue(rt.trigger_retry_now())
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=3.0)
+                self.assertEqual(rt.get_public_status()["stage"], "ready")
+                self.assertLess(time.monotonic() - t0, 3.0, "trigger_retry_now must wake queue without waiting 45s")
+            finally:
+                rt.shutdown()
+
+    def test_06_pro_pending_sessions_and_session_epoch_rotation(self):
+        class ProEpochAdapter(FakeAdapter):
+            def __init__(self):
+                super().__init__()
+                self.seen_sessions: list[str] = []
+
+            def create_runtime(self, *, account: str, session_name: str = "", **kwargs: Any) -> Dict[str, Any]:
+                self.seen_sessions.append(session_name)
+                if len(self.seen_sessions) == 1:
+                    raise RuntimeError("503 NO_RUNTIMES: temporary L4 unavailable")
+                return {"ok": True}
+
+            def upload_file(self, **kwargs: Any) -> Dict[str, Any]:
+                return {"ok": True}
+
+            def exec_code(self, *, code: str, account: str, **kwargs: Any) -> Dict[str, Any]:
+                if "__Q4_ST__" in code:
+                    return {"stdout": "__Q4_ST__" + json.dumps({"stage": "ready", "transport": "kernel_relay", "gpu_name": "NVIDIA L4"}) + "\n"}
+                return {"stdout": "OK\n"}
+
+        with tempfile.TemporaryDirectory() as td:
+            ad = ProEpochAdapter()
+            rt = RuntimeManager(
+                adapter=ad,
+                data_dir=Path(td),
+                cfg={"deploy_poll_interval_sec": 0.05, "queue_retry_wait_sec": 0.05, "queue_max_wait_sec": 5.0},
+            )
+            try:
+                rt.start_colab_deploy({"mode": "pro", "accounts": ["pro-1"], "gpu": "L4"})
+                if rt._deploy_thread:
+                    rt._deploy_thread.join(timeout=5.0)
+                self.assertEqual(rt.get_public_status()["stage"], "ready")
+                self.assertEqual(len(ad.seen_sessions), 2)
+                self.assertNotEqual(ad.seen_sessions[0], ad.seen_sessions[1], "Pro retry must rotate session epoch name")
+                pending_file = Path(td) / "pending_pro_sessions.json"
+                self.assertTrue(pending_file.is_file())
+                saved = json.loads(pending_file.read_text(encoding="utf-8-sig"))
+                sessions = saved.get("sessions") or []
+                self.assertTrue(any(s.get("account") == "pro-1" and s.get("pending") is False for s in sessions))
+                rt.stop_active_runtime(release_colab=True)
+                saved_after = json.loads(pending_file.read_text(encoding="utf-8-sig"))
+                self.assertEqual(saved_after.get("sessions"), [])
+            finally:
+                rt.shutdown()
+
+    def test_07_router_remove_account_stop_all_retry_now_and_cli_version(self):
+        class ExtendedAdapter(FakeAdapter):
+            def __init__(self):
+                super().__init__()
+                self.removed: list[str] = []
+                self.stopped_all: list[str] = []
+
+            def remove_account(self, account: str) -> Dict[str, Any]:
+                self.removed.append(account)
+                return {"ok": True, "removed": account}
+
+            def stop_runtime(self, *, account: str, stop_all_for_account: bool = False, **kwargs: Any) -> Dict[str, Any]:
+                if stop_all_for_account:
+                    self.stopped_all.append(account)
+                return {"ok": True}
+
+            def get_cli_version(self) -> Dict[str, Any]:
+                return {"version": "0.8.0", "outdated": True, "min_required": "0.8.1"}
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ad = ExtendedAdapter()
+            app = create_app(
+                config_override={},
+                adapter_override=ad,
+                upstream_override=FakeUpstream(),
+                data_dir_override=tmp,
+                config_file=tmp / "cfg.json",
+            )
+            client = TestClient(app)
+            h = client.get("/api/health").json()
+            self.assertEqual(h.get("cli_version", {}).get("version"), "0.8.0")
+            self.assertTrue(h.get("cli_version", {}).get("outdated"))
+
+            r_del = client.delete("/api/accounts/free-2")
+            self.assertEqual(r_del.status_code, 200)
+            self.assertEqual(ad.removed, ["free-2"])
+
+            r_stop = client.post("/api/runtimes/stop-all")
+            self.assertEqual(r_stop.status_code, 200)
+            self.assertIn("free-1", ad.stopped_all)
+            self.assertIn("pro-1", ad.stopped_all)
+
+            r_retry = client.post("/api/runtime/retry-now")
+            self.assertEqual(r_retry.status_code, 200)
+            self.assertIn("triggered", r_retry.json())
+
+    def test_08_ensure_valid_stdio_handles_none_streams(self):
+        import contextlib
+        from core.desktop_shell import ensure_valid_stdio
+
+        orig_out, orig_err = sys.stdout, sys.stderr
+        try:
+            sys.stdout = None  # type: ignore[assignment]
+            sys.stderr = None  # type: ignore[assignment]
+            ensure_valid_stdio()
+            self.assertIsNotNone(sys.stdout)
+            self.assertIsNotNone(sys.stderr)
+            sys.stdout.write("safe\n")
+            sys.stderr.write("safe\n")
+        finally:
+            if sys.stdout not in (None, orig_out):
+                with contextlib.suppress(Exception):
+                    sys.stdout.close()
+            if sys.stderr not in (None, orig_err):
+                with contextlib.suppress(Exception):
+                    sys.stderr.close()
+            sys.stdout = orig_out
+            sys.stderr = orig_err
+
+
 if __name__ == "__main__":
     unittest.main()

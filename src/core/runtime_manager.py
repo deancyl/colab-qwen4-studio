@@ -161,6 +161,7 @@ _STAGE_PLAIN_MAP = {
     "warming_up": "正在执行 1-token 内存热身（加速首轮对话）...",
     "starting_tunnel": "正在建立加密流式隧道以连接本地网关...",
     "ready": "推理服务在线就绪（可对话 / Agent / 外部 API 接入）",
+    "conflict_412": "检测到外部 Colab 运行时占用（HTTP 412，等待确认接管）",
     "stopping": "正在释放云端算力节点...",
     "failed": "部署或连接失败（请展开日志排查）",
 }
@@ -199,12 +200,14 @@ class RuntimeManager:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.deploy_log_file = self.logs_dir / "runtime_deploy.log"
         self.state_file = self.data_dir / "runtime_state.json"
+        self.pending_pro_file = self.data_dir / "pending_pro_sessions.json"
         self.cfg = cfg
         self._probe_fn = probe_fn
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._deploy_cancel_event = threading.Event()
+        self._retry_now_event = threading.Event()
         self._deploy_gen = 0
         self._deploy_thread: Optional[threading.Thread] = None
         self._allocated_runtime: Optional[tuple[str, str]] = None
@@ -214,6 +217,9 @@ class RuntimeManager:
         self._hb_next_retry_at = 0.0
         self._relay_inflight = 0
         self._account_cooldowns: Dict[str, Dict[str, Any]] = {}
+        self._pro_session_epochs: Dict[str, int] = {}
+        self._touched_pro_sessions: List[Dict[str, Any]] = self._load_pending_pro_sessions()
+        self._queue_waiting = False
         self._logs: List[Dict[str, Any]] = []
         self._log_seq = 0
 
@@ -279,6 +285,9 @@ class RuntimeManager:
             "last_heartbeat_at": 0.0,
             "deploy_started_at": 0.0,
             "deploy_progress": {},
+            "acquire_strategy": str(cfg.get("acquire_strategy") or "sequential"),
+            "conflict_412_accounts": [],
+            "queue_waiting": False,
             "error": "",
         }
         self._restore_persisted_direct()
@@ -395,6 +404,76 @@ class RuntimeManager:
         healthy = [a for a in accounts if a not in active]
         cooled = [a for a in accounts if a in active]
         return healthy + cooled if healthy else list(accounts)
+
+    def _load_pending_pro_sessions(self) -> List[Dict[str, Any]]:
+        data = safe_read_json(self.pending_pro_file)
+        items = data.get("sessions") if isinstance(data, dict) else []
+        return items if isinstance(items, list) else []
+
+    def _persist_pending_pro_sessions(self) -> None:
+        with self._lock:
+            snapshot = list(self._touched_pro_sessions)
+        with contextlib.suppress(Exception):
+            atomic_write_json(self.pending_pro_file, {"sessions": snapshot, "ts": time.time()})
+
+    def _register_pending_pro(self, account: str, session_name: str, gpu: str) -> None:
+        if not account:
+            return
+        with self._lock:
+            self._touched_pro_sessions = [
+                s for s in self._touched_pro_sessions
+                if not (s.get("account") == account and s.get("session_name") == session_name)
+            ]
+            self._touched_pro_sessions.append({
+                "account": account,
+                "session_name": session_name,
+                "gpu": gpu,
+                "pending": True,
+                "ts": time.time(),
+            })
+        self._persist_pending_pro_sessions()
+
+    def _mark_pro_active(self, account: str, session_name: str) -> None:
+        if not account:
+            return
+        with self._lock:
+            for s in self._touched_pro_sessions:
+                if s.get("account") == account and s.get("session_name") == session_name:
+                    s["pending"] = False
+        self._persist_pending_pro_sessions()
+
+    def _clear_pending_pro(self, account: str, session_name: str = "") -> None:
+        if not account:
+            return
+        with self._lock:
+            self._touched_pro_sessions = [
+                s for s in self._touched_pro_sessions
+                if not (s.get("account") == account and (not session_name or s.get("session_name") == session_name))
+            ]
+        self._persist_pending_pro_sessions()
+
+    def _effective_session_name(self, account: str, base_session: str, is_pro: bool) -> str:
+        if not is_pro:
+            return base_session
+        with self._lock:
+            ep = int(self._pro_session_epochs.get(account, 0))
+        return base_session if ep <= 0 else f"{base_session}-e{ep}"
+
+    def _bump_pro_session_epoch(self, account: str) -> None:
+        if not account:
+            return
+        with self._lock:
+            self._pro_session_epochs[account] = int(self._pro_session_epochs.get(account, 0)) + 1
+
+    def trigger_retry_now(self) -> bool:
+        """Immediately wake up a stockout queue wait loop."""
+        with self._lock:
+            waiting = bool(self._queue_waiting)
+        if waiting:
+            self._retry_now_event.set()
+            self.append_log("收到手动「立即重问」指令，马上发起下一轮 GPU 申请...")
+            return True
+        return False
 
     def get_public_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -856,6 +935,12 @@ class RuntimeManager:
             "enable_pro_ssh_tunnel": enable_pro_ssh_tunnel,
             "reuse_existing": bool(payload.get("reuse_existing", True)),
             "auto_queue_on_stockout": bool(payload.get("auto_queue_on_stockout", self.cfg.get("auto_queue_on_stockout", True))),
+            "acquire_strategy": (
+                "race"
+                if str(payload.get("acquire_strategy") or self.cfg.get("acquire_strategy") or "sequential").strip().lower() == "race"
+                else "sequential"
+            ),
+            "force_takeover": bool(payload.get("force_takeover", False)),
             "session_name": session_name,
             "pro_idle_stop_minutes": max(5, min(_opt_int(payload.get("pro_idle_stop_minutes"), int(self.cfg.get("pro_idle_stop_minutes") or 30)), 240)),
         }
@@ -970,6 +1055,9 @@ class RuntimeManager:
                 "mode": plan["mode"],
                 "stage": "provisioning",
                 "ready": False,
+                "acquire_strategy": plan["acquire_strategy"],
+                "conflict_412_accounts": [],
+                "queue_waiting": False,
                 "message": f"正在准备在 {'Free' if plan['mode'] == 'free' else 'Pro'} 节点部署 {plan['model_alias']} ({plan['quant']})...",
                 "account": plan["accounts"][0],
                 "tier": plan["mode"],
@@ -1206,6 +1294,133 @@ class RuntimeManager:
         except Exception as exc:
             return False, f"现有内核探活失败: {exc}"
 
+    def _acquire_via_race(
+        self,
+        *,
+        accounts: List[str],
+        plan: Dict[str, Any],
+        deploy_gen: int,
+        cancel_ev: threading.Event,
+        is_pro: bool,
+        force_takeover: bool,
+    ) -> tuple[Optional[str], List[str], List[str], str, str]:
+        """2-by-2 staggered race: wake immediately on first winner and atomically release excess late wins."""
+        stagger_sec = max(0.0, float(self.cfg.get("race_stagger_sec") if self.cfg.get("race_stagger_sec") is not None else 1.5))
+        gpu = plan["gpu"]
+        high_mem = plan["high_mem"]
+        self.append_log(
+            f"启动 2×2 错峰竞速抢卡（{len(accounts)} 个候选账号，组内错峰 {stagger_sec:.1f}s，首个胜出即刻开跑、多余卡原子归还）...",
+            f"RACE_2X2 start accounts={accounts} gpu={gpu} stagger={stagger_sec}s",
+        )
+        stockout_accs: List[str] = []
+        conflict_412_accs: List[str] = []
+        last_err = ""
+        last_reason = ""
+
+        for batch_start in range(0, len(accounts), 2):
+            if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                return None, [], [], "", ""
+            batch = accounts[batch_start: batch_start + 2]
+            win_lock = threading.Lock()
+            win_ev = threading.Event()
+            winner_holder: List[str] = []
+            done_count = [0]
+            all_done_ev = threading.Event()
+            batch_errs: List[tuple[str, str, str, str]] = []
+
+            def _racer(acc_name: str, delay_s: float) -> None:
+                if delay_s > 0.0:
+                    deadline = time.monotonic() + delay_s
+                    while time.monotonic() < deadline:
+                        if win_ev.is_set() or self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                            with win_lock:
+                                done_count[0] += 1
+                                if done_count[0] >= len(batch):
+                                    all_done_ev.set()
+                            return
+                        time.sleep(min(0.05, max(0.01, deadline - time.monotonic())))
+                if win_ev.is_set() or self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                    with win_lock:
+                        done_count[0] += 1
+                        if done_count[0] >= len(batch):
+                            all_done_ev.set()
+                    return
+
+                sess = self._effective_session_name(acc_name, plan["session_name"], is_pro)
+                if is_pro:
+                    self._register_pending_pro(acc_name, sess, gpu)
+                try:
+                    if force_takeover:
+                        with contextlib.suppress(Exception):
+                            self.adapter.stop_runtime(account=acc_name, stop_all_for_account=True)
+                    self.adapter.create_runtime(
+                        account=acc_name,
+                        session_name=sess,
+                        gpu=gpu,
+                        high_mem=high_mem,
+                        auto_failover=False,
+                    )
+                    won = False
+                    with win_lock:
+                        if not winner_holder and not self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                            winner_holder.append(acc_name)
+                            won = True
+                            win_ev.set()
+                    if won:
+                        if is_pro:
+                            self._mark_pro_active(acc_name, sess)
+                        self._clear_account_cooldown(acc_name)
+                        self.append_log(f"竞速胜出：账号 [{acc_name}] 抢到 {gpu} 算力节点，立即进入部署！")
+                    else:
+                        if is_pro:
+                            self._clear_pending_pro(acc_name, sess)
+                        with contextlib.suppress(Exception):
+                            self.adapter.stop_runtime(account=acc_name, session_name=sess, stop_all_for_account=False)
+                        self.append_log(
+                            f"竞速冗余保护：账号 [{acc_name}] 迟到分配成功，已原子释放归还额度。",
+                            f"RACE_EXCESS_RELEASED account={acc_name} session={sess}",
+                        )
+                except Exception as exc:
+                    err_txt = str(exc)
+                    cat, zh = _classify_create_runtime_error(err_txt)
+                    if is_pro:
+                        self._clear_pending_pro(acc_name, sess)
+                        self._bump_pro_session_epoch(acc_name)
+                    if cat == "quota_or_auth":
+                        self._mark_account_cooldown(acc_name, cat, zh)
+                    with win_lock:
+                        batch_errs.append((acc_name, cat, zh, err_txt))
+                finally:
+                    with win_lock:
+                        done_count[0] += 1
+                        if done_count[0] >= len(batch):
+                            all_done_ev.set()
+
+            threads: List[threading.Thread] = []
+            for idx_b, acc_b in enumerate(batch):
+                t = threading.Thread(target=_racer, args=(acc_b, stagger_sec * idx_b), daemon=True)
+                threads.append(t)
+                t.start()
+
+            while not win_ev.is_set() and not all_done_ev.is_set():
+                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                    break
+                win_ev.wait(0.05)
+
+            if winner_holder:
+                return winner_holder[0], stockout_accs, conflict_412_accs, "", ""
+
+            for acc_e, cat_e, zh_e, txt_e in batch_errs:
+                last_err = txt_e
+                last_reason = zh_e
+                if cat_e == "transient_stock":
+                    stockout_accs.append(acc_e)
+                elif cat_e == "too_many_active":
+                    conflict_412_accs.append(acc_e)
+                self.append_log(f"竞速账号 [{acc_e}] 申请未成功（{zh_e}）", f"RACE fail {acc_e} [{cat_e}]: {txt_e}", level="warn")
+
+        return None, stockout_accs, conflict_412_accs, last_err, last_reason
+
     def _acquire_runtime_from_pool(
         self,
         *,
@@ -1216,12 +1431,16 @@ class RuntimeManager:
         reuse_hint: Optional[tuple[str, str]],
         reuse_allowed: bool,
         queue_deadline: float,
-    ) -> tuple[Optional[str], bool, List[str], str, str]:
-        """Try to reuse or provision a runtime across candidate accounts with error classification & stockout queue.
+    ) -> tuple[Optional[str], bool, List[str], str, str, List[str]]:
+        """Try to reuse or provision a runtime across candidate accounts with error classification,
+        optional 2x2 race, HTTP 412 conflict protection, Pro pending tracking & stockout queue.
 
-        Returns (account_or_none, reused_existing, remaining_accounts_after_acc, last_err, last_fail_reason).
+        Returns (account_or_none, reused_existing, remaining_accounts, last_err, last_fail_reason, conflict_412_accounts).
         """
         auto_queue = bool(plan.get("auto_queue_on_stockout", True))
+        is_pro = plan.get("mode") == "pro"
+        force_takeover = bool(plan.get("force_takeover", False))
+        acquire_strategy = str(plan.get("acquire_strategy") or "sequential")
         queue_retry_wait_sec = max(0.05, float(self.cfg.get("queue_retry_wait_sec") or 40.0))
         queue_max_wait_sec = max(
             0.0,
@@ -1231,125 +1450,197 @@ class RuntimeManager:
         queue_round = 0
         last_err = ""
         last_fail_reason = ""
+        conflict_412_accounts: List[str] = []
 
         while accounts_to_try:
             next_round_stockout: List[str] = []
-            for acc_idx, acc in enumerate(accounts_to_try):
-                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                    return None, False, [], "", ""
-                if acc_idx > 0 or queue_round > 0:
-                    with self._lock:
-                        if self._deploy_gen == deploy_gen:
-                            self._state["deploy_started_at"] = time.time()
-                reused_existing = False
-                if queue_round == 0 and reuse_allowed and reuse_hint == (acc, plan["session_name"]):
-                    ok_reuse, reuse_info = self._try_reuse_existing_runtime(acc, plan, deploy_gen, cancel_ev)
-                    if ok_reuse:
-                        reused_existing = True
-                        self.append_log(
-                            f"已沿用账号 [{acc}] 在线同名会话 '{plan['session_name']}'（GPU: {reuse_info}），免重申算力卡并保留本地引擎/模型缓存...",
-                            f"REUSED EXISTING RUNTIME: account={acc} session={plan['session_name']} gpu={reuse_info}",
-                        )
-                    else:
-                        self.append_log(
-                            f"账号 [{acc}] 原会话无法直接沿用（{reuse_info}），转为重新申请 {plan['gpu']} 运行时...",
-                            f"REUSE HINT MISS on {acc}: {reuse_info}",
-                            level="warn",
-                        )
+            conflict_412_accounts = []
 
-                if not reused_existing:
-                    self.append_log(
-                        f"正在向账号 [{acc}] 申请 {plan['gpu']} 运行时...",
-                        f"create_runtime(account={acc}, gpu={plan['gpu']}, high_mem={plan['high_mem']})",
-                    )
-                    try:
-                        self.adapter.create_runtime(
-                            account=acc,
-                            session_name=plan["session_name"],
-                            gpu=plan["gpu"],
-                            high_mem=plan["high_mem"],
-                            auto_failover=False,
+            if (
+                acquire_strategy == "race"
+                and len(accounts_to_try) > 1
+                and not (queue_round == 0 and reuse_allowed and reuse_hint is not None)
+            ):
+                winner, r_stockout, r_412, r_err, r_reason = self._acquire_via_race(
+                    accounts=accounts_to_try,
+                    plan=plan,
+                    deploy_gen=deploy_gen,
+                    cancel_ev=cancel_ev,
+                    is_pro=is_pro,
+                    force_takeover=force_takeover,
+                )
+                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                    return None, False, [], "", "", []
+                if winner:
+                    plan["session_name"] = self._effective_session_name(winner, plan["session_name"], is_pro)
+                    rem = [a for a in accounts_to_try if a != winner]
+                    return winner, False, rem, "", "", []
+                next_round_stockout.extend(r_stockout)
+                conflict_412_accounts.extend(r_412)
+                if r_err:
+                    last_err = r_err
+                if r_reason:
+                    last_fail_reason = r_reason
+            else:
+                for acc_idx, acc in enumerate(accounts_to_try):
+                    if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                        return None, False, [], "", "", []
+                    if acc_idx > 0 or queue_round > 0:
+                        with self._lock:
+                            if self._deploy_gen == deploy_gen:
+                                self._state["deploy_started_at"] = time.time()
+                    eff_session = self._effective_session_name(acc, plan["session_name"], is_pro)
+                    reused_existing = False
+                    if queue_round == 0 and reuse_allowed and reuse_hint == (acc, plan["session_name"]):
+                        ok_reuse, reuse_info = self._try_reuse_existing_runtime(acc, plan, deploy_gen, cancel_ev)
+                        if ok_reuse:
+                            reused_existing = True
+                            self.append_log(
+                                f"已沿用账号 [{acc}] 在线同名会话 '{plan['session_name']}'（GPU: {reuse_info}），免重申算力卡并保留本地引擎/模型缓存...",
+                                f"REUSED EXISTING RUNTIME: account={acc} session={plan['session_name']} gpu={reuse_info}",
+                            )
+                        else:
+                            self.append_log(
+                                f"账号 [{acc}] 原会话无法直接沿用（{reuse_info}），转为重新申请 {plan['gpu']} 运行时...",
+                                f"REUSE HINT MISS on {acc}: {reuse_info}",
+                                level="warn",
+                            )
+
+                    if not reused_existing:
+                        self.append_log(
+                            f"正在向账号 [{acc}] 申请 {plan['gpu']} 运行时...",
+                            f"create_runtime(account={acc}, session={eff_session}, gpu={plan['gpu']}, high_mem={plan['high_mem']})",
                         )
-                    except Exception as exc:
-                        err_txt = str(exc)
-                        err_cat, err_zh = _classify_create_runtime_error(err_txt)
-                        if err_cat == "already_exists" and not self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                            reuse_reason = "已强制重新申请"
-                            if reuse_allowed:
-                                ok_reuse, reuse_info = self._try_reuse_existing_runtime(acc, plan, deploy_gen, cancel_ev)
-                                if ok_reuse:
-                                    reused_existing = True
+                        if is_pro:
+                            self._register_pending_pro(acc, eff_session, plan["gpu"])
+                        try:
+                            if force_takeover:
+                                with contextlib.suppress(Exception):
+                                    self.adapter.stop_runtime(account=acc, stop_all_for_account=True)
+                            self.adapter.create_runtime(
+                                account=acc,
+                                session_name=eff_session,
+                                gpu=plan["gpu"],
+                                high_mem=plan["high_mem"],
+                                auto_failover=False,
+                            )
+                            if is_pro:
+                                self._mark_pro_active(acc, eff_session)
+                        except Exception as exc:
+                            err_txt = str(exc)
+                            err_cat, err_zh = _classify_create_runtime_error(err_txt)
+                            if is_pro and err_cat != "already_exists":
+                                self._clear_pending_pro(acc, eff_session)
+                                self._bump_pro_session_epoch(acc)
+                            if err_cat == "already_exists" and not self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                                reuse_reason = "已强制重新申请"
+                                if reuse_allowed:
+                                    ok_reuse, reuse_info = self._try_reuse_existing_runtime(acc, plan, deploy_gen, cancel_ev)
+                                    if ok_reuse:
+                                        reused_existing = True
+                                        if is_pro:
+                                            self._mark_pro_active(acc, eff_session)
+                                        self.append_log(
+                                            f"检测到账号 [{acc}] 同名会话 '{plan['session_name']}' 算力卡未释放且规格匹配（{reuse_info}），直接沿用该节点（免重申 GPU、保留已缓存引擎与模型）！",
+                                            f"REUSED ON SESSION_EXISTS: account={acc} session={plan['session_name']} gpu={reuse_info}",
+                                        )
+                                    else:
+                                        reuse_reason = reuse_info
+                                if not reused_existing:
                                     self.append_log(
-                                        f"检测到账号 [{acc}] 同名会话 '{plan['session_name']}' 算力卡未释放且规格匹配（{reuse_info}），直接沿用该节点（免重申 GPU、保留已缓存引擎与模型）！",
-                                        f"REUSED ON SESSION_EXISTS: account={acc} session={plan['session_name']} gpu={reuse_info}",
+                                        f"检测到账号 [{acc}] 存在同名会话 '{eff_session}'（无法沿用：{reuse_reason}），自动清理后重新申请...",
+                                        f"Cleaning stale/mismatched session on {acc} ({reuse_reason}): {err_txt}",
+                                        level="warn",
+                                    )
+                                    with contextlib.suppress(Exception):
+                                        self.adapter.stop_runtime(
+                                            account=acc,
+                                            session_name=eff_session,
+                                            stop_all_for_account=False,
+                                        )
+                                    cancel_ev.wait(0.15)
+                                    if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                                        return None, False, [], "", "", []
+                                    try:
+                                        self.adapter.create_runtime(
+                                            account=acc,
+                                            session_name=eff_session,
+                                            gpu=plan["gpu"],
+                                            high_mem=plan["high_mem"],
+                                            auto_failover=False,
+                                        )
+                                        if is_pro:
+                                            self._mark_pro_active(acc, eff_session)
+                                    except Exception as retry_exc:
+                                        last_err = str(retry_exc)
+                                        r_cat, r_zh = _classify_create_runtime_error(last_err)
+                                        last_fail_reason = r_zh
+                                        if is_pro:
+                                            self._clear_pending_pro(acc, eff_session)
+                                            self._bump_pro_session_epoch(acc)
+                                        if r_cat == "transient_stock":
+                                            next_round_stockout.append(acc)
+                                        elif r_cat == "quota_or_auth":
+                                            self._mark_account_cooldown(acc, r_cat, r_zh)
+                                        elif r_cat == "too_many_active":
+                                            conflict_412_accounts.append(acc)
+                                        self.append_log(
+                                            f"账号 [{acc}] 清理重试后仍申请失败（{r_zh}），尝试池内下一个账号...",
+                                            f"create_runtime retry failed on {acc} [{r_cat}]: {retry_exc}",
+                                            level="warn",
+                                        )
+                                        continue
+                            elif err_cat == "too_many_active" and not force_takeover:
+                                ok_adopt, adopt_info = self._try_reuse_existing_runtime(acc, plan, deploy_gen, cancel_ev)
+                                if ok_adopt:
+                                    reused_existing = True
+                                    if is_pro:
+                                        self._register_pending_pro(acc, plan["session_name"], plan["gpu"])
+                                        self._mark_pro_active(acc, plan["session_name"])
+                                    self.append_log(
+                                        f"账号 [{acc}] 返回 412，已安全领养在线同名会话（{adopt_info}），免强杀复用成功！",
+                                        f"ADOPTED ON 412: account={acc} gpu={adopt_info}",
                                     )
                                 else:
-                                    reuse_reason = reuse_info
-                            if not reused_existing:
-                                self.append_log(
-                                    f"检测到账号 [{acc}] 存在同名会话 '{plan['session_name']}'（无法沿用：{reuse_reason}），自动清理后重新申请...",
-                                    f"Cleaning stale/mismatched session on {acc} ({reuse_reason}): {err_txt}",
-                                    level="warn",
-                                )
-                                with contextlib.suppress(Exception):
-                                    self.adapter.stop_runtime(
-                                        account=acc,
-                                        session_name=plan["session_name"],
-                                        stop_all_for_account=False,
-                                    )
-                                cancel_ev.wait(0.15)
-                                if self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                                    return None, False, [], "", ""
-                                try:
-                                    self.adapter.create_runtime(
-                                        account=acc,
-                                        session_name=plan["session_name"],
-                                        gpu=plan["gpu"],
-                                        high_mem=plan["high_mem"],
-                                        auto_failover=False,
-                                    )
-                                except Exception as retry_exc:
-                                    last_err = str(retry_exc)
-                                    r_cat, r_zh = _classify_create_runtime_error(last_err)
-                                    last_fail_reason = r_zh
-                                    if r_cat == "transient_stock":
-                                        next_round_stockout.append(acc)
-                                    elif r_cat == "quota_or_auth":
-                                        self._mark_account_cooldown(acc, r_cat, r_zh)
+                                    last_err = err_txt
+                                    last_fail_reason = err_zh
+                                    conflict_412_accounts.append(acc)
                                     self.append_log(
-                                        f"账号 [{acc}] 清理重试后仍申请失败（{r_zh}），尝试池内下一个账号...",
-                                        f"create_runtime retry failed on {acc} [{r_cat}]: {retry_exc}",
+                                        f"账号 [{acc}] 返回 HTTP 412（疑似浏览器网页端占用了运行时，已保护不擅自强杀）",
+                                        f"HTTP 412 conflict on {acc}: {exc}",
                                         level="warn",
                                     )
                                     continue
-                        else:
-                            last_err = err_txt
-                            last_fail_reason = err_zh
-                            if err_cat == "transient_stock":
-                                next_round_stockout.append(acc)
-                                self.append_log(
-                                    f"账号 [{acc}] 暂时拿不到 {plan['gpu']}（{err_zh}），继续尝试池内下一个账号...",
-                                    f"create_runtime stockout on {acc} [{err_cat}]: {exc}",
-                                    level="warn",
-                                )
-                            elif err_cat == "quota_or_auth":
-                                self._mark_account_cooldown(acc, err_cat, err_zh)
-                                self.append_log(
-                                    f"账号 [{acc}] {err_zh}，已移出本轮排队并尝试下一个账号...",
-                                    f"create_runtime skipped on {acc} [{err_cat}]: {exc}",
-                                    level="warn",
-                                )
                             else:
-                                self.append_log(
-                                    f"账号 [{acc}] {err_zh}，尝试池内下一个账号...",
-                                    f"create_runtime failed on {acc} [{err_cat}]: {exc}",
-                                    level="warn",
-                                )
-                            continue
+                                last_err = err_txt
+                                last_fail_reason = err_zh
+                                if err_cat == "transient_stock":
+                                    next_round_stockout.append(acc)
+                                    self.append_log(
+                                        f"账号 [{acc}] 暂时拿不到 {plan['gpu']}（{err_zh}），继续尝试池内下一个账号...",
+                                        f"create_runtime stockout on {acc} [{err_cat}]: {exc}",
+                                        level="warn",
+                                    )
+                                elif err_cat == "quota_or_auth":
+                                    self._mark_account_cooldown(acc, err_cat, err_zh)
+                                    self.append_log(
+                                        f"账号 [{acc}] {err_zh}，已移出本轮排队并尝试下一个账号...",
+                                        f"create_runtime skipped on {acc} [{err_cat}]: {exc}",
+                                        level="warn",
+                                    )
+                                else:
+                                    self.append_log(
+                                        f"账号 [{acc}] {err_zh}，尝试池内下一个账号...",
+                                        f"create_runtime failed on {acc} [{err_cat}]: {exc}",
+                                        level="warn",
+                                    )
+                                continue
 
-                self._clear_account_cooldown(acc)
-                remaining = accounts_to_try[acc_idx + 1:] + [a for a in next_round_stockout if a != acc]
-                return acc, reused_existing, remaining, "", ""
+                    self._clear_account_cooldown(acc)
+                    if not reused_existing:
+                        plan["session_name"] = eff_session
+                    remaining = accounts_to_try[acc_idx + 1:] + [a for a in next_round_stockout if a != acc]
+                    return acc, reused_existing, remaining, "", "", []
 
             if (
                 auto_queue
@@ -1362,12 +1653,15 @@ class RuntimeManager:
                 wait_label = f"{int(round(queue_retry_wait_sec))}秒" if queue_retry_wait_sec >= 1.0 else f"{queue_retry_wait_sec:.2f}秒"
                 q_msg = (
                     f"{plan['gpu']} 暂时无空闲库存，排队自动重试中（第 {queue_round} 轮 · "
-                    f"候选 {len(next_round_stockout)} 个账号 · {wait_label}后重试，可随时点停止取消）"
+                    f"候选 {len(next_round_stockout)} 个账号 · {wait_label}后重试，可点「立即重问」或停止）"
                 )
+                self._retry_now_event.clear()
                 with self._lock:
+                    self._queue_waiting = True
                     if self._deploy_gen == deploy_gen:
                         self._state.update({
                             "stage": "provisioning",
+                            "queue_waiting": True,
                             "message": q_msg,
                             "deploy_progress": {
                                 "phase": "provisioning",
@@ -1376,14 +1670,26 @@ class RuntimeManager:
                             },
                         })
                 self.append_log(q_msg, f"STOCKOUT QUEUE round={queue_round} accounts={next_round_stockout} wait={queue_retry_wait_sec}s", level="warn")
-                cancel_ev.wait(queue_retry_wait_sec)
+                wait_end = time.monotonic() + queue_retry_wait_sec
+                while time.monotonic() < wait_end:
+                    if self._is_deploy_cancelled(deploy_gen, cancel_ev):
+                        break
+                    if self._retry_now_event.is_set():
+                        self._retry_now_event.clear()
+                        break
+                    step = min(0.2, max(0.01, wait_end - time.monotonic()))
+                    cancel_ev.wait(step)
+                with self._lock:
+                    self._queue_waiting = False
+                    if self._deploy_gen == deploy_gen:
+                        self._state["queue_waiting"] = False
                 if self._is_deploy_cancelled(deploy_gen, cancel_ev):
-                    return None, False, [], "", ""
+                    return None, False, [], "", "", []
                 accounts_to_try = next_round_stockout
                 continue
             break
 
-        return None, False, [], last_err, last_fail_reason
+        return None, False, [], last_err, last_fail_reason, conflict_412_accounts
 
     def _deploy_worker_loop(
         self,
@@ -1461,11 +1767,12 @@ class RuntimeManager:
         queue_deadline = time.time() + queue_max_wait_sec
         remaining_accounts = list(plan["accounts"])
         last_fail_reason = ""
+        conflict_412_accounts: List[str] = []
         first_attempt = True
 
         try:
             while remaining_accounts:
-                acc, reused_existing, next_remaining, acq_err, acq_reason = self._acquire_runtime_from_pool(
+                acc, reused_existing, next_remaining, acq_err, acq_reason, acq_412 = self._acquire_runtime_from_pool(
                     candidate_accounts=remaining_accounts,
                     plan=plan,
                     deploy_gen=deploy_gen,
@@ -1484,8 +1791,13 @@ class RuntimeManager:
                         last_err = acq_err
                     if acq_reason:
                         last_fail_reason = acq_reason
+                    if acq_412:
+                        conflict_412_accounts = list(acq_412)
                     break
                 remaining_accounts = next_remaining
+                with self._lock:
+                    if self._deploy_gen == deploy_gen:
+                        self._state["session_name"] = plan["session_name"]
 
                 stale_gen = False
                 with self._lock:
@@ -1866,13 +2178,24 @@ class RuntimeManager:
 
             with self._lock:
                 if self._deploy_gen == deploy_gen:
-                    reason_prefix = f"（{last_fail_reason}）" if last_fail_reason else ""
-                    self._state.update({
-                        "stage": "failed",
-                        "ready": False,
-                        "message": f"未能申请到可用 GPU 运行时{reason_prefix}：{last_err}",
-                        "error": last_err,
-                    })
+                    if conflict_412_accounts:
+                        self._state.update({
+                            "stage": "conflict_412",
+                            "ready": False,
+                            "conflict_412_accounts": conflict_412_accounts,
+                            "queue_waiting": False,
+                            "message": f"HTTP 412 冲突：账号 {', '.join(conflict_412_accounts)} 已有外部运行中实例，请在界面确认是否接管",
+                            "error": last_err,
+                        })
+                    else:
+                        reason_prefix = f"（{last_fail_reason}）" if last_fail_reason else ""
+                        self._state.update({
+                            "stage": "failed",
+                            "ready": False,
+                            "queue_waiting": False,
+                            "message": f"未能申请到可用 GPU 运行时{reason_prefix}：{last_err}",
+                            "error": last_err,
+                        })
             self.append_log(f"所有候选账号均未能完成部署：{last_err}", level="error")
         finally:
             with self._lock:
@@ -2148,11 +2471,17 @@ class RuntimeManager:
                 self.append_log(f"已释放 Colab 节点（账号: {account}, 会话: {session_name}）")
             except Exception as exc:
                 self.append_log(f"释放 Colab 节点时提示：{exc}", level="warn")
+            if mode == "pro":
+                self._clear_pending_pro(account, session_name)
 
         with self._lock:
+            self._queue_waiting = False
+            self._retry_now_event.set()
             self._state.update({
                 "stage": "idle",
                 "ready": False,
+                "queue_waiting": False,
+                "conflict_412_accounts": [],
                 "message": "已断开/停止推理服务",
                 "transport": "",
                 "base_url": "",

@@ -10,6 +10,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -246,12 +247,22 @@ def wait_for_server_ready(port: int, app_id: str, timeout_sec: float = 10.0) -> 
     return False
 
 
+def ensure_valid_stdio() -> None:
+    """Redirect None stdout/stderr under pythonw.exe to os.devnull so third-party writes never crash."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
 def run_tray_main_loop(
     shell_cfg: AppShellConfig,
     *,
     url: str,
     data_dir: Path,
+    logs_dir: Optional[Path] = None,
     stop_event: threading.Event,
+    on_release_gpu: Optional[Callable[[], None]] = None,
     on_shutdown: Callable[[], None],
     log_fn: Callable[[str], None],
 ) -> None:
@@ -273,6 +284,20 @@ def run_tray_main_loop(
                 daemon=True,
             ).start()
 
+        def on_release(_icon, _item):
+            if callable(on_release_gpu):
+                log_fn("收到托盘菜单「释放云端 GPU」，正在后台停止活跃云端节点...")
+                threading.Thread(target=on_release_gpu, daemon=True).start()
+
+        def on_open_logs(_icon, _item):
+            target_dir = logs_dir if logs_dir is not None else (data_dir / "logs")
+            if os.name == "nt" and target_dir.exists():
+                subprocess.Popen(
+                    ["explorer.exe", str(target_dir)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+
         def on_exit(icon, _item):
             with contextlib.suppress(Exception):
                 log_fn("收到托盘菜单「退出服务」，本地后台即将退出（Free 远端算力保留，Pro 远端自动止费）。")
@@ -281,10 +306,13 @@ def run_tray_main_loop(
             icon.stop()
             os._exit(0)
 
-        menu = pystray.Menu(
-            pystray.MenuItem(f"打开 {shell_cfg.app_title}", on_open, default=True),
-            pystray.MenuItem("退出服务", on_exit),
-        )
+        items = [pystray.MenuItem(f"打开 {shell_cfg.app_title}", on_open, default=True)]
+        if callable(on_release_gpu):
+            items.append(pystray.MenuItem("释放云端 GPU", on_release))
+        if logs_dir is not None:
+            items.append(pystray.MenuItem("打开日志目录", on_open_logs))
+        items.append(pystray.MenuItem("退出服务", on_exit))
+        menu = pystray.Menu(*items)
         icon = pystray.Icon(shell_cfg.tray_icon_name, img, f"{shell_cfg.app_title} ({shell_cfg.app_subtitle})", menu)
 
         def _watch():
@@ -383,7 +411,15 @@ def run_desktop_main(
     def _shutdown_all():
         with contextlib.suppress(Exception):
             app.state.runtime_mgr.shutdown()
+        if hasattr(app.state, "adapter") and callable(getattr(app.state.adapter, "close", None)):
+            with contextlib.suppress(Exception):
+                app.state.adapter.close()
         cleanup_runtime_files()
+
+    def _release_gpu():
+        if hasattr(app.state, "runtime_mgr"):
+            with contextlib.suppress(Exception):
+                app.state.runtime_mgr.stop_active_runtime(release_colab=True)
 
     try:
         if args.no_tray:
@@ -394,7 +430,9 @@ def run_desktop_main(
                 shell_cfg,
                 url=app_url,
                 data_dir=data_dir,
+                logs_dir=logs_dir,
                 stop_event=stop_event,
+                on_release_gpu=_release_gpu,
                 on_shutdown=_shutdown_all,
                 log_fn=log_line,
             )

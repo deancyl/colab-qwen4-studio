@@ -1875,6 +1875,23 @@
         idleSpan.textContent = "空闲";
         right.appendChild(idleSpan);
       }
+      const unbindBtn = document.createElement("button");
+      unbindBtn.type = "button";
+      unbindBtn.className = "btn btn-ghost btn-xs";
+      unbindBtn.textContent = "解绑";
+      unbindBtn.title = `解绑账号 ${acc.account}`;
+      unbindBtn.addEventListener("click", async () => {
+        const ok = await confirmAction("解绑 Google 账号", `确定从本地账号池解绑 ${acc.account}？（不会删除你的 Google 账号）`);
+        if (!ok) return;
+        try {
+          await apiJson(`/api/accounts/${encodeURIComponent(acc.account)}`, { method: "DELETE" });
+          toast(`已解绑账号 ${acc.account}`);
+          refreshAccounts(true);
+        } catch (err) {
+          toast(`解绑失败: ${err.message}`);
+        }
+      });
+      right.appendChild(unbindBtn);
 
       row.append(left, right);
       host.appendChild(row);
@@ -2005,6 +2022,12 @@
       stageBadge.textContent = stageZh;
       stageBadge.className = "badge badge-busy";
       hwBadge.hidden = true;
+    } else if (rt.stage === "conflict_412") {
+      badge.textContent = "⚠️ 412 冲突";
+      badge.className = "badge badge-warn";
+      stageBadge.textContent = "等待确认接管";
+      stageBadge.className = "badge badge-warn";
+      hwBadge.hidden = true;
     } else if (rt.stage === "failed") {
       badge.textContent = "✕ 部署失败";
       badge.className = "badge badge-error";
@@ -2021,6 +2044,18 @@
 
     $("#telemetry-message").textContent = rt.message || rt.plain_stage || "";
     renderDeployProgressTick();
+    const qBanner = $("#queue-retry-banner");
+    if (qBanner) qBanner.hidden = !Boolean(rt.queue_waiting);
+    const c412Banner = $("#conflict-412-banner");
+    if (c412Banner) {
+      const is412 = rt.stage === "conflict_412";
+      c412Banner.hidden = !is412;
+      const c412Txt = $("#conflict-412-text");
+      if (is412 && c412Txt) {
+        const accs = Array.isArray(rt.conflict_412_accounts) ? rt.conflict_412_accounts.join(", ") : "";
+        c412Txt.textContent = `⚠️ HTTP 412 冲突：账号 ${accs || "目标账号"} 已有外部运行中实例（疑似浏览器网页端占用，已保护未擅自强杀）。`;
+      }
+    }
 
     const vUsed = Number(rt.vram_used_mb || 0);
     const vTot = Number(rt.vram_total_mb || 0);
@@ -3367,8 +3402,11 @@
           strata_mtp_spec: 2,
           enable_pro_ssh_tunnel: state.runtimeMode === "pro" ? Boolean($("#deploy-pro-ssh-tunnel")?.checked) : false,
           pro_idle_stop_minutes: Number($("#deploy-pro-idle").value || 30),
-          force_replace: needsReplace,
+          acquire_strategy: ($("#deploy-acquire-strategy")?.value || "sequential"),
+          force_takeover: Boolean(state._pendingForceTakeover),
+          force_replace: needsReplace || Boolean(state._pendingForceTakeover),
         };
+        state._pendingForceTakeover = false;
         if (state.inspectedRepo && state.inspectedRepo.repo_id === repoVal) {
           deployBody.mmproj_repo = state.inspectedRepo.mmproj_repo || "";
           deployBody.mmproj_file = state.inspectedRepo.mmproj_file || "";
@@ -3791,6 +3829,38 @@
 
     const cfgRes = await apiJson("/api/studio/config");
     state.config = cfgRes.config || state.config;
+    const cliVer = state.config.cli_version;
+    if (cliVer && cliVer.outdated) {
+      const banner = $("#cli-version-banner");
+      const txt = $("#cli-version-text");
+      if (txt) txt.textContent = `当前 v${cliVer.version}`;
+      if (banner) banner.hidden = false;
+    }
+    $("#btn-retry-now")?.addEventListener("click", async () => {
+      try {
+        const r = await apiJson("/api/runtime/retry-now", { method: "POST" });
+        toast(r.triggered ? "已立即触发下一轮抢卡" : "当前未处于排队状态");
+      } catch (err) {
+        toast(`触发失败: ${err.message}`);
+      }
+    });
+    $("#btn-force-takeover-412")?.addEventListener("click", async () => {
+      const ok = await confirmAction("确认接管外部 Colab 运行时", "将清理冲突账号上的旧运行时并重新启动部署，确认继续？");
+      if (!ok) return;
+      state._pendingForceTakeover = true;
+      $("#btn-deploy-colab")?.click();
+    });
+    $("#btn-stop-all-runtimes")?.addEventListener("click", async () => {
+      const ok = await confirmAction("🛑 释放全部运行时", "确定停止所有已绑定账号下的全部 Colab 运行时实例？");
+      if (!ok) return;
+      try {
+        const r = await apiJson("/api/runtimes/stop-all", { method: "POST" });
+        toast(`已向 ${(r.stopped || []).length} 个账号发送释放指令`);
+        refreshAccounts(true);
+      } catch (err) {
+        toast(`释放全部失败: ${err.message}`);
+      }
+    });
     state.modelPresets = state.config.model_presets || [];
     state.scenarioPresets = state.config.scenario_presets || [];
     state.externalMtpPresets = state.config.external_mtp_presets || [];

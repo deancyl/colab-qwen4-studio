@@ -286,12 +286,13 @@ def _build_local_service(bridge_home: Path) -> Any:
     return ColabService(paths, repo, token_store, config, auth_manager, router)
 
 
-def _dispatch(action: str, params: Dict[str, Any]) -> Any:
-    bridge_home = _setup_sys_path()
+def _dispatch(action: str, params: Dict[str, Any], svc: Any = None) -> Any:
     if action in {"create_runtime", "exec_code", "exec_file"}:
         os.environ["COLAB_CLI_ASSIGN_RETRIES"] = str(int(params.get("assign_retries", 1)))
         os.environ.setdefault("COLAB_CLI_RETRY_BACKOFF", "5")
-    svc = _build_local_service(bridge_home)
+    if svc is None:
+        bridge_home = _setup_sys_path()
+        svc = _build_local_service(bridge_home)
 
     if action == "list_accounts":
         return svc.list_accounts(refresh_usage=bool(params.get("refresh_usage", False)))
@@ -356,6 +357,17 @@ def _dispatch(action: str, params: Dict[str, Any]) -> Any:
             label=params.get("label") or None,
             open_browser=bool(params.get("open_browser", True)),
         )
+
+    if action == "remove_account":
+        acc_name = str(params.get("account") or "").strip()
+        if not acc_name:
+            raise ValueError("account 不能为空")
+        if callable(getattr(svc, "remove_account", None)):
+            return svc.remove_account(acc_name)
+        if callable(getattr(svc.auth_manager, "remove_account", None)):
+            return svc.auth_manager.remove_account(acc_name)
+        svc.repo.delete_account(acc_name)
+        return {"ok": True, "removed": acc_name}
 
     if action == "login_finish":
         return svc.auth_manager.finish_login(
@@ -956,7 +968,58 @@ def _run_stream_daemon(init_params: Dict[str, Any]) -> int:
     return 0
 
 
+def _serve_forever() -> int:
+    """Persistent NDJSON RPC loop isolating protocol output on duplicated fd 1."""
+    proto_fd = os.dup(1)
+    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr
+
+    svc: Any = None
+    init_err = ""
+    try:
+        bridge_home = _setup_sys_path()
+        svc = _build_local_service(bridge_home)
+    except Exception as exc:
+        init_err = f"{type(exc).__name__}: {exc}"
+
+    def _emit(payload: Dict[str, Any]) -> None:
+        proto_out.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+        proto_out.flush()
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        req_id = None
+        try:
+            req = json.loads(line)
+            req_id = req.get("id")
+            action = str(req.get("action") or "").strip()
+            params = req.get("params") if isinstance(req.get("params"), dict) else {}
+            if action == "__shutdown__":
+                _emit({"id": req_id, "ok": True, "data": {"shutdown": True}})
+                break
+            if action == "__ping__":
+                _emit({"id": req_id, "ok": True, "data": {"ok": True, "pid": os.getpid()}})
+                continue
+            if svc is None:
+                _emit({"id": req_id, "ok": False, "error": init_err or "bridge service init failed", "code": "INIT_ERROR"})
+                continue
+            data = _dispatch(action, params, svc=svc)
+            _emit({"id": req_id, "ok": True, "data": data})
+        except Exception as exc:
+            code = getattr(exc, "code", type(exc).__name__)
+            details = getattr(exc, "details", None)
+            payload: Dict[str, Any] = {"id": req_id, "ok": False, "error": str(exc), "code": str(code)}
+            if details is not None:
+                payload["details"] = details
+            _emit(payload)
+    return 0
+
+
 def main() -> int:
+    if "--serve" in sys.argv[1:]:
+        return _serve_forever()
     if "--stream-daemon" in sys.argv[1:]:
         raw_first = sys.stdin.buffer.readline().decode("utf-8-sig", errors="replace").strip()
         if not raw_first:

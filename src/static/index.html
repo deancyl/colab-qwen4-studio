@@ -28,6 +28,10 @@
     </div>
   </header>
 
+  <div id="cli-version-banner" class="notice-box notice-warn" style="margin:8px 16px 0;" hidden>
+    ⚠️ 检测到 <code>google-colab-cli</code> 版本偏旧（<span id="cli-version-text"></span>，建议 &gt;= 0.8.1），可能导致抢卡或运行时状态异常。请在 <code>colab-bridge</code> 虚拟环境中升级 <code>google-colab-cli</code>。
+  </div>
+
   <nav class="tabbar" role="tablist" aria-label="主工作区导航">
     <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="chat">
       💬 对话工作台
@@ -585,6 +589,18 @@
               <button type="button" id="btn-deploy-colab" class="btn btn-primary btn-lg">🚀 一键启动算力</button>
               <button type="button" id="btn-stop-runtime" class="btn btn-danger-ghost">⏹ 停止并释放云端算力</button>
             </div>
+
+            <div id="queue-retry-banner" class="notice-box notice-info" hidden>
+              <span>⏳ 当前显卡暂时缺货，正在后台自动排队重试...</span>
+              <button type="button" id="btn-retry-now" class="btn btn-primary btn-xs">⚡ 立即重问</button>
+            </div>
+
+            <div id="conflict-412-banner" class="notice-box notice-warn" hidden>
+              <div id="conflict-412-text">⚠️ 检测到浏览器网页端或其他进程占用了 Colab 运行时（HTTP 412），已保护未擅自强杀。</div>
+              <div class="btn-row" style="margin-top:6px;">
+                <button type="button" id="btn-force-takeover-412" class="btn btn-danger btn-xs">⚡ 确认接管并重新部署</button>
+              </div>
+            </div>
           </div>
 
           <!-- Native <details> Secondary Drawers (modern-web-guidance: content-first-noise-reduction & accordion) -->
@@ -594,6 +610,16 @@
               <span id="accounts-summary-badge" class="badge badge-idle">管理</span>
             </summary>
             <div class="fold-body">
+              <div class="toolbar-actions" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+                <label class="inline-field" style="display:flex;align-items:center;gap:6px;font-size:12px;">
+                  <span>抢卡策略</span>
+                  <select id="deploy-acquire-strategy" class="input-ctrl" style="width:auto;padding:2px 8px;">
+                    <option value="sequential">顺序轮询（温和推荐）</option>
+                    <option value="race">2×2 错峰竞速（多号抢卡更快·多余卡自动归还）</option>
+                  </select>
+                </label>
+                <button type="button" id="btn-stop-all-runtimes" class="btn btn-danger-ghost btn-xs">🛑 释放全部运行时</button>
+              </div>
               <div id="account-list" class="account-list"></div>
             </div>
           </details>
