@@ -2286,6 +2286,27 @@
     }
   }
 
+  let _healthPollTick = 0;
+
+  async function checkHealthBanner() {
+    try {
+      const h = await apiJson("/api/health");
+      const rb = $("#restartBanner");
+      if (rb) {
+        rb.hidden = !Boolean(h.buildStale ?? h.build_stale ?? h.needs_restart);
+      }
+      const cliVer = h.cli_version;
+      if (cliVer && cliVer.outdated) {
+        const banner = $("#cli-version-banner");
+        const txt = $("#cli-version-text");
+        if (txt) txt.textContent = `当前 v${cliVer.version}`;
+        if (banner) banner.hidden = false;
+      }
+    } catch {
+      // ignore transient health probe failure
+    }
+  }
+
   async function pollRuntimeAndLogs() {
     try {
       const [stRes, logRes] = await Promise.all([
@@ -2299,6 +2320,10 @@
       }
       _pollFailCount = 0;
       setLocalBackendDown(false);
+      _healthPollTick += 1;
+      if (_healthPollTick % 5 === 0) {
+        checkHealthBanner();
+      }
     } catch {
       // tolerate transient blips; 3 consecutive failures (~10s) = local backend gone
       _pollFailCount += 1;
@@ -3821,6 +3846,12 @@
       await apiJson("/api/system/shutdown", { method: "POST" }).catch(() => {});
       toast("服务正在退出...");
     });
+    $("#btn-restart-shutdown")?.addEventListener("click", async () => {
+      const ok = await confirmAction("安全退出以加载新版", "将安全关闭当前旧版后台服务（Free 运行时保留热复用，Pro 节点自动止费）。退出后请重新双击 run-gui.vbs 启动新版，确定继续？");
+      if (!ok) return;
+      await apiJson("/api/system/shutdown", { method: "POST" }).catch(() => {});
+      toast("旧版后台正在安全退出，请稍后重新双击 run-gui.vbs 启动新版...");
+    });
   }
 
   async function bootstrap() {
@@ -4017,6 +4048,7 @@
       refreshSandboxFiles(),
       refreshAccounts(false),
       pollRuntimeAndLogs(),
+      checkHealthBanner(),
       loadBenchmarks(),
       checkDriveStatus(false),
     ]);

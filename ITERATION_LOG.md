@@ -1,5 +1,16 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.8 (2026-12-18) — 统一底座收尾：常驻 Worker 传输异常精准淘汰重建与前端旧版后台提醒横幅
+- **常驻 `--serve` Worker 传输层异常淘汰重建**（`bridge_adapter.py`）：
+  - 吸收 `_is_transport_pool_error(text, code="")` 覆盖休眠/代理切换引起的 `SSLEOFError`、`ConnectionResetError`、`RemoteDisconnected`、`ProxyError`、`ReadTimeout`、`Broken pipe`、`HTTPSConnectionPool` 等传输错误（保留 `_is_transient_network_ssl` 向后兼容）；
+  - `_PersistentBridgeWorkerPool.release()` 增加 `healthy: bool = True` 标志，传输异常立即标 `healthy=False` 淘汰关闭并在幂等读操作上自动以新进程重试，业务错误（如 `HTTP 412`）保持 `healthy=True` 继续复用原 Worker。
+- **前端顶部旧版后台提醒横幅 `#restartBanner`**（`index.html` / `app.js`）：
+  - 接入后端 `/api/health` 既有 `buildStale` 字段（兼容 `build_stale` / `needs_restart`），在启动加载及定时轮询（每 5 轮约 17.5s）自动检测磁盘代码更新；
+  - 顶部渲染 `#restartBanner` 与一键安全退出按钮 `#btn-restart-shutdown`（复用确认弹窗与 `POST /api/system/shutdown`，保留 Free 热复用并自动止费 Pro）。
+- **文档与 TDD 验证**：
+  - 同步刷新 `README.md` 至 `v0.2.8`（修正二进制 GiB 显存标注、更新 4 场景模型矩阵、范式 A 统一底座与 225 项测试说明）；
+  - 新增 `V027TailGapClosureTests`（3 项专项用例），全量 **225 项** 单元测试、`compileall` 与 `node --check` 全部通过。
+
 ## v0.2.7 (2026-12-18) — 范式 A 统一底座升级：常驻 `--serve` 桥接池、2×2 错峰竞速、HTTP 412 交互接管与托盘一键止费
 - **常驻 `--serve` NDJSON 桥接池与零子进程 CLI 探测**（`bridge_worker_cli.py` / `bridge_adapter.py`）：
   - `bridge_worker_cli.py` 新增 `--serve` 常驻模式（`os.dup(1)` 独占协议输出隔离第三方 `print` 噪声）与 `remove_account` 动作，100% 兼容原有 `--stream-daemon` 与单次调用；

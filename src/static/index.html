@@ -32,6 +32,11 @@
     ⚠️ 检测到 <code>google-colab-cli</code> 版本偏旧（<span id="cli-version-text"></span>，建议 &gt;= 0.8.1），可能导致抢卡或运行时状态异常。请在 <code>colab-bridge</code> 虚拟环境中升级 <code>google-colab-cli</code>。
   </div>
 
+  <div id="restartBanner" class="notice-box notice-warn" style="margin:8px 16px 0; display:flex; align-items:center; justify-content:space-between; gap:12px;" hidden>
+    <span>⚠️ 检测到本地程序代码已更新，当前后台仍运行旧版本。建议点击右侧安全退出后，重新双击 <code>run-gui.vbs</code> 启动新版（Free 运行时会自动保留热复用，Pro 节点会自动止费）。</span>
+    <button type="button" id="btn-restart-shutdown" class="btn btn-danger-ghost btn-sm" style="flex-shrink:0;">安全退出以重启</button>
+  </div>
+
   <nav class="tabbar" role="tablist" aria-label="主工作区导航">
     <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="chat">
       💬 对话工作台

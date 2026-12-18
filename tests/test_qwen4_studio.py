@@ -10515,5 +10515,98 @@ class V027UnifiedBaselineTests(unittest.TestCase):
             sys.stderr = orig_err
 
 
+class V027TailGapClosureTests(unittest.TestCase):
+    def test_01_is_transport_pool_error_classifies_transport_vs_business(self):
+        from core.bridge_adapter import _is_transport_pool_error
+
+        for msg in (
+            "SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING]')",
+            "ConnectionResetError: [WinError 10054] An existing connection was forcibly closed",
+            "RemoteDisconnected: Remote end closed connection without response",
+            "ProxyError: Cannot connect to proxy.",
+            "ReadTimeout: HTTPSConnectionPool(host='colab.research.google.com', port=443): Read timed out.",
+            "Broken pipe",
+        ):
+            self.assertTrue(_is_transport_pool_error(msg), f"Expected transport error for: {msg}")
+
+        for msg, code in (
+            ("HTTP 412 TOO_MANY_ACTIVE_RUNTIMES: external browser session active", "RUNTIME_412"),
+            ("Session 'qwen4-studio' already exists", "ALREADY_EXISTS"),
+            ("invalid_grant: Token has been expired or revoked", "AUTH_ERROR"),
+        ):
+            self.assertFalse(_is_transport_pool_error(msg, code), f"Expected business error for: {msg}")
+
+    def test_02_persistent_worker_evicts_and_retries_on_transport_error_but_reuses_on_412(self):
+        from unittest import mock
+        import core.bridge_adapter as ba
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_file = root / "worker_calls.json"
+            state_file.write_text(json.dumps({"calls": 0, "pids": []}), encoding="utf-8")
+            fake_cli = root / "fake_transport_cli.py"
+            fake_cli.write_text(
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                f"sf = Path({str(state_file)!r})\n"
+                "proto_fd = os.dup(1)\n"
+                "proto_out = os.fdopen(proto_fd, 'w', encoding='utf-8', buffering=1)\n"
+                "sys.stdout = sys.stderr\n"
+                "for raw in sys.stdin:\n"
+                "    line = raw.strip()\n"
+                "    if not line:\n"
+                "        continue\n"
+                "    req = json.loads(line)\n"
+                "    act = req.get('action')\n"
+                "    if act == '__shutdown__':\n"
+                "        proto_out.write(json.dumps({'id': req.get('id'), 'ok': True, 'data': {}}) + '\\n')\n"
+                "        break\n"
+                "    st = json.loads(sf.read_text(encoding='utf-8'))\n"
+                "    st['calls'] += 1\n"
+                "    st['pids'].append(os.getpid())\n"
+                "    sf.write_text(json.dumps(st), encoding='utf-8')\n"
+                "    n = st['calls']\n"
+                "    if act == 'list_accounts' and n == 1:\n"
+                "        proto_out.write(json.dumps({'id': req.get('id'), 'ok': False, 'code': 'RPC_FAILED', 'error': 'ProxyError: Cannot connect to proxy'}) + '\\n')\n"
+                "    elif act == 'create_runtime':\n"
+                "        proto_out.write(json.dumps({'id': req.get('id'), 'ok': False, 'code': 'RUNTIME_412', 'error': 'HTTP 412 TOO_MANY_ACTIVE_RUNTIMES'}) + '\\n')\n"
+                "    else:\n"
+                "        proto_out.write(json.dumps({'id': req.get('id'), 'ok': True, 'data': {'pid': os.getpid(), 'call_no': n}}) + '\\n')\n",
+                encoding="utf-8",
+            )
+            adapter = ba.ColabBridgeAdapter(base_dir=root)
+            adapter.worker_cli = fake_cli
+            try:
+                with mock.patch.object(adapter, "_resolve_runtime", return_value=(root, root, Path(sys.executable))), \
+                     mock.patch.object(ba, "_SSL_RETRY_DELAYS", (0.01,)):
+                    # 1) First call hits ProxyError -> worker evicted (healthy=False), idempotent read auto-retried on fresh worker
+                    res1 = adapter._call("list_accounts", {}, timeout_sec=15.0)
+                    self.assertEqual(res1["call_no"], 2)
+                    pid_after_evict = res1["pid"]
+                    recorded = json.loads(state_file.read_text(encoding="utf-8"))
+                    self.assertNotEqual(recorded["pids"][0], pid_after_evict, "Transport-errored worker must be evicted and rebuilt with a new PID")
+
+                    # 2) Business error (412) -> raises immediately without retry, and worker stays healthy=True in pool
+                    with self.assertRaises(ba.BridgeAdapterError) as ctx:
+                        adapter._call("create_runtime", {"account": "free-1"}, timeout_sec=15.0)
+                    self.assertIn("412", str(ctx.exception))
+
+                    # 3) Next call must reuse the exact same worker PID (not evicted on 412)
+                    res2 = adapter._call("list_accounts", {}, timeout_sec=15.0)
+                    self.assertEqual(res2["pid"], pid_after_evict, "Worker must be reused after business error (412)")
+                    self.assertEqual(res2["call_no"], 4)
+            finally:
+                adapter.close()
+
+    def test_03_frontend_restart_banner_wires_build_stale_and_shutdown(self):
+        html = (Path(__file__).resolve().parent.parent / "src" / "static" / "index.html").read_text(encoding="utf-8-sig")
+        js = (Path(__file__).resolve().parent.parent / "src" / "static" / "app.js").read_text(encoding="utf-8-sig")
+        self.assertIn('id="restartBanner"', html)
+        self.assertIn('id="btn-restart-shutdown"', html)
+        self.assertIn("restartBanner", js)
+        self.assertIn("buildStale", js)
+        self.assertIn("btn-restart-shutdown", js)
+
+
 if __name__ == "__main__":
     unittest.main()

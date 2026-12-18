@@ -81,6 +81,30 @@ def _is_transient_network_ssl(text: str) -> bool:
     )
 
 
+def _is_transport_pool_error(text: str, code: str = "") -> bool:
+    """Detect broken keep-alive / SSL / proxy transport errors that warrant evicting a persistent worker."""
+    low = f"{code} {text}".lower()
+    if _is_transient_network_ssl(low):
+        return True
+    return any(
+        tok in low
+        for tok in (
+            "connection reset",
+            "broken pipe",
+            "chunkedencodingerror",
+            "protocolerror",
+            "incompleteread",
+            "proxyerror",
+            "proxy error",
+            "cannot connect to proxy",
+            "read timed out",
+            "connecttimeout",
+            "readtimeout",
+            "httpsconnectionpool",
+        )
+    )
+
+
 def detect_colab_cli_version(py_exe: Optional[Path]) -> Dict[str, Any]:
     """Zero-subprocess inspection of installed google-colab-cli version in colab-bridge's venv."""
     ver_str = ""
@@ -257,8 +281,8 @@ class _PersistentBridgeWorkerPool:
                 w.close()
         return _PersistentBridgeWorker(python_exe, worker_cli, env, config_key, cwd=cwd)
 
-    def release(self, worker: _PersistentBridgeWorker) -> None:
-        if not worker.is_alive():
+    def release(self, worker: _PersistentBridgeWorker, *, healthy: bool = True) -> None:
+        if not healthy or not worker.is_alive():
             worker.close()
             return
         with self._lock:
@@ -382,35 +406,37 @@ class ColabBridgeAdapter:
         for attempt in range(max_retries + 1):
             if self._use_persistent_pool:
                 worker: Optional[_PersistentBridgeWorker] = None
+                healthy = False
+                is_transport_err = False
                 try:
                     worker = self._worker_pool.acquire(str(py_exe), str(self.worker_cli), env, config_key, str(bridge_home))
                     parsed = worker.call(action, params or {}, timeout_sec=max(15.0, float(timeout_sec)))
                     if parsed.get("ok") is True:
-                        self._worker_pool.release(worker)
+                        healthy = True
                         return parsed.get("data")
                     msg = str(parsed.get("error") or "Unknown bridge error").strip()
                     code = str(parsed.get("code") or "BRIDGE_ERROR")
                     details = parsed.get("details")
-                    if _is_transient_network_ssl(msg):
-                        worker.kill()
-                    else:
-                        self._worker_pool.release(worker)
+                    is_transport_err = _is_transport_pool_error(msg, code)
+                    healthy = not is_transport_err
                     last_err = BridgeAdapterError(msg, code=code, details=details)
                 except BridgeAdapterError as exc:
-                    if worker is not None:
-                        worker.kill()
+                    healthy = False
                     last_err = exc
                     if exc.code == "RPC_PROCESS_ERROR" and can_retry and attempt == 0:
                         time.sleep(0.1)
                         continue
                 except OSError as exc:
-                    if worker is not None:
-                        worker.kill()
+                    healthy = False
                     raise BridgeAdapterError(f"无法启动 Colab Bridge 子进程: {exc}", code="BRIDGE_SPAWN_ERROR") from exc
+                finally:
+                    if worker is not None:
+                        self._worker_pool.release(worker, healthy=healthy)
+
                 if can_retry and attempt < len(_WIN_ACCESS_RETRY_DELAYS) and _is_transient_win_lock(str(last_err)):
                     time.sleep(_WIN_ACCESS_RETRY_DELAYS[attempt])
                     continue
-                if can_retry and attempt < len(_SSL_RETRY_DELAYS) and _is_transient_network_ssl(str(last_err)):
+                if can_retry and is_transport_err and attempt < len(_SSL_RETRY_DELAYS):
                     time.sleep(_SSL_RETRY_DELAYS[attempt])
                     continue
                 raise last_err
@@ -450,7 +476,7 @@ class ColabBridgeAdapter:
             if can_retry and attempt < len(_WIN_ACCESS_RETRY_DELAYS) and _is_transient_win_lock(msg):
                 time.sleep(_WIN_ACCESS_RETRY_DELAYS[attempt])
                 continue
-            if can_retry and attempt < len(_SSL_RETRY_DELAYS) and _is_transient_network_ssl(msg):
+            if can_retry and attempt < len(_SSL_RETRY_DELAYS) and _is_transport_pool_error(msg, code):
                 time.sleep(_SSL_RETRY_DELAYS[attempt])
                 continue
             raise last_err
