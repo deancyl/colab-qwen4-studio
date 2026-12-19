@@ -51,6 +51,14 @@ DEFAULT_ERNIE45_21B_REPO = "unsloth/ERNIE-4.5-21B-A3B-PT-GGUF"
 DEFAULT_LING_MINI_20_REPO = "inclusionAI/Ling-mini-2.0-GGUF"
 DEFAULT_GEMMA4_E4B_QAT_REPO = "unsloth/gemma-4-E4B-it-qat-GGUF"
 DEFAULT_QWEN35_9B_REPO = "unsloth/Qwen3.5-9B-GGUF"
+MUSE_GLIMMER_LLAMA_TAG = "b13518"
+DEFAULT_MUSE_GLIMMER_PRO_REPO = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+DEFAULT_MUSE_GLIMMER_FREE_REPO = "bartowski/Muse-Glimmer-1.5-30B-GGUF"
+DEFAULT_MUSE_GLIMMER_UNCENSORED_REPO = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"
+DEFAULT_MUSE_GLIMMER_DFLASH_FREE_REPO = "ggml-org/Muse-Glimmer-1.5-30B-GGUF"
+DEFAULT_MUSE_GLIMMER_DFLASH_FREE_FILE = "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf"
+DEFAULT_MUSE_GLIMMER_DFLASH_PRO_FILE = "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
+DEFAULT_MUSE_GLIMMER_MMPROJ_Q4_FILE = "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
 DEFAULT_DFLASH_GEMMA4_12B_REPO = "williamliao/gemma-4-12B-it-DFlash-GGUF"
 DEFAULT_DFLASH_GEMMA4_12B_FILE = "gemma-4-12B-it-DFlash-Q8_0.gguf"
 DEFAULT_DFLASH_GEMMA4_26B_REPO = "Alittlehammmer/gemma-4-26B-A4B-it-DFlash-GGUF-llama.cpp"
@@ -105,6 +113,8 @@ def detect_model_family(repo_id: str) -> str:
         return "ernie45"
     if "ling-mini" in low or "ling_mini" in low:
         return "ling_mini"
+    if "muse-glimmer" in low or "muse_glimmer" in low:
+        return "muse_glimmer"
     return "generic"
 
 
@@ -132,6 +142,8 @@ def is_compatible_external_mtp(model_repo: str, model_family: str, mtp_file: str
         return fam == "qwen3.5"
     if "dspark" in mf or "inkling" in mf:
         return fam == "inkling2"
+    if "muse-glimmer" in mf or "muse_glimmer" in mf:
+        return fam == "muse_glimmer"
     return True
 
 
@@ -207,6 +219,18 @@ EXTERNAL_MTP_PRESETS: List[Dict[str, str]] = [
         "repo": DEFAULT_INKLING2_MINI_REPO,
         "file": DEFAULT_INKLING2_MINI_DSPARK_FILE,
         "label": "Inkling-2-Mini 官方 DSpark Q8_0（470 MiB · 3 层投机草稿 · draft-dspark）",
+    },
+    {
+        "id": "muse-glimmer-15-dflash-q4_0",
+        "repo": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_REPO,
+        "file": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_FILE,
+        "label": "Muse Glimmer 1.5 官方 DFlash-2 Q4_0（1.466 GiB · Free T4 首选 · 省 296 MiB）",
+    },
+    {
+        "id": "muse-glimmer-15-dflash-q4km",
+        "repo": DEFAULT_MUSE_GLIMMER_PRO_REPO,
+        "file": DEFAULT_MUSE_GLIMMER_DFLASH_PRO_FILE,
+        "label": "Muse Glimmer 1.5 官方 DFlash-2 Q4_K_M（1.755 GiB · Pro L4 推荐）",
     },
 ]
 
@@ -781,6 +805,90 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "mmproj_file": "mmproj-F16.gguf",
         "notes": "阿里 Qwen3.5-9B 原生多模态稠密模型；无需压到 2-bit，在 Free T4 上以 4-bit 高精度 + 32K 上下文 + 零显存 ngram-mod 哈希加速运行，兼顾看截图、中文与 Codex 写文件。",
     },
+    {
+        "id": "unsloth-muse-glimmer-15-30b",
+        "label": "🧪 Muse Glimmer 1.5 30B 官方版 (Unsloth Dynamic · DFlash-2 · DeepSWE 74.1%)",
+        "repo_id": DEFAULT_MUSE_GLIMMER_PRO_REPO,
+        "source_base_repo": "meta-models/Muse-Glimmer-1.5-30B",
+        "model_alias": "muse-glimmer-1.5-30b",
+        "family": "muse_glimmer",
+        "is_qwen4": False,
+        "builtin_mtp": False,
+        "default_spec_type": "draft-dflash2",
+        "recommended_llama_tag": MUSE_GLIMMER_LLAMA_TAG,
+        "default_quant_free": "UD-IQ2_XXS",
+        "default_quant_pro": "UD-Q4_K_XL",
+        "default_mtp_draft_max": 7,
+        "default_mtp_repo": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_REPO,
+        "default_mtp_file_free": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_FILE,
+        "default_mtp_file_pro": DEFAULT_MUSE_GLIMMER_DFLASH_PRO_FILE,
+        "quants": [
+            {"id": "UD-IQ2_XXS", "label": "UD-IQ2_XXS (10.00 GiB · Free T4 极限轻档 + 可开 Q4 视觉)", "patterns": ["*UD-IQ2_XXS*.gguf"]},
+            {"id": "UD-IQ2_M", "label": "UD-IQ2_M (11.41 GiB · Free T4 2-bit 均衡)", "patterns": ["*UD-IQ2_M*.gguf"]},
+            {"id": "UD-IQ3_XXS", "label": "UD-IQ3_XXS (12.22 GiB · 3-bit 贴边)", "patterns": ["*UD-IQ3_XXS*.gguf"]},
+            {"id": "UD-Q4_K_XL", "label": "UD-Q4_K_XL (14.61 GiB · Pro L4 推荐 · Meta INT4 QAD 近无损)", "patterns": ["*UD-Q4_K_XL*.gguf"]},
+            {"id": "UD-Q6_K_XL", "label": "UD-Q6_K_XL (24.44 GiB · Pro A100 满血)", "patterns": ["*UD-Q6_K_XL*.gguf"]},
+        ],
+        "mmproj_repo": DEFAULT_MUSE_GLIMMER_PRO_REPO,
+        "mmproj_file": DEFAULT_MUSE_GLIMMER_MMPROJ_Q4_FILE,
+        "notes": "Meta 29.6B 稠密编程 Agent（DeepSWE v1.1 74.1% / Terminal-Bench 4.1 ~34.9%），3:1 局部滑动窗口 2048（关闭 --swa-full），自动路由 llama.cpp b13518 + draft-dflash2。",
+    },
+    {
+        "id": "bartowski-muse-glimmer-15-30b",
+        "label": "🧪 Muse Glimmer 1.5 30B 官方版 (bartowski imatrix · Free T4 3-bit 首选)",
+        "repo_id": DEFAULT_MUSE_GLIMMER_FREE_REPO,
+        "source_base_repo": "meta-models/Muse-Glimmer-1.5-30B",
+        "model_alias": "muse-glimmer-1.5-30b",
+        "family": "muse_glimmer",
+        "is_qwen4": False,
+        "builtin_mtp": False,
+        "default_spec_type": "draft-dflash2",
+        "recommended_llama_tag": MUSE_GLIMMER_LLAMA_TAG,
+        "default_quant_free": "IQ3_XXS",
+        "default_quant_pro": "IQ4_XS",
+        "default_mtp_draft_max": 7,
+        "default_mtp_repo": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_REPO,
+        "default_mtp_file_free": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_FILE,
+        "default_mtp_file_pro": DEFAULT_MUSE_GLIMMER_DFLASH_PRO_FILE,
+        "quants": [
+            {"id": "IQ3_XXS", "label": "IQ3_XXS (10.75 GiB · Free T4 纯文本 3-bit 首选 + ggml-org DFlash Q4_0)", "patterns": ["*IQ3_XXS*.gguf"]},
+            {"id": "IQ3_XS", "label": "IQ3_XS (11.47 GiB · Free T4 3-bit 进阶)", "patterns": ["*IQ3_XS*.gguf"]},
+            {"id": "Q3_K_S", "label": "Q3_K_S (11.91 GiB · Free T4 纯文本)", "patterns": ["*Q3_K_S*.gguf"]},
+            {"id": "Q3_K_M", "label": "Q3_K_M (13.00 GiB · Pro L4 轻量)", "patterns": ["*Q3_K_M*.gguf"]},
+            {"id": "IQ4_XS", "label": "IQ4_XS (14.38 GiB · Pro L4 推荐)", "patterns": ["*IQ4_XS*.gguf"]},
+        ],
+        "mmproj_repo": DEFAULT_MUSE_GLIMMER_PRO_REPO,
+        "mmproj_file": DEFAULT_MUSE_GLIMMER_MMPROJ_Q4_FILE,
+        "notes": "bartowski imatrix 量化：Free T4 推荐 IQ3_XXS (10.754 GiB) + 跨仓 ggml-org DFlash-2 Q4_0 (1.466 GiB)，合计 12.220 GiB 留 ~2.03 GiB 余量。",
+    },
+    {
+        "id": "atomicchat-muse-glimmer-15-30b-uncensored",
+        "label": "🔓 Muse Glimmer 1.5 30B 无审查 (AtomicChat · 0% 拒答 · DFlash-2)",
+        "repo_id": DEFAULT_MUSE_GLIMMER_UNCENSORED_REPO,
+        "source_base_repo": "meta-models/Muse-Glimmer-1.5-30B",
+        "model_alias": "muse-glimmer-1.5-30b-uncensored",
+        "family": "muse_glimmer",
+        "is_qwen4": False,
+        "builtin_mtp": False,
+        "default_spec_type": "draft-dflash2",
+        "recommended_llama_tag": MUSE_GLIMMER_LLAMA_TAG,
+        "default_quant_free": "IQ3_XXS",
+        "default_quant_pro": "IQ4_XS",
+        "default_mtp_draft_max": 7,
+        "default_mtp_repo": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_REPO,
+        "default_mtp_file_free": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_FILE,
+        "default_mtp_file_pro": DEFAULT_MUSE_GLIMMER_DFLASH_PRO_FILE,
+        "quants": [
+            {"id": "IQ2_M", "label": "IQ2_M (9.17 GiB · Free T4 看图 + DFlash-2 Q4_0 宽裕)", "patterns": ["*IQ2_M*.gguf"]},
+            {"id": "IQ3_XXS", "label": "IQ3_XXS (10.38 GiB · Free T4 纯文本 3-bit 首选 · Top-1 89.97%)", "patterns": ["*IQ3_XXS*.gguf"]},
+            {"id": "IQ3_S", "label": "IQ3_S (11.66 GiB · Free T4 高精度纯文本 · Top-1 92.06%)", "patterns": ["*IQ3_S*.gguf"]},
+            {"id": "IQ4_XS", "label": "IQ4_XS (14.17 GiB · Pro L4 推荐 · Top-1 94.91% / KL 0.0236)", "patterns": ["*IQ4_XS*.gguf"]},
+            {"id": "Q4_K_M", "label": "Q4_K_M (15.77 GiB · Pro L4 / A100 标准 4-bit)", "patterns": ["*Q4_K_M*.gguf"]},
+        ],
+        "mmproj_repo": DEFAULT_MUSE_GLIMMER_PRO_REPO,
+        "mmproj_file": DEFAULT_MUSE_GLIMMER_MMPROJ_Q4_FILE,
+        "notes": "AtomicChat 2026-12-19 更新版 rank-1 残差消融：英文 low/xhigh 与俄文 low 0% 拒答，MMLU 持平原版；视觉投影器未改动，跨仓复用 unsloth 1.5 Q4_K_M mmproj (1.550 GiB)。",
+    },
 ]
 
 SCENARIO_PRESETS: List[Dict[str, Any]] = [
@@ -1002,8 +1110,51 @@ def resolve_scenario_deploy_config(
     if sid == "qwen_agent_cn":
         vis = False if enable_vision is None else bool(enable_vision)
         var35 = str(qwen35_variant or "").strip().lower()
-        if var35 not in {"lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs"}:
+        if var35 not in {"lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs", "muse_glimmer_15", "muse_glimmer_15_uncensored"}:
             var35 = "heretic" if uncensored is True else DEFAULT_QWEN35_VARIANT
+
+        if var35 in {"muse_glimmer_15", "muse_glimmer_15_uncensored"}:
+            is_unc = var35 == "muse_glimmer_15_uncensored"
+            if is_unc:
+                mg_repo = DEFAULT_MUSE_GLIMMER_UNCENSORED_REPO
+                mg_alias = "muse-glimmer-1.5-30b-uncensored"
+                mg_quant = "IQ4_XS" if is_pro else ("IQ2_M" if vis else "IQ3_XXS")
+            else:
+                mg_repo = DEFAULT_MUSE_GLIMMER_PRO_REPO if (is_pro or vis) else DEFAULT_MUSE_GLIMMER_FREE_REPO
+                mg_alias = "muse-glimmer-1.5-30b"
+                mg_quant = "UD-Q4_K_XL" if is_pro else ("UD-IQ2_XXS" if vis else "IQ3_XXS")
+            return {
+                "scenario_id": "qwen_agent_cn",
+                "qwen35_variant": var35,
+                "enable_eagle3": False,
+                "enable_dflash": True,
+                "model_repo": mg_repo,
+                "model_alias": mg_alias,
+                "model_family": "muse_glimmer",
+                "quant": mg_quant,
+                "ctx_size": 32768 if is_pro else 16384,
+                "batch_size": 2048 if is_pro else 512,
+                "ubatch": 1024 if is_pro else 256,
+                "enable_vision": vis,
+                "mmproj_repo": DEFAULT_MUSE_GLIMMER_PRO_REPO,
+                "mmproj_file": DEFAULT_MUSE_GLIMMER_MMPROJ_Q4_FILE,
+                "builtin_mtp": False,
+                "spec_type": "draft-dflash2",
+                "mtp_draft_max": 15 if is_pro else 7,
+                "mtp_model_repo": DEFAULT_MUSE_GLIMMER_PRO_REPO if is_pro else DEFAULT_MUSE_GLIMMER_DFLASH_FREE_REPO,
+                "mtp_model_file": DEFAULT_MUSE_GLIMMER_DFLASH_PRO_FILE if is_pro else DEFAULT_MUSE_GLIMMER_DFLASH_FREE_FILE,
+                "kv_cache_type": "q8_0",
+                "sampling_profile": "coding",
+                "cache_reuse": 256,
+                "moe_cache_enabled": False,
+                "moe_cache_mib": 0,
+                "moe_cache_cpu_share": 0.0,
+                "n_parallel": 1,
+                "lora_repo": "",
+                "lora_file": "",
+                "llama_tag": MUSE_GLIMMER_LLAMA_TAG,
+                "enable_tunnel": False,
+            }
 
         if var35 == "qwen35_9b":
             return {
@@ -1684,6 +1835,8 @@ def build_codex_model_catalog() -> Dict[str, Any]:
         ("qwen3.5-9b", "Qwen3.5-9B (4-bit 看图 + Codex · 32K)", "Qwen", 978, 32768, ["text", "image"], "Qwen3.5-9B 原生多模态 4-bit 高精度（Free T4 32K + 零显存 ngram-mod 加速）"),
         ("gpt-oss-20b", "GPT-OSS-20B MXFP4 (Colab 32K Logic)", "OpenAI", 978, 32768, ["text"], "GPT-OSS-20B 原生 4-bit MoE（Free T4 32K 全显存逻辑推理，可选 EAGLE-3）"),
         ("inkling-2-mini", "Inkling-2-Mini + DSpark (Agent 新王)", "Thinking Machines", 977, 16384, ["text", "image"], "Inkling-2-Mini 26.4B-A3.4B Looped MoE（SWE-bench 79.2% / MCP-Atlas 82.7%，Free T4 3-bit + DSpark 投机草稿）"),
+        ("muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B (DFlash-2 · 实验)", "Meta", 977, 32768, ["text", "image"], "Meta Muse Glimmer 1.5 30B 稠密编程 Agent（DeepSWE 74.1% · 3:1 滑动窗口 · b13518 + draft-dflash2）"),
+        ("muse-glimmer-1.5-30b-uncensored", "Muse Glimmer 1.5 30B 无审查 (AtomicChat · 实验)", "Meta / AtomicChat", 976, 32768, ["text", "image"], "AtomicChat 消融版（0% 拒答 · MMLU 持平 · b13518 + draft-dflash2）"),
         ("lfm2.5-24b-a2b", "LFM2.5-24B-A2B (32K 极速代理)", "Liquid AI", 976, 32768, ["text"], "LFM2.5-24B-A2B（2.45B 极小激活 MoE，Free T4 32K 全显存高频工具调用）"),
         ("ernie-4.5-21b-a3b", "ERNIE-4.5-21B-A3B (65–90 tok/s 中文写作)", "Baidu", 975, 16384, ["text"], "ERNIE-4.5-21B-A3B 原生 4-bit MoE（Free T4 全显存 + N-gram 自投机，预计 65–90 tok/s 中文写作主力）"),
         ("ling-mini-2.0", "Ling-mini-2.0 (实测 125–135 tok/s 极速破百)", "inclusionAI", 974, 16384, ["text"], "Ling-mini-2.0（16B-A1.4B 超低激活，Free T4 6-bit 准无损实测 125–135 tok/s 极速档）"),

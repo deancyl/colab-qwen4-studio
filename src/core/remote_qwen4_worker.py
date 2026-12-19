@@ -167,8 +167,10 @@ def _assemble_llama_cmd(
     eff_batch = max(128, min(int(batch_size or 2048), 4096))
     eff_ubatch = max(128, min(int(ubatch or 1024), eff_batch))
     eff_spec_type = str(spec_type or "draft-mtp").strip().lower()
-    if eff_spec_type not in {"draft-mtp", "draft-eagle3", "draft-dspark", "draft-dflash", "ngram-simple", "ngram-mod"}:
+    if eff_spec_type not in {"draft-mtp", "draft-eagle3", "draft-dspark", "draft-dflash", "draft-dflash2", "ngram-simple", "ngram-mod"}:
         eff_spec_type = "draft-mtp"
+    if eff_spec_type == "draft-dflash2" and help_text and ("draft-dflash2" not in help_text) and ("draft-dflash" in help_text):
+        eff_spec_type = "draft-dflash"
     c = [
         f"{server_dir}/llama-server",
         "-m", model_file,
@@ -216,6 +218,12 @@ def _assemble_llama_cmd(
             "--top-k", "50",
             "--repeat-penalty", "1.05",
         ])
+    elif fam == "muse_glimmer":
+        c.extend([
+            "--temp", "1.0",
+            "--top-p", "0.95",
+            "--top-k", "64",
+        ])
     elif not is_qwen_fam:
         if sampling_profile == "coding":
             c.extend([
@@ -262,7 +270,7 @@ def _assemble_llama_cmd(
     if use_mtp and mtp_capable and eff_moe_mib <= 0 and int(mtp_draft_max or 0) > 0 and ((not help_text) or ("--spec-type" in help_text)):
         c.extend(["--spec-type", eff_spec_type, "--spec-draft-n-max", str(int(mtp_draft_max))])
         if not is_ngram:
-            default_p_min = 0.0 if eff_spec_type in {"draft-dspark", "draft-dflash"} else 0.2
+            default_p_min = 0.0 if eff_spec_type in {"draft-dspark", "draft-dflash", "draft-dflash2"} else 0.2
             raw_p_min = default_p_min if (spec_draft_p_min is None or str(spec_draft_p_min).strip() == "") else spec_draft_p_min
             try:
                 parsed_p_min = float(raw_p_min)
@@ -288,6 +296,8 @@ def _assemble_llama_cmd(
     ])
     if has_vision_active:
         c.extend(["--mmproj", mmproj_file])
+        if fam == "muse_glimmer" and ((not help_text) or ("--image-max-tokens" in help_text)):
+            c.extend(["--image-max-tokens", "4096"])
     if lora_path:
         eff_scale = max(0.1, min(float(lora_scale or 1.0), 2.0))
         if abs(eff_scale - 1.0) > 1e-3 and ((not help_text) or ("--lora-scaled" in help_text)):
@@ -2236,6 +2246,8 @@ def main():
                 model_family = "ernie45"
             elif "ling-mini" in low_mr or "ling_mini" in low_mr:
                 model_family = "ling_mini"
+            elif "muse-glimmer" in low_mr or "muse_glimmer" in low_mr:
+                model_family = "muse_glimmer"
             else:
                 model_family = "generic"
         is_qwen4 = bool(CFG.get("is_qwen4", model_family == "qwen4"))
@@ -2247,9 +2259,9 @@ def main():
         enable_tunnel = bool(CFG.get("enable_tunnel", False))
         model_alias = str(CFG.get("model_alias") or "qwen4-35b-a3b")
         cfg_spec_type_early = str(CFG.get("spec_type") or "draft-mtp").strip().lower()
-        if cfg_spec_type_early not in {"draft-mtp", "draft-eagle3", "draft-dspark", "draft-dflash", "ngram-simple", "ngram-mod"}:
+        if cfg_spec_type_early not in {"draft-mtp", "draft-eagle3", "draft-dspark", "draft-dflash", "draft-dflash2", "ngram-simple", "ngram-mod"}:
             cfg_spec_type_early = "draft-mtp"
-        mtp_max_cap = 64 if _is_ngram_spec(cfg_spec_type_early) else (8 if cfg_spec_type_early in {"draft-dspark", "draft-dflash"} else 4)
+        mtp_max_cap = 64 if _is_ngram_spec(cfg_spec_type_early) else (15 if cfg_spec_type_early == "draft-dflash2" else (8 if cfg_spec_type_early in {"draft-dspark", "draft-dflash"} else 4))
         mtp_draft_max = max(0, min(int(CFG.get("mtp_draft_max", 3 if builtin_mtp else 0)), mtp_max_cap))
         mtp_model_repo = str(CFG.get("mtp_model_repo") or model_repo or "unsloth/Qwen4-35B-A3B-GGUF").strip()
         mtp_model_file = str(CFG.get("mtp_model_file") or "").strip().replace("\\", "/")

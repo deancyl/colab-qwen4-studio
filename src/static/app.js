@@ -824,6 +824,16 @@
         estQuality = "★★★★☆（原生 4-bit 逻辑推理）";
         estSpeed = eagleOn ? "待实机 A/B 测速" : (isPro ? "70–115 tok/s" : "35–50 tok/s");
         capSummary = "Codex调工具 + 32K长文 + 强逻辑思考（纯文本）";
+      } else if (q35 === "muse_glimmer_15") {
+        cfgTitle = "Muse Glimmer 1.5 30B 官方版（DFlash-2 · b13518）";
+        estQuality = "★★★★★（DeepSWE 74.1% · 3-bit 纯文本 / 2-bit 看图）";
+        estSpeed = isPro ? "预计 30–45 tok/s（L4 · n=15）" : "预计 25–48 tok/s（待实测 · n=7）";
+        capSummary = "Codex写文件 + 看图(2-bit) + DFlash-2 + b13518";
+      } else if (q35 === "muse_glimmer_15_uncensored") {
+        cfgTitle = "Muse Glimmer 1.5 30B 无审查（AtomicChat · 0% 拒答 · b13518）";
+        estQuality = "★★★★★（0% 拒答 · Top-1 89.97%）";
+        estSpeed = isPro ? "预计 30–45 tok/s（L4 · n=15）" : "预计 25–48 tok/s（待实测 · n=7）";
+        capSummary = "Codex写文件 + 看图(2-bit) + 无审查0% + DFlash-2 + b13518";
       } else if (q35 === "inkling2_mini") {
         cfgTitle = "Inkling-2-Mini（3-bit + DSpark）";
         estQuality = "★★★★★（SWE 79.2% · 工具 82.7%）";
@@ -1000,13 +1010,13 @@
   function getSelectedQwen35Variant() {
     const checked = $('input[name="qwen35-variant"]:checked');
     const v = String(checked?.value || state.qwen35Variant || "qwen36_official").trim().toLowerCase();
-    return ["lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs"].includes(v)
+    return ["lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs", "muse_glimmer_15", "muse_glimmer_15_uncensored"].includes(v)
       ? v
       : "qwen36_official";
   }
 
   function setSelectedQwen35Variant(variant) {
-    const v = ["lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs"].includes(String(variant || "").toLowerCase())
+    const v = ["lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs", "muse_glimmer_15", "muse_glimmer_15_uncensored"].includes(String(variant || "").toLowerCase())
       ? String(variant).toLowerCase()
       : "qwen36_official";
     state.qwen35Variant = v;
@@ -1139,6 +1149,19 @@
         targetMtp = useEagle3 ? 3 : 0;
         targetMtpRepo = useEagle3 ? "ggml-org/gpt-oss-20b-GGUF" : "";
         targetMtpFile = useEagle3 ? "eagle3-gpt-oss-20b-Q8_0.gguf" : "";
+        targetKv = "q8_0";
+      } else if (q35Var === "muse_glimmer_15" || q35Var === "muse_glimmer_15_uncensored") {
+        const isUnc = q35Var === "muse_glimmer_15_uncensored";
+        targetRepo = isUnc
+          ? "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"
+          : ((isPro || visOn) ? "unsloth/Muse-Glimmer-1.5-30B-GGUF" : "bartowski/Muse-Glimmer-1.5-30B-GGUF");
+        targetQuant = isUnc
+          ? (isPro ? "IQ4_XS" : (visOn ? "IQ2_M" : "IQ3_XXS"))
+          : (isPro ? "UD-Q4_K_XL" : (visOn ? "UD-IQ2_XXS" : "IQ3_XXS"));
+        targetCtx = isPro ? 32768 : 16384;
+        targetMtp = isPro ? 15 : 7;
+        targetMtpRepo = isPro ? "unsloth/Muse-Glimmer-1.5-30B-GGUF" : "ggml-org/Muse-Glimmer-1.5-30B-GGUF";
+        targetMtpFile = isPro ? "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf" : "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf";
         targetKv = "q8_0";
       } else if (q35Var === "inkling2_mini") {
         targetRepo = "unsloth/Inkling-2-Mini-GGUF";
@@ -2072,10 +2095,11 @@
     meta.replaceChildren();
     const isNgramActive = ["ngram-simple", "ngram-mod"].includes(rt.mtp_mode) || ["ngram-simple", "ngram-mod"].includes(rt.spec_type);
     const activeNgramName = (rt.mtp_mode === "ngram-mod" || rt.spec_type === "ngram-mod") ? "ngram-mod" : "ngram-simple";
-    const isDflashActive = rt.spec_type === "draft-dflash" || String(rt.mtp_model_file || "").toLowerCase().includes("dflash");
-    const mtpModeTag = rt.mtp_mode === "external" ? (isDflashActive ? "DFlash外挂" : "外挂") : "内置";
+    const isDflash2Active = rt.spec_type === "draft-dflash2";
+    const isDflashActive = isDflash2Active || rt.spec_type === "draft-dflash" || String(rt.mtp_model_file || "").toLowerCase().includes("dflash");
+    const mtpModeTag = rt.mtp_mode === "external" ? (isDflash2Active ? "DFlash2外挂" : (isDflashActive ? "DFlash外挂" : "外挂")) : "内置";
     const mtpLabel = rt.mtp_enabled
-      ? (isNgramActive ? `${activeNgramName} n=${rt.mtp_draft_max || 64} (零显存)` : (isDflashActive ? `DFlash n=${rt.mtp_draft_max || 7} (块扩散)` : `MTP n=${rt.mtp_draft_max || 3} (${mtpModeTag})`))
+      ? (isNgramActive ? `${activeNgramName} n=${rt.mtp_draft_max || 64} (零显存)` : (isDflash2Active ? `DFlash2 n=${rt.mtp_draft_max || 7} (块扩散)` : (isDflashActive ? `DFlash n=${rt.mtp_draft_max || 7} (块扩散)` : `MTP n=${rt.mtp_draft_max || 3} (${mtpModeTag})`)))
       : (rt.ready ? "标准解码（未启用/已降级）" : (Number(rt.mtp_draft_max || 0) > 0 ? (isNgramActive ? `计划 ${activeNgramName} n=${rt.mtp_draft_max}` : `计划 MTP n=${rt.mtp_draft_max}`) : "标准解码"));
     const moeLabel = rt.moe_cache_enabled
       ? (Number(rt.moe_cache_mib || 0) > 0 ? `开启 (${rt.moe_cache_mib} MiB)` : "开启 (自动估算)")
@@ -2163,9 +2187,11 @@
             ? `ngramMod${sn.mtp_draft_max || 64}`
             : ((sn.mtp_mode === "ngram-simple" || sn.spec_type === "ngram-simple")
               ? `ngram${sn.mtp_draft_max || 64}`
-              : (sn.spec_type === "draft-dflash"
-                ? `DFlash${sn.mtp_draft_max || 7}`
-                : `MTP${sn.mtp_draft_max || 3}${sn.mtp_mode === "external" ? "外挂" : ""}`)))
+              : (sn.spec_type === "draft-dflash2"
+                ? `DFlash2${sn.mtp_draft_max || 7}`
+                : (sn.spec_type === "draft-dflash"
+                  ? `DFlash${sn.mtp_draft_max || 7}`
+                  : `MTP${sn.mtp_draft_max || 3}${sn.mtp_mode === "external" ? "外挂" : ""}`))))
           : "无MTP";
         const moePart = sn.moe_cache_enabled ? ` · MoE${sn.moe_cache_mib || "auto"}` : "";
         th.textContent = `${sn.quant || sn.model || "direct"} · ${sn.kv_cache_type || "-"} · ${mtpPart}${moePart}`;
@@ -3387,8 +3413,10 @@
         const nParallelVal = state.runtimeMode === "pro" ? Number($("#deploy-n-parallel")?.value || 1) : 1;
         const isAgentGptOss = state.activeScenario === "qwen_agent_cn" && getSelectedQwen35Variant() === "gpt_oss_20b";
         const useEagle3 = isAgentGptOss && Boolean($("#toggle-gpt-oss-eagle3")?.checked);
+        const isMuseGlimmerDflash2 = (state.activeScenario === "qwen_agent_cn" && ["muse_glimmer_15", "muse_glimmer_15_uncensored"].includes(getSelectedQwen35Variant()))
+          || (/muse[-_]?glimmer/i.test(repoVal) && extMtpFile.toLowerCase().includes("dflash"));
         const isGemmaDflash = (state.activeScenario === "code_vision_pro" && ["gemma4_26b", "gemma4_12b"].includes(getSelectedGemmaVariant()) && Boolean($("#toggle-gemma-dflash")?.checked))
-          || extMtpFile.toLowerCase().includes("dflash");
+          || (!isMuseGlimmerDflash2 && extMtpFile.toLowerCase().includes("dflash"));
         const isInklingDspark = (state.activeScenario === "qwen_agent_cn" && getSelectedQwen35Variant() === "inkling2_mini")
           || extMtpFile.toLowerCase().includes("dspark")
           || /inkling[-_]?2/i.test(repoVal);
@@ -3398,11 +3426,13 @@
           || mtpVal === 64;
         const resolvedSpecType = useEagle3
           ? "draft-eagle3"
-          : (isGemmaDflash && (Number.isFinite(mtpVal) ? mtpVal : 7) > 0
-            ? "draft-dflash"
-            : (isInklingDspark && (Number.isFinite(mtpVal) ? mtpVal : 3) > 0
-              ? "draft-dspark"
-              : (isNgramMod && (Number.isFinite(mtpVal) ? mtpVal : 64) > 0 ? "ngram-mod" : "draft-mtp")));
+          : (isMuseGlimmerDflash2 && (Number.isFinite(mtpVal) ? mtpVal : 7) > 0
+            ? "draft-dflash2"
+            : (isGemmaDflash && (Number.isFinite(mtpVal) ? mtpVal : 7) > 0
+              ? "draft-dflash"
+              : (isInklingDspark && (Number.isFinite(mtpVal) ? mtpVal : 3) > 0
+                ? "draft-dspark"
+                : (isNgramMod && (Number.isFinite(mtpVal) ? mtpVal : 64) > 0 ? "ngram-mod" : "draft-mtp"))));
         const deployBody = {
           mode: state.runtimeMode,
           scenario_id: state.activeScenario || "",
@@ -4000,7 +4030,9 @@
         ? "gemma4_26b"
         : (state.config.default_gemma_variant || "gemma4_26b"));
     setSelectedGemmaVariant(inferredGemmaVar);
-    const inferredQ35Var = savedRepoLow.includes("lfm2")
+    const inferredQ35Var = savedRepoLow.includes("muse-glimmer")
+      ? (savedRepoLow.includes("uncensored") ? "muse_glimmer_15_uncensored" : "muse_glimmer_15")
+      : (savedRepoLow.includes("lfm2")
       ? "lfm25_24b"
       : (savedRepoLow.includes("gpt-oss")
         ? "gpt_oss_20b"
@@ -4014,7 +4046,7 @@
                 ? "hauhaucs"
                 : (savedRepoLow.includes("native-mtp-preserved")
                   ? "heretic"
-                  : (savedRepoLow.includes("qwen3.5-35b-a3b-mtp-gguf") ? "official" : (state.config.default_qwen35_variant || "qwen36_official"))))))));
+                  : (savedRepoLow.includes("qwen3.5-35b-a3b-mtp-gguf") ? "official" : (state.config.default_qwen35_variant || "qwen36_official")))))))));
     setSelectedQwen35Variant(inferredQ35Var);
     const inferredLongDocVar = savedRepoLow.includes("ernie-4.5")
       ? "ernie45_21b"

@@ -460,6 +460,34 @@
                     </span>
                   </span>
                 </label>
+                <label class="variant-radio-chip" for="qwen35-var-muse-glimmer-15">
+                  <input id="qwen35-var-muse-glimmer-15" type="radio" name="qwen35-variant" value="muse_glimmer_15">
+                  <span class="variant-radio-copy">
+                    <strong>🧪 Muse Glimmer 1.5 30B 官方版（DFlash-2 · 实验）</strong>
+                    <small>预计质量 ★★★★★（DeepSWE 74.1% · 3-bit + DFlash-2） · 预计速度 25–48 tok/s（待实测）</small>
+                    <span class="variant-cap-tags">
+                      <span class="cap-tag cap-ok">Codex 写文件</span>
+                      <span class="cap-tag cap-ok">看图(2-bit)</span>
+                      <span class="cap-tag cap-info">DFlash-2</span>
+                      <span class="cap-tag">16K</span>
+                      <span class="cap-tag cap-warn">b13518</span>
+                    </span>
+                  </span>
+                </label>
+                <label class="variant-radio-chip" for="qwen35-var-muse-glimmer-15-uncensored">
+                  <input id="qwen35-var-muse-glimmer-15-uncensored" type="radio" name="qwen35-variant" value="muse_glimmer_15_uncensored">
+                  <span class="variant-radio-copy">
+                    <strong>🔓 Muse Glimmer 1.5 30B 无审查（AtomicChat · 0% 拒答 · 实验）</strong>
+                    <small>预计质量 ★★★★★（Top-1 89.97% · 3-bit + DFlash-2） · 预计速度 25–48 tok/s（待实测）</small>
+                    <span class="variant-cap-tags">
+                      <span class="cap-tag cap-ok">Codex 写文件</span>
+                      <span class="cap-tag cap-ok">看图(2-bit)</span>
+                      <span class="cap-tag cap-warn">无审查 0%</span>
+                      <span class="cap-tag cap-info">DFlash-2</span>
+                      <span class="cap-tag cap-warn">b13518</span>
+                    </span>
+                  </span>
+                </label>
                 <label class="variant-radio-chip" for="qwen35-var-gpt-oss">
                   <input id="qwen35-var-gpt-oss" type="radio" name="qwen35-variant" value="gpt_oss_20b">
                   <span class="variant-radio-copy">
@@ -711,7 +739,8 @@
                   <span>MTP 投机解码（无损加速）</span>
                   <select id="deploy-mtp" class="input-ctrl">
                     <option value="64">开启 · n=64（N-gram 零显存自投机）</option>
-                    <option value="7">开启 · n=7（DFlash 块扩散 / DSpark 推荐）</option>
+                    <option value="15">开启 · n=15（Muse Glimmer DFlash-2 满血块长 · Pro）</option>
+                    <option value="7">开启 · n=7（DFlash 块扩散 / Free T4 保守默认）</option>
                     <option value="4">开启 · n=4（Gemma 4 推荐 · 最高提速）</option>
                     <option value="3" selected>开启 · n=3（Qwen4 推荐）</option>
                     <option value="2">开启 · n=2（均衡稳健）</option>

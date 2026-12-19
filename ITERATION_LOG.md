@@ -1,5 +1,17 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.10 (2026-12-20) — 接入 Muse Glimmer 1.5 30B 双选项（官方版 + AtomicChat 无审查版）、`draft-dflash2` 与按模型路由 `b13518`
+- **模型目录与精确显存账**（`src/core/model_catalog.py`）：
+  - 保留 `DEFAULT_LLAMA_TAG = "b13171"` 不动，新增 `MUSE_GLIMMER_LLAMA_TAG = "b13518"`（含 PR #35153 `muse-glimmer` 1.5 视觉/视频支持）；
+  - 新增 `muse_glimmer` 家族识别、`is_compatible_external_mtp()` 跨族防误挂守卫、2 项 `EXTERNAL_MTP_PRESETS`（`ggml-org` `dflash Q4_0` 1.466 GiB、`unsloth` `dflash Q4_K_M` 1.755 GiB）、3 项 `MODEL_PRESETS`（`unsloth` / `bartowski` / `AtomicChat`）与 2 项 Codex 目录项；
+  - `qwen_agent_cn` 场景新增 `muse_glimmer_15` 与 `muse_glimmer_15_uncensored`：Free 默认 `IQ3_XXS` + `ggml-org dflash Q4_0`（`n=7`, `ctx=16384`, `kv=q8_0`, `512/256`），Free 开视觉自动切换更轻主权重（官方 `UD-IQ2_XXS` / 无审查 `IQ2_M`）+ 跨仓复用 `unsloth mmproj-Q4_K_M`（1.550 GiB），Pro 默认 `UD-Q4_K_XL` / `IQ4_XS` + `unsloth dflash Q4_K_M`（`n=15`, `ctx=32768`）。
+- **部署路由与 Worker 参数**（`src/core/runtime_manager.py` / `src/core/remote_qwen4_worker.py`）：
+  - 仅在 `model_family == "muse_glimmer"` 且未显式指定自定义 tag 时自动路由至 `b13518`；
+  - 打通 `draft-dflash2` 白名单（`mtp_max_cap = 15`, `default_p_min = 0.0`），`_assemble_llama_cmd()` 按 `help_text` 探测缺失时自动回退 `draft-dflash`，注入官方采样 `--temp 1.0 --top-p 0.95 --top-k 64` 及视觉 `--image-max-tokens 4096`，保持 `--swa-full` 关闭。
+- **前端双选项与遥测**（`src/static/index.html` / `src/static/app.js`）：
+  - 新增 `muse_glimmer_15` 与 `muse_glimmer_15_uncensored` 单选卡片（含能力徽章与 `b13518` 标识）、`#deploy-mtp` 新增 `n=15` 选项，打通摘要、参数联动、`DFlash2` 遥测/Benchmark 显示与配置回填。
+- **TDD 验证**：新增 `MuseGlimmer15IntegrationTests`（4 项用例，先红后绿），全量 **234/234** 单元测试、`compileall` 与 `node --check` 全部通过。
+
 ## v0.2.9 (2026-12-18) — `/ponytail-audit` 全量审计修复：退出防孤儿进程、Pro 野卡闭环、2×2 竞速领养与交互打磨
 - **网页退出孤儿进程根治**（`studio_router.py`）：`POST /api/system/shutdown` 在 `runtime_mgr.shutdown()` 完成 Pro 停卡后顺序调用 `adapter.close()`，彻底回收常驻 `--serve` 桥接池子进程，避免 `os._exit(0)` 遗留无主进程。
 - **Pro 崩溃野卡保护闭环**（`runtime_manager.py` / `studio_router.py`）：`RuntimeManager.shutdown()` 合并当前活跃 Pro 会话与 `pending_pro_sessions.json` 登记会话去重停机并清空文件；`POST /api/runtimes/stop-all` 联动调用 `clear_all_pending_pro()`；启动检测到残留记录时写告警日志提示。

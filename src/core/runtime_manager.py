@@ -21,6 +21,7 @@ try:
         DEFAULT_MODEL_REPO,
         DEFAULT_MTP_REPO,
         DEFAULT_UNBOUND_GGUF_REPO,
+        MUSE_GLIMMER_LLAMA_TAG,
         derive_model_alias,
         detect_model_family,
         get_preset_by_repo,
@@ -42,6 +43,7 @@ except (ImportError, ValueError):
         DEFAULT_MODEL_REPO,
         DEFAULT_MTP_REPO,
         DEFAULT_UNBOUND_GGUF_REPO,
+        MUSE_GLIMMER_LLAMA_TAG,
         derive_model_alias,
         detect_model_family,
         get_preset_by_repo,
@@ -678,10 +680,10 @@ class RuntimeManager:
         enable_dflash = bool(payload.get("enable_dflash", False))
         raw_spec_type = str(payload.get("spec_type") or "").strip().lower()
         raw_mtp_file_hint = str(payload.get("mtp_model_file") or "").strip().lower()
-        if raw_spec_type in {"draft-mtp", "draft-eagle3", "draft-dspark", "draft-dflash", "ngram-simple", "ngram-mod"}:
+        if raw_spec_type in {"draft-mtp", "draft-eagle3", "draft-dspark", "draft-dflash", "draft-dflash2", "ngram-simple", "ngram-mod"}:
             spec_type = raw_spec_type
         elif enable_dflash or "dflash" in raw_mtp_file_hint:
-            spec_type = "draft-dflash"
+            spec_type = "draft-dflash2" if model_family == "muse_glimmer" else "draft-dflash"
         elif enable_eagle3:
             spec_type = "draft-eagle3"
         elif "dspark" in raw_mtp_file_hint or (preset and str(preset.get("default_spec_type") or "").strip().lower() == "draft-dspark"):
@@ -750,7 +752,7 @@ class RuntimeManager:
             default_mtp = 4
         else:
             default_mtp = 0
-        mtp_max_cap = 64 if spec_type in {"ngram-simple", "ngram-mod"} else (8 if spec_type in {"draft-dspark", "draft-dflash"} else 4)
+        mtp_max_cap = 64 if spec_type in {"ngram-simple", "ngram-mod"} else (15 if spec_type == "draft-dflash2" else (8 if spec_type in {"draft-dspark", "draft-dflash"} else 4))
         mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp), mtp_max_cap))
 
         raw_mtp_file = payload.get("mtp_model_file")
@@ -776,8 +778,12 @@ class RuntimeManager:
             spec_type = "draft-dspark"
             mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp), 7))
         elif mtp_model_file and ("dflash" in mtp_model_file.lower()):
-            spec_type = "draft-dflash"
-            mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp or 7), 8))
+            if model_family == "muse_glimmer":
+                spec_type = "draft-dflash2"
+                mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp or (15 if mode == "pro" else 7)), 15))
+            else:
+                spec_type = "draft-dflash"
+                mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp or 7), 8))
         mtp_model_repo = ""
         if mtp_model_file:
             if ".." in mtp_model_file or mtp_model_file.startswith("/") or not _MTP_FILE_RE.fullmatch(mtp_model_file):
@@ -821,7 +827,12 @@ class RuntimeManager:
             raise ValueError("动态 MoE 专家缓存预算 (--moe-cache-mib) 须为 0（自动）或 1024 ~ 65536 MiB")
         moe_cache_cpu_share = max(0.0, min(_opt_float(payload.get("moe_cache_cpu_share"), 0.0), 1.0))
 
-        llama_tag = str(payload.get("llama_tag") or self.cfg.get("llama_tag") or DEFAULT_LLAMA_TAG).strip()
+        raw_llama_tag = str(payload.get("llama_tag") or "").strip()
+        cfg_llama_tag = str(self.cfg.get("llama_tag") or DEFAULT_LLAMA_TAG).strip()
+        if model_family == "muse_glimmer" and raw_llama_tag in {"", DEFAULT_LLAMA_TAG}:
+            llama_tag = MUSE_GLIMMER_LLAMA_TAG
+        else:
+            llama_tag = raw_llama_tag or cfg_llama_tag or DEFAULT_LLAMA_TAG
         if not _LLAMA_TAG_RE.fullmatch(llama_tag):
             raise ValueError(f"非法的 llama.cpp 版本标签: {llama_tag}")
 
@@ -921,8 +932,8 @@ class RuntimeManager:
             "long_doc_variant": long_doc_variant,
             "enable_eagle3": enable_eagle3,
             "spec_type": spec_type,
-            "batch_size": max(128, min(_opt_int(payload.get("batch_size"), 512 if (mode == "free" and model_family in {"qwen3.6", "inkling2"}) else 2048), 4096)),
-            "ubatch": max(128, min(_opt_int(payload.get("ubatch"), 256 if (mode == "free" and model_family in {"qwen3.6", "inkling2"}) else 1024), 4096)),
+            "batch_size": max(128, min(_opt_int(payload.get("batch_size"), 512 if (mode == "free" and model_family in {"qwen3.6", "inkling2", "muse_glimmer"}) else 2048), 4096)),
+            "ubatch": max(128, min(_opt_int(payload.get("ubatch"), 256 if (mode == "free" and model_family in {"qwen3.6", "inkling2", "muse_glimmer"}) else 1024), 4096)),
             "ctx_size": ctx_size,
             "enable_vision": enable_vision,
             "enable_tunnel": bool(payload.get("enable_tunnel", self.cfg.get("default_enable_tunnel", False))),

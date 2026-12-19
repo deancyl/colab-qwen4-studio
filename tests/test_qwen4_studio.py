@@ -10799,5 +10799,270 @@ class V029AuditFixesTests(unittest.TestCase):
         self.assertNotIn("Strata v0.2.32 主引擎", worker_src)
 
 
+class MuseGlimmer15IntegrationTests(unittest.TestCase):
+    """Red-first TDD tests for Muse Glimmer 1.5 30B (official + AtomicChat uncensored) + draft-dflash2 + b13518."""
+
+    def test_01_catalog_detection_compatibility_and_codex_entries(self):
+        from core.model_catalog import (
+            DEFAULT_LLAMA_TAG,
+            EXTERNAL_MTP_PRESETS,
+            MODEL_PRESETS,
+            MUSE_GLIMMER_LLAMA_TAG,
+            build_codex_model_catalog,
+            detect_model_family,
+            is_compatible_external_mtp,
+        )
+
+        self.assertEqual(DEFAULT_LLAMA_TAG, "b13171")
+        self.assertEqual(MUSE_GLIMMER_LLAMA_TAG, "b13518")
+        self.assertEqual(detect_model_family("unsloth/Muse-Glimmer-1.5-30B-GGUF"), "muse_glimmer")
+        self.assertEqual(detect_model_family("bartowski/Muse-Glimmer-1.5-30B-GGUF"), "muse_glimmer")
+        self.assertEqual(detect_model_family("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"), "muse_glimmer")
+
+        self.assertTrue(
+            is_compatible_external_mtp(
+                "bartowski/Muse-Glimmer-1.5-30B-GGUF",
+                "muse_glimmer",
+                "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+            )
+        )
+        self.assertFalse(
+            is_compatible_external_mtp(
+                "unsloth/gemma-4-12B-it-qat-GGUF",
+                "gemma4",
+                "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+            )
+        )
+        self.assertFalse(
+            is_compatible_external_mtp(
+                "bartowski/Muse-Glimmer-1.5-30B-GGUF",
+                "muse_glimmer",
+                "MTP/mtp-gemma-4-12B-it-Q8_0.gguf",
+            )
+        )
+
+        self.assertEqual(MODEL_PRESETS[0]["id"], "unsloth-qwen4-35b-a3b")
+        preset_ids = {p["id"] for p in MODEL_PRESETS}
+        self.assertIn("unsloth-muse-glimmer-15-30b", preset_ids)
+        self.assertIn("bartowski-muse-glimmer-15-30b", preset_ids)
+        self.assertIn("atomicchat-muse-glimmer-15-30b-uncensored", preset_ids)
+
+        ext_ids = {m["id"] for m in EXTERNAL_MTP_PRESETS}
+        self.assertIn("muse-glimmer-15-dflash-q4_0", ext_ids)
+        self.assertIn("muse-glimmer-15-dflash-q4km", ext_ids)
+
+        slugs = {m["slug"] for m in build_codex_model_catalog()["models"]}
+        self.assertIn("muse-glimmer-1.5-30b", slugs)
+        self.assertIn("muse-glimmer-1.5-30b-uncensored", slugs)
+
+    def test_02_scenario_and_runtime_plan_routing_both_variants(self):
+        from core.model_catalog import resolve_scenario_deploy_config
+        from core.runtime_manager import RuntimeManager
+
+        # Official Free text-only: bartowski IQ3_XXS + ggml-org dflash Q4_0 (n=7) + b13518
+        off_free = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="muse_glimmer_15", enable_vision=False)
+        self.assertEqual(off_free["model_repo"], "bartowski/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual(off_free["quant"], "IQ3_XXS")
+        self.assertEqual(off_free["mtp_model_repo"], "ggml-org/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual(off_free["mtp_model_file"], "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf")
+        self.assertEqual(off_free["spec_type"], "draft-dflash2")
+        self.assertEqual(off_free["mtp_draft_max"], 7)
+        self.assertEqual(off_free["llama_tag"], "b13518")
+        self.assertEqual(off_free["ctx_size"], 16384)
+        self.assertEqual(off_free["kv_cache_type"], "q8_0")
+        self.assertEqual(off_free["batch_size"], 512)
+        self.assertEqual(off_free["ubatch"], 256)
+
+        # Official Free vision: unsloth UD-IQ2_XXS + mmproj Q4_K_M + ggml-org dflash Q4_0 (n=7)
+        off_vis = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="muse_glimmer_15", enable_vision=True)
+        self.assertEqual(off_vis["model_repo"], "unsloth/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual(off_vis["quant"], "UD-IQ2_XXS")
+        self.assertEqual(off_vis["mmproj_repo"], "unsloth/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual(off_vis["mmproj_file"], "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
+        self.assertEqual(off_vis["mtp_model_file"], "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf")
+        self.assertEqual(off_vis["mtp_draft_max"], 7)
+
+        # Official Pro: unsloth UD-Q4_K_XL + unsloth dflash Q4_K_M (n=15) + b13518
+        off_pro = resolve_scenario_deploy_config("qwen_agent_cn", mode="pro", qwen35_variant="muse_glimmer_15", enable_vision=True)
+        self.assertEqual(off_pro["model_repo"], "unsloth/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual(off_pro["quant"], "UD-Q4_K_XL")
+        self.assertEqual(off_pro["mtp_model_repo"], "unsloth/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual(off_pro["mtp_model_file"], "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
+        self.assertEqual(off_pro["mtp_draft_max"], 15)
+        self.assertEqual(off_pro["ctx_size"], 32768)
+        self.assertEqual(off_pro["llama_tag"], "b13518")
+
+        # Uncensored Free text-only: AtomicChat IQ3_XXS + ggml-org dflash Q4_0 (n=7)
+        unc_free = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="muse_glimmer_15_uncensored", enable_vision=False)
+        self.assertEqual(unc_free["model_repo"], "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF")
+        self.assertEqual(unc_free["model_alias"], "muse-glimmer-1.5-30b-uncensored")
+        self.assertEqual(unc_free["quant"], "IQ3_XXS")
+        self.assertEqual(unc_free["mtp_model_file"], "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf")
+        self.assertEqual(unc_free["spec_type"], "draft-dflash2")
+        self.assertEqual(unc_free["mtp_draft_max"], 7)
+        self.assertEqual(unc_free["llama_tag"], "b13518")
+
+        # Uncensored Free vision: AtomicChat IQ2_M + cross-repo unsloth mmproj Q4_K_M
+        unc_vis = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="muse_glimmer_15_uncensored", enable_vision=True)
+        self.assertEqual(unc_vis["model_repo"], "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF")
+        self.assertEqual(unc_vis["quant"], "IQ2_M")
+        self.assertEqual(unc_vis["mmproj_repo"], "unsloth/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual(unc_vis["mmproj_file"], "mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
+
+        # Uncensored Pro: AtomicChat IQ4_XS + unsloth dflash Q4_K_M (n=15)
+        unc_pro = resolve_scenario_deploy_config("qwen_agent_cn", mode="pro", qwen35_variant="muse_glimmer_15_uncensored", enable_vision=False)
+        self.assertEqual(unc_pro["quant"], "IQ4_XS")
+        self.assertEqual(unc_pro["mtp_model_file"], "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
+        self.assertEqual(unc_pro["mtp_draft_max"], 15)
+
+        # RuntimeManager per-model llama_tag routing + cap 15 for draft-dflash2; legacy models stay on b13171
+        with tempfile.TemporaryDirectory() as td:
+            mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            p_mg = mgr.validate_deploy_request({
+                "mode": "free",
+                "accounts": ["acc-free-1"],
+                "model_repo": "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+                "quant": "IQ3_XXS",
+                "spec_type": "draft-dflash2",
+                "mtp_model_repo": "ggml-org/Muse-Glimmer-1.5-30B-GGUF",
+                "mtp_model_file": "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+                "mtp_draft_max": 15,
+            })
+            self.assertEqual(p_mg["llama_tag"], "b13518")
+            self.assertEqual(p_mg["spec_type"], "draft-dflash2")
+            self.assertEqual(p_mg["mtp_draft_max"], 15)
+            self.assertEqual(p_mg["model_family"], "muse_glimmer")
+            self.assertEqual(p_mg["batch_size"], 512)
+            self.assertEqual(p_mg["ubatch"], 256)
+
+            p_mg_custom = mgr.validate_deploy_request({
+                "mode": "free",
+                "accounts": ["acc-free-1"],
+                "model_repo": "bartowski/Muse-Glimmer-1.5-30B-GGUF",
+                "quant": "IQ3_XXS",
+                "llama_tag": "b13600",
+            })
+            self.assertEqual(p_mg_custom["llama_tag"], "b13600")
+
+            p_gemma = mgr.validate_deploy_request({
+                "mode": "free",
+                "accounts": ["acc-free-1"],
+                "model_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
+                "quant": "UD-Q4_K_XL",
+            })
+            self.assertEqual(p_gemma["llama_tag"], "b13171")
+
+    def test_03_worker_assemble_cmd_dflash2_sampling_vision_and_fallback(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        src = build_remote_worker_script({
+            "model_repo": "bartowski/Muse-Glimmer-1.5-30B-GGUF",
+            "model_family": "muse_glimmer",
+            "spec_type": "draft-dflash2",
+            "mtp_draft_max": 15,
+        })
+        ns: Dict[str, Any] = {}
+        exec(compile(src, "<remote_worker_muse_glimmer>", "exec"), ns)
+        assemble = ns["_assemble_llama_cmd"]
+
+        cmd_v2 = assemble(
+            server_dir="/srv",
+            model_file="/m/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf",
+            model_alias="muse-glimmer-1.5-30b",
+            is_qwen4=False,
+            model_family="muse_glimmer",
+            builtin_mtp=False,
+            use_ctx=16384,
+            batch_size=512,
+            ubatch=256,
+            kv_cache_type="q8_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=15,
+            spec_type="draft-dflash2",
+            external_mtp_path="/m/dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=True,
+            mmproj_file="/m/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+            api_key="",
+            help_text="--spec-type draft-dflash draft-dflash2 --spec-draft-n-max --image-max-tokens --cache-type-k-draft --cache-type-v-draft -ngld",
+        )
+        self.assertEqual(cmd_v2[cmd_v2.index("--spec-type") + 1], "draft-dflash2")
+        self.assertEqual(cmd_v2[cmd_v2.index("--spec-draft-n-max") + 1], "15")
+        self.assertNotIn("--spec-draft-p-min", cmd_v2)
+        self.assertNotIn("--swa-full", cmd_v2)
+        self.assertEqual(cmd_v2[cmd_v2.index("--temp") + 1], "1.0")
+        self.assertEqual(cmd_v2[cmd_v2.index("--top-p") + 1], "0.95")
+        self.assertEqual(cmd_v2[cmd_v2.index("--top-k") + 1], "64")
+        self.assertEqual(cmd_v2[cmd_v2.index("--image-max-tokens") + 1], "4096")
+
+        # Fallback to draft-dflash when binary help_text lacks draft-dflash2
+        cmd_fb = assemble(
+            server_dir="/srv",
+            model_file="/m/Muse-Glimmer-1.5-30B-IQ3_XXS.gguf",
+            model_alias="muse-glimmer-1.5-30b",
+            is_qwen4=False,
+            model_family="muse_glimmer",
+            builtin_mtp=False,
+            use_ctx=16384,
+            batch_size=512,
+            ubatch=256,
+            kv_cache_type="q8_0",
+            sampling_profile="coding",
+            cache_ram_mb=2048,
+            cache_reuse=256,
+            n_parallel=1,
+            use_mtp=True,
+            mtp_draft_max=7,
+            spec_type="draft-dflash2",
+            external_mtp_path="/m/dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+            moe_cache_mib=0,
+            moe_cache_cpu_share=0.0,
+            port=8081,
+            enable_vision=False,
+            mmproj_file="",
+            api_key="",
+            help_text="--spec-type draft-dflash --spec-draft-n-max --cache-type-k-draft --cache-type-v-draft -ngld",
+        )
+        self.assertEqual(cmd_fb[cmd_fb.index("--spec-type") + 1], "draft-dflash")
+        self.assertEqual(cmd_fb[cmd_fb.index("--spec-draft-n-max") + 1], "7")
+        self.assertNotIn("--image-max-tokens", cmd_fb)
+
+    def test_04_parse_gguf_siblings_and_frontend_wiring(self):
+        from core.model_catalog import parse_gguf_siblings
+
+        parsed = parse_gguf_siblings(
+            "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+            [
+                "Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf",
+                "Muse-Glimmer-1.5-30B-Uncensored-IQ2_M.gguf",
+                "Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf",
+                "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+                "mmproj-Muse-Glimmer-1.5-30B-Uncensored-BF16.gguf",
+            ],
+        )
+        self.assertEqual(parsed["model_family"], "muse_glimmer")
+        self.assertIn("dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf", parsed["mtp_files"])
+        self.assertIn("Muse-Glimmer-1.5-30B-Uncensored-LoRA.gguf", parsed["lora_files"])
+        q_ids = {q["id"] for q in parsed["quants"]}
+        self.assertIn("IQ3_XXS", q_ids)
+        self.assertIn("IQ2_M", q_ids)
+        self.assertNotIn("Q4_0", q_ids)
+
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('value="muse_glimmer_15"', html_txt)
+        self.assertIn('value="muse_glimmer_15_uncensored"', html_txt)
+        self.assertIn("muse_glimmer_15", js_txt)
+        self.assertIn("muse_glimmer_15_uncensored", js_txt)
+        self.assertIn("draft-dflash2", js_txt)
+        self.assertIn("b13518", html_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

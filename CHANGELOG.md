@@ -4,6 +4,38 @@
 
 ---
 
+## v0.2.10 (2026-12-20) — 接入 Muse Glimmer 1.5 30B 双选项（官方版 + 无审查版）、DFlash-2 块扩散与按模型路由 `b13518`
+
+### 1. 新增 Meta 最强 30B 级编程 Agent 双选项（官方稳态 + 无审查 0% 拒答）
+- **大白话**：在「终端编码与 Agent 工具（Codex / OpenCode）」卡片里新增两个实验档选项——**官方版**（写代码、跑终端更强，DeepSWE v1.1 实测 74.1%）和 **AtomicChat 无审查版**（2026-12-19 更新版，实测拒答压到 0% 且智力持平原版）。两档默认都帮免费 T4 选好了 **3-bit 主权重 + 更省显存的 Q4_0 草稿器**，开看图会自动切换到更轻的 2-bit 主权重并借用官方 Q4 视觉模块，避免爆显存。
+- **技术细节**：
+  - `src/core/model_catalog.py` 新增 `muse_glimmer` 家族识别、`is_compatible_external_mtp()` 跨族防误挂守卫，以及 3 个预设（`unsloth-muse-glimmer-15-30b`、`bartowski-muse-glimmer-15-30b`、`atomicchat-muse-glimmer-15-30b-uncensored`）和 2 个 Codex 目录项；
+  - **Free T4 精确二进制显存账**（`15360 MiB = 15.00 GiB`，净预算 `14.25 GiB`）：
+    - 官方纯文本：`bartowski IQ3_XXS` (`10.754 GiB`) + `ggml-org dflash Q4_0` (`1.466 GiB`) = **`12.220 GiB`**（净余 **`~2.03 GiB`**）；
+    - 官方看图：`unsloth UD-IQ2_XXS` (`10.003 GiB`) + `unsloth mmproj Q4_K_M` (`1.550 GiB`) + `ggml-org dflash Q4_0` (`1.466 GiB`) = **`13.019 GiB`**（净余 **`~1.23 GiB`**）；
+    - 无审查纯文本：`AtomicChat IQ3_XXS` (`10.377 GiB`，Top-1 `89.97%`) + `ggml-org dflash Q4_0` (`1.466 GiB`) = **`11.843 GiB`**（净余 **`~2.41 GiB`**）；
+    - 无审查看图：`AtomicChat IQ2_M` (`9.169 GiB`) + 跨仓复用 `unsloth mmproj Q4_K_M` (`1.550 GiB`) + `ggml-org dflash Q4_0` (`1.466 GiB`) = **`12.185 GiB`**（净余 **`~2.06 GiB`**）；
+    - **Pro L4/A100**：官方 `unsloth UD-Q4_K_XL` (`14.609 GiB`) / 无审查 `AtomicChat IQ4_XS` (`14.173 GiB`，Top-1 `94.91%`, KL `0.0236`) + `unsloth dflash Q4_K_M` (`1.755 GiB`)，`ctx=32768`。
+
+### 2. 按模型自动升级 `llama.cpp b13518`（老模型零影响）
+- **大白话**：老版本的推理引擎 `b13171` 比 Muse Glimmer 1.5 早发布了 7 天，直接跑会不识别它的视觉和 DFlash-2。现在只要选到 Muse Glimmer 1.5，后台就会自动改用包含官方支持的 **`b13518`** 预编译包；其他老模型（Gemma 4、Qwen4/3.6/3.5、LFM2.5、Ling-mini）依然走熟悉的 `b13171`，不折腾、不破坏缓存。
+- **技术细节**：保留全局默认 `DEFAULT_LLAMA_TAG = "b13171"` 不变，新增 `MUSE_GLIMMER_LLAMA_TAG = "b13518"`（含 PR #35153 `muse-glimmer` 1.5 视觉/视频支持与完整 CUDA 12.8 预编译包）；`RuntimeManager.validate_deploy_request()` 仅在 `model_family == "muse_glimmer"` 且未显式指定自定义 tag 时自动路由至 `b13518`。
+
+### 3. 打通 `draft-dflash2` 块扩散加速与智能回退
+- **大白话**：Muse Glimmer 1.5 的杀手锏是并行猜词的 DFlash-2 草稿器。为了防止免费 T4 显卡算力吃紧，默认先用保守的 **`n=7`**（Pro 付费卡默认拉满官方 **`n=15`**），同时下拉框补上了 `n=15` 选项，方便你在实机测速后自由切换对比；如果某个旧构建只认 `draft-dflash`，启动时会自动降级兼容不报错。
+- **技术细节**：
+  - `runtime_manager.py` 与 `remote_qwen4_worker.py` 白名单新增 `draft-dflash2`（`mtp_max_cap = 15`，`default_p_min = 0.0` 防无 confidence head 误剪枝），Free T4 默认压紧 `-b 512 -ub 256`；
+  - `_assemble_llama_cmd()` 动态探测 `help_text`：缺失 `draft-dflash2` 且存在 `draft-dflash` 时自动回退；注入官方推荐采样 `--temp 1.0 --top-p 0.95 --top-k 64`；视觉开启时支持追加 `--image-max-tokens 4096`；严禁开启 `--swa-full`（保留 3:1 局部滑动窗口 `2048`，32K `q8_0` KV 仅约 **`262 MiB`**）。
+
+### 4. 前端 UI、遥测与历史回填全链路闭环
+- **大白话**：新增两张选项卡片并明确标出「实验」「预计 25–48 tok/s（待实测）」「b13518」徽章；右侧遥测面板和测速对比表现在能准确区分显示 `DFlash2 n=7` / `DFlash2 n=15`，重启软件也会正确记住上次选的是官方版还是无审查版。
+- **技术细节**：`src/static/index.html` 与 `src/static/app.js` 同步补齐 `muse_glimmer_15` / `muse_glimmer_15_uncensored` 单选值、`#deploy-mtp` 的 `n=15` 选项、`deployBody.spec_type = "draft-dflash2"`、遥测与 Benchmark 表格渲染及 `inferredQ35Var` 配置回填（修复 1 处闭合括号并通过 `node --check`）。
+
+### 5. 自动化回归验证
+- 新增 `MuseGlimmer15IntegrationTests`（4 项专项用例，红灯先行 TDD），全量 **234/234** 单元测试、`compileall` 与 `node --check` 全部通过。
+
+---
+
 ## v0.2.9 (2026-12-18) — 全链路审计加固：退出零残留、Pro 野卡真兜底、竞速热复用与交互打磨
 
 ### 1. 退出再也不会偷偷留下一堆后台残余进程
