@@ -1,5 +1,17 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.11 (2026-12-20) — 修复 Strata 回退选版误拉旧版 `0.1.79` Bug，对齐 `v0.2.34 / 0.1.84` 与 `v0.2.35`
+- **根因定位**：在线核验 `Niko1221/Strata` `strata-feed.json` 时发现 `shape_engines.packages` 中旧版 `q4_lite 0.1.79`（v0.2.30）排在 `0.1.84`（v0.2.34）之前，原 `_resolve_strata_q4_lite_asset_url()` 命中首项即返回，导致回退直下路径误拉体积更大的旧版（CUDA13 `743.5 MiB → 536.4 MiB`、安装后 `1.23 GiB → 849 MiB`）。
+- **最小修复**（`src/core/remote_qwen4_worker.py`）：
+  - 新增 `_ver_key()` 语义版本元组解析，在 `strata-feed.json` 与 GitHub Releases 回退（`per_page=5 → 10`，跳过无 Linux CUDA `q4_lite` 的 `v0.2.35`）中统一择优最高版本；
+  - 将离线硬编码 fallback 与注释更新为 `v0.2.34 / strata-q4-lite-0.1.84`。
+- **上游核查与边界确认**：
+  - 主路径 `install.sh` 已自动跟随 `v0.2.35`（Control `0.1.85`）带入 `#10174` / `#10195` / `#10203` tool call 修复、`min_p=0` 透传、`#10225` / `#10226` 导入修复与 `v0.2.33` DFlash2 修复；
+  - 确认本地 `src/` 无废弃 `--vram-reserve` 传参；不将 `NemoChonk-Nano-95B-A7B`（35.53 GiB 起）及非 T4 开关（`STRATA_KQP_CUDA_FAST` 等）塞入 Free T4 主界面。
+- **TDD 与实连验证**：
+  - 更新 `tests/test_qwen4_studio.py` 复现 `0.1.79` 先于 `0.1.84` / `0.1.100` 的排序问题（先红后绿）；
+  - 在线实连 `strata-feed.json` 探针确认 `cuda12` / `cuda13` 均解析至 `v0.2.34 / 0.1.84`；全量 **234/234** 单元测试与 `py_compile` 通过。
+
 ## v0.2.10 (2026-12-20) — 接入 Muse Glimmer 1.5 30B 双选项（官方版 + AtomicChat 无审查版）、`draft-dflash2` 与按模型路由 `b13518`
 - **模型目录与精确显存账**（`src/core/model_catalog.py`）：
   - 保留 `DEFAULT_LLAMA_TAG = "b13171"` 不动，新增 `MUSE_GLIMMER_LLAMA_TAG = "b13518"`（含 PR #35153 `muse-glimmer` 1.5 视觉/视频支持）；

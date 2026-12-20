@@ -720,11 +720,22 @@ def _find_strata_q4_lite_exe(strata_home):
 
 
 def _resolve_strata_q4_lite_asset_url(cuda_mode="cuda13"):
-    """Resolve latest Linux x86_64 CUDA strata-q4-lite tarball URL via strata-feed.json -> recent releases -> v0.2.32 fallback."""
+    """Resolve latest Linux x86_64 CUDA strata-q4-lite tarball URL via strata-feed.json -> recent releases -> v0.2.34 fallback."""
     cm = "cuda12" if str(cuda_mode or "").strip().lower() == "cuda12" else "cuda13"
     suffix = f"-linux-x86_64-cuda-{cm}.tar.gz"
-    fallback = f"https://github.com/Niko1221/Strata/releases/download/v0.2.32/strata-q4-lite-0.1.81{suffix}"
+    fallback = f"https://github.com/Niko1221/Strata/releases/download/v0.2.34/strata-q4-lite-0.1.84{suffix}"
     headers = {"User-Agent": "colab-qwen4-studio"}
+
+    def _ver_key(ver_text, fallback_text=""):
+        for src in (ver_text, fallback_text):
+            m = re.search(r"(?:strata-q4-lite-)?v?(\d+(?:\.\d+)+)", str(src or "").strip())
+            if m:
+                try:
+                    return tuple(int(p) for p in m.group(1).split("."))
+                except ValueError:
+                    pass
+        return ()
+
     # 1) Prefer official strata-feed.json manifest (survives releases that omit Linux CUDA assets)
     try:
         req = urllib.request.Request(
@@ -743,7 +754,8 @@ def _resolve_strata_q4_lite_asset_url(cuda_mode="cuda13"):
         shape_engines = feed.get("shape_engines") if isinstance(feed, dict) else None
         packages = shape_engines.get("packages") if isinstance(shape_engines, dict) else None
         if isinstance(packages, list):
-            for pkg in packages:
+            candidates = []
+            for idx, pkg in enumerate(packages):
                 if not isinstance(pkg, dict):
                     continue
                 if (
@@ -756,19 +768,23 @@ def _resolve_strata_q4_lite_asset_url(cuda_mode="cuda13"):
                     if raw_url:
                         url = raw_url if raw_url.startswith(("http://", "https://")) else (base_dl + raw_url.lstrip("/"))
                         fname = str(pkg.get("filename") or pkg.get("name") or "").strip() or os.path.basename(url.split("?")[0])
-                        return url, fname
+                        candidates.append((_ver_key(pkg.get("version"), fname), idx, url, fname))
+            if candidates:
+                _, _, best_url, best_fname = max(candidates, key=lambda item: (item[0], item[1]))
+                return best_url, best_fname
     except Exception:
         pass
-    # 2) Fallback: scan recent GitHub releases (?per_page=5)
+    # 2) Fallback: scan recent GitHub releases (?per_page=10) and pick highest matching version
     try:
         req = urllib.request.Request(
-            "https://api.github.com/repos/Niko1221/Strata/releases?per_page=5",
+            "https://api.github.com/repos/Niko1221/Strata/releases?per_page=10",
             headers=headers,
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             rels = json.loads(resp.read().decode("utf-8", errors="replace"))
         if isinstance(rels, list):
-            for rel in rels:
+            candidates = []
+            for r_idx, rel in enumerate(rels):
                 if not isinstance(rel, dict) or rel.get("draft"):
                     continue
                 for asset in (rel.get("assets") or []):
@@ -777,7 +793,10 @@ def _resolve_strata_q4_lite_asset_url(cuda_mode="cuda13"):
                     name = str(asset.get("name") or "")
                     url = str(asset.get("browser_download_url") or "")
                     if name.startswith("strata-q4-lite-") and name.endswith(suffix) and url:
-                        return url, name
+                        candidates.append((_ver_key("", name), -r_idx, url, name))
+            if candidates:
+                _, _, best_url, best_name = max(candidates, key=lambda item: (item[0], item[1]))
+                return best_url, best_name
     except Exception:
         pass
     return fallback, os.path.basename(fallback)
@@ -1912,7 +1931,7 @@ def _run_strata_pro_beta(
                 except Exception:
                     pass
                 if is_third_party_pack:
-                    # Smooth fallback to direct strata-q4-lite-0.1.81 if main-engine prep fails (e.g. tight disk)
+                    # Smooth fallback to direct strata-q4-lite (latest resolved, offline v0.2.34/0.1.84) if main-engine prep fails (e.g. tight disk)
                     custom_direct_cfg_path, direct_err = _direct_q4_lite_launch()
                     if not direct_err and custom_direct_cfg_path:
                         prefer_substr = os.path.basename(custom_direct_cfg_path).lower()

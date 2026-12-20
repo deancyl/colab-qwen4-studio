@@ -9306,7 +9306,7 @@ class V025StrataAndQwen4EngramTests(unittest.TestCase):
                 def __exit__(self, *a):
                     return False
 
-            # 1) strata-feed.json hit
+            # 1) strata-feed.json hit: older 0.1.79 listed BEFORE newer 0.1.84 must still select 0.1.84
             feed_payload = {
                 "shape_engines": {
                     "packages": [
@@ -9315,6 +9315,7 @@ class V025StrataAndQwen4EngramTests(unittest.TestCase):
                             "platform": "linux-x86_64",
                             "backend": "cuda",
                             "variant": "cuda12",
+                            "version": "0.1.79",
                             "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda12.tar.gz",
                         },
                         {
@@ -9322,19 +9323,39 @@ class V025StrataAndQwen4EngramTests(unittest.TestCase):
                             "platform": "linux-x86_64",
                             "backend": "cuda",
                             "variant": "cuda13",
+                            "version": "0.1.79",
                             "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz",
+                        },
+                        {
+                            "shape": "q4_lite",
+                            "platform": "linux-x86_64",
+                            "backend": "cuda",
+                            "variant": "cuda12",
+                            "version": "0.1.84",
+                            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.34/strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda12.tar.gz",
+                        },
+                        {
+                            "shape": "q4_lite",
+                            "platform": "linux-x86_64",
+                            "backend": "cuda",
+                            "variant": "cuda13",
+                            "version": "0.1.100",
+                            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.36/strata-q4-lite-0.1.100-linux-x86_64-cuda-cuda13.tar.gz",
                         },
                     ]
                 }
             }
             with patch.object(ns["urllib"].request, "urlopen", return_value=_FakeResp(feed_payload)):
                 url12, name12 = resolve_fn("cuda12")
-                self.assertIn("strata-q4-lite-0.1.79", url12)
+                self.assertIn("strata-q4-lite-0.1.84", url12)
                 self.assertTrue(name12.endswith("-cuda-cuda12.tar.gz"))
+                url13_feed, name13_feed = resolve_fn("cuda13")
+                self.assertIn("strata-q4-lite-0.1.100", url13_feed)
+                self.assertEqual(name13_feed, "strata-q4-lite-0.1.100-linux-x86_64-cuda-cuda13.tar.gz")
 
-            # 2) strata-feed.json fails -> fallback to /releases?per_page=5 skipping v0.2.31 without Linux CUDA
+            # 2) strata-feed.json fails -> fallback to /releases?per_page=10 skipping v0.2.35 without Linux CUDA and choosing highest version
             rels_payload = [
-                {"tag_name": "v0.2.31", "draft": False, "assets": [{"name": "strata-macos-arm64.tar.gz", "browser_download_url": "https://example.com/mac.tar.gz"}]},
+                {"tag_name": "v0.2.35", "draft": False, "assets": [{"name": "strata-nemochonk-0.1.85-linux-x86_64-cuda-cuda13.tar.gz", "browser_download_url": "https://example.com/nemo.tar.gz"}]},
                 {
                     "tag_name": "v0.2.30",
                     "draft": False,
@@ -9345,26 +9366,39 @@ class V025StrataAndQwen4EngramTests(unittest.TestCase):
                         }
                     ],
                 },
+                {
+                    "tag_name": "v0.2.34",
+                    "draft": False,
+                    "assets": [
+                        {
+                            "name": "strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda13.tar.gz",
+                            "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.34/strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda13.tar.gz",
+                        }
+                    ],
+                },
             ]
+            seen_urls = []
             def _fake_urlopen(req, timeout=15):
                 u = req.full_url if hasattr(req, "full_url") else str(req)
+                seen_urls.append(u)
                 if "strata-feed.json" in u:
                     raise OSError("feed down")
                 return _FakeResp(rels_payload)
 
             with patch.object(ns["urllib"].request, "urlopen", side_effect=_fake_urlopen):
                 url13, name13 = resolve_fn("cuda13")
-                self.assertIn("v0.2.30", url13)
-                self.assertEqual(name13, "strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz")
+                self.assertIn("v0.2.34", url13)
+                self.assertEqual(name13, "strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda13.tar.gz")
+                self.assertTrue(any("per_page=10" in u for u in seen_urls))
 
-            # 3) All network calls fail -> hardcoded v0.2.32 / 0.1.81 fallback
+            # 3) All network calls fail -> hardcoded v0.2.34 / 0.1.84 fallback
             with patch.object(ns["urllib"].request, "urlopen", side_effect=OSError("offline")):
                 fb_url, fb_name = resolve_fn("cuda12")
                 self.assertEqual(
                     fb_url,
-                    "https://github.com/Niko1221/Strata/releases/download/v0.2.32/strata-q4-lite-0.1.81-linux-x86_64-cuda-cuda12.tar.gz",
+                    "https://github.com/Niko1221/Strata/releases/download/v0.2.34/strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda12.tar.gz",
                 )
-                self.assertEqual(fb_name, "strata-q4-lite-0.1.81-linux-x86_64-cuda-cuda12.tar.gz")
+                self.assertEqual(fb_name, "strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda12.tar.gz")
 
     def test_02_strata_cuda_mode_forces_cuda12_on_a100_h100_v100(self):
         from core.model_catalog import DEFAULT_LLAMA_TAG

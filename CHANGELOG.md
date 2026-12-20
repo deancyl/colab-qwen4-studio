@@ -4,6 +4,27 @@
 
 ---
 
+## v0.2.11 (2026-12-20) — 修复 Strata 回退路径误拉旧版 `0.1.79` Bug，对齐 `v0.2.34 / 0.1.84` 与 `v0.2.35`
+
+### 1. 彻底修好 Strata 引擎回退直下「误选旧版、包还更大」的隐藏 Bug
+- **大白话**：平时我们主路径走官方 `install.sh`，新装已经会自动用到最新的 Strata `v0.2.35`（Control `0.1.85`）。但在需要直下 `strata-q4-lite` 引擎的回退路径里，官方下载清单把旧版 **`0.1.79`** 排在了新版 **`0.1.84`** 前面，旧代码拿到第一条就停，导致会**误下旧版**——不仅少了长上下文加速特性，下载包还白白多出约 200~420 MiB。现在改成按版本号严格挑最新，回退路径也能稳稳命中 **`0.1.84`**，下载更快、占用更小。
+- **技术细节**：
+  - `src/core/remote_qwen4_worker.py` 的 `_resolve_strata_q4_lite_asset_url()` 新增内部 `_ver_key()` 语义版本元组解析（按整数比较，避免 `"0.1.100" < "0.1.84"` 字符串序误判）；
+  - 解析官方 `strata-feed.json` 的 `shape_engines.packages` 时改为收集全部匹配项后取最高版本，实连官方清单验证 `cuda12` / `cuda13` 均正确命中 **`v0.2.34 / strata-q4-lite-0.1.84`**；
+  - GitHub Releases 回退扫描从 `?per_page=5` 扩展到 `?per_page=10` 并按版本择优，自动跳过不含 Linux CUDA `q4_lite` 资产的 `v0.2.35` 等版本；
+  - 离线硬编码 fallback 与相关注释从 `v0.2.32 / 0.1.81` 同步更新为 **`v0.2.34 / 0.1.84`**（二进制换算体积变化：CUDA13 **`743.5 MiB → 536.4 MiB`** / 安装后 **`1.23 GiB → 849 MiB`**；CUDA12 **`1258.6 MiB → 835.1 MiB`** / 安装后 **`2.20 GiB → 1.37 GiB`**；新增 `strata_q4s_tier` 与 `strata_spec_long_ctx` 标记）。
+
+### 2. 对齐 Strata `v0.2.33–v0.2.35` 真实可用收益与 Free T4 边界
+- **大白话**：主路径 `install.sh` 拉到最新 **Control `0.1.85`（v0.2.35）** 后，工具调用吞回复、分片模型导入报错、以及旧版 `.strata` 开 DFlash2 暗中退回 MTP 等坑都由上游自动修好了；对于免费 T4 装不下的 `NemoChonk-Nano-95B`（35.53 GiB 起）和只支持 30/40/50 系显卡的加速开关，本版本保持克制**不硬塞进主界面**，避免误选踩坑。
+- **技术细节**：
+  - 上游自动带入修复（经核验发布说明）：`#10174` / PR `#10195`（reasoning 或 `</think>` 反引号后 tool call 不再变空回复）、`#10203`（兼容缺失 `</parameter>` 闭合）、`min_p=0` 真实透传、`#10225` / `#10226`（分片与 Gemma 4 GGUF 导入校验）、`#10186`（损坏引擎校验替换）、`#10210`（防自定义 GGUF 误回退下载 32 GB 官方底模），以及 `v0.2.33` DFlash2 路径修复与校准专家顺序；
+  - 已核查仓库 `src/` 无废弃 `--vram-reserve` 传参；明确未纳入 Free T4 主界面选项：`NemoChonk-Nano-95B-A7B`（`Compact 35.53 GiB` / `Ultra 47.22 GiB`）、`STRATA_KQP_CUDA_FAST=1`（仅 `sm_86/sm_89/sm_120`，不含 T4 `sm_75`）、`STRATA_SM120_PERF`、`STRATA_RTX30_Q4_EXACT`。
+
+### 3. 回归测试与实连验证
+- `tests/test_qwen4_studio.py` 更新 `test_01_strata_asset_url_feed_releases_and_v0230_fallback`（红灯先行复现 `0.1.79` 排在 `0.1.84` / `0.1.100` 之前的真实顺序），修复后在线实连 `strata-feed.json` 探针通过，全量 **234/234** 单元测试与语法检查全部通过。
+
+---
+
 ## v0.2.10 (2026-12-20) — 接入 Muse Glimmer 1.5 30B 双选项（官方版 + 无审查版）、DFlash-2 块扩散与按模型路由 `b13518`
 
 ### 1. 新增 Meta 最强 30B 级编程 Agent 双选项（官方稳态 + 无审查 0% 拒答）

@@ -1,6 +1,6 @@
 # Colab Qwen4 Studio
 
-[![Release](https://img.shields.io/badge/release-v0.2.10-blue)](https://github.com/deancyl/colab-qwen4-studio/releases/tag/v0.2.10)
+[![Release](https://img.shields.io/badge/release-v0.2.11-blue)](https://github.com/deancyl/colab-qwen4-studio/releases/tag/v0.2.11)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB)](#)
 [![Platform](https://img.shields.io/badge/Windows-Desktop%20WebUI-0078D6)](#)
 
