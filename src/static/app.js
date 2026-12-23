@@ -825,15 +825,20 @@
         estSpeed = eagleOn ? "待实机 A/B 测速" : (isPro ? "70–115 tok/s" : "35–50 tok/s");
         capSummary = "Codex调工具 + 32K长文 + 强逻辑思考（纯文本）";
       } else if (q35 === "muse_glimmer_15") {
-        cfgTitle = "Muse Glimmer 1.5 30B 官方版（DFlash-2 · b13518）";
+        cfgTitle = "Muse Glimmer 1.5 30B 官方版（DFlash-2 · b13665）";
         estQuality = "★★★★★（DeepSWE 74.1% · 3-bit 纯文本 / 2-bit 看图）";
         estSpeed = isPro ? "预计 30–45 tok/s（L4 · n=15）" : "预计 25–48 tok/s（待实测 · n=7）";
-        capSummary = "Codex写文件 + 看图(2-bit) + DFlash-2 + b13518";
+        capSummary = "Codex写文件 + 看图(2-bit) + DFlash-2 + b13665";
       } else if (q35 === "muse_glimmer_15_uncensored") {
-        cfgTitle = "Muse Glimmer 1.5 30B 无审查（AtomicChat · 0% 拒答 · b13518）";
+        cfgTitle = "Muse Glimmer 1.5 30B 无审查（AtomicChat · 0% 拒答 · b13665）";
         estQuality = "★★★★★（0% 拒答 · Top-1 89.97%）";
         estSpeed = isPro ? "预计 30–45 tok/s（L4 · n=15）" : "预计 25–48 tok/s（待实测 · n=7）";
-        capSummary = "Codex写文件 + 看图(2-bit) + 无审查0% + DFlash-2 + b13518";
+        capSummary = "Codex写文件 + 看图(2-bit) + 无审查0% + DFlash-2 + b13665";
+      } else if (q35 === "minicpm5_15b") {
+        cfgTitle = "MiniCPM5-15B-A2.5B（32K · DSpark n=2）";
+        estQuality = "★★★★☆（15B-A2.5B MoE · 原生工具调用）";
+        estSpeed = isPro ? "预计 90–140 tok/s（L4）" : "实测代码 80.7 / 对话 71.1 tok/s（无草稿）";
+        capSummary = "Codex写文件 + 32K长文 + DSpark n=2（纯文本）";
       } else if (q35 === "inkling2_mini") {
         cfgTitle = "Inkling-2-Mini（3-bit + DSpark）";
         estQuality = "★★★★★（SWE 79.2% · 工具 82.7%）";
@@ -1010,13 +1015,13 @@
   function getSelectedQwen35Variant() {
     const checked = $('input[name="qwen35-variant"]:checked');
     const v = String(checked?.value || state.qwen35Variant || "qwen36_official").trim().toLowerCase();
-    return ["lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs", "muse_glimmer_15", "muse_glimmer_15_uncensored"].includes(v)
+    return ["minicpm5_15b", "lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs", "muse_glimmer_15", "muse_glimmer_15_uncensored"].includes(v)
       ? v
       : "qwen36_official";
   }
 
   function setSelectedQwen35Variant(variant) {
-    const v = ["lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs", "muse_glimmer_15", "muse_glimmer_15_uncensored"].includes(String(variant || "").toLowerCase())
+    const v = ["minicpm5_15b", "lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs", "muse_glimmer_15", "muse_glimmer_15_uncensored"].includes(String(variant || "").toLowerCase())
       ? String(variant).toLowerCase()
       : "qwen36_official";
     state.qwen35Variant = v;
@@ -1121,7 +1126,17 @@
     } else if (sc.id === "qwen_agent_cn") {
       targetCtx = isPro ? 32768 : 16384;
       targetKv = isPro ? "q8_0" : "k8v4";
-      if (q35Var === "lfm25_24b") {
+      if (q35Var === "minicpm5_15b") {
+        visOn = false;
+        if (visToggle) visToggle.checked = false;
+        targetRepo = "openbmb/MiniCPM5-15B-A2.5B-GGUF";
+        targetQuant = isPro ? "Q8_0" : "Q4_K_M";
+        targetCtx = isPro ? 65536 : 32768;
+        targetMtp = 2;
+        targetMtpRepo = "openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF";
+        targetMtpFile = "MiniCPM5-15B-A2.5B-DSpark.gguf";
+        targetKv = "q8_0";
+      } else if (q35Var === "lfm25_24b") {
         visOn = false;
         if (visToggle) visToggle.checked = false;
         targetRepo = "unsloth/LFM2.5-24B-A2B-GGUF";
@@ -4030,7 +4045,9 @@
         ? "gemma4_26b"
         : (state.config.default_gemma_variant || "gemma4_26b"));
     setSelectedGemmaVariant(inferredGemmaVar);
-    const inferredQ35Var = savedRepoLow.includes("muse-glimmer")
+    const inferredQ35Var = savedRepoLow.includes("minicpm5")
+      ? "minicpm5_15b"
+      : (savedRepoLow.includes("muse-glimmer")
       ? (savedRepoLow.includes("uncensored") ? "muse_glimmer_15_uncensored" : "muse_glimmer_15")
       : (savedRepoLow.includes("lfm2")
       ? "lfm25_24b"
@@ -4046,7 +4063,7 @@
                 ? "hauhaucs"
                 : (savedRepoLow.includes("native-mtp-preserved")
                   ? "heretic"
-                  : (savedRepoLow.includes("qwen3.5-35b-a3b-mtp-gguf") ? "official" : (state.config.default_qwen35_variant || "qwen36_official")))))))));
+                  : (savedRepoLow.includes("qwen3.5-35b-a3b-mtp-gguf") ? "official" : (state.config.default_qwen35_variant || "qwen36_official"))))))))));
     setSelectedQwen35Variant(inferredQ35Var);
     const inferredLongDocVar = savedRepoLow.includes("ernie-4.5")
       ? "ernie45_21b"
@@ -4069,6 +4086,7 @@
       "unsloth/ernie-4.5-21b-a3b-pt-gguf",
       "inclusionai/ling-mini-2.0-gguf",
       "unsloth/lfm2.5-24b-a2b-gguf",
+      "openbmb/minicpm5-15b-a2.5b-gguf",
       "ggml-org/gpt-oss-20b-gguf",
       "unsloth/inkling-2-mini-gguf",
       "unsloth/qwen3.6-35b-a3b-mtp-gguf",

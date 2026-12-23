@@ -708,11 +708,11 @@ class RuntimeManager:
             high_mem = False
             default_q = (preset["default_quant_free"] if preset else str(self.cfg.get("default_quant_free") or "UD-IQ2_XXS"))
             quant = str(payload.get("quant") or default_q).strip()
-            default_ctx = 32768 if coding_mode else int(self.cfg.get("default_ctx_free") or 8192)
+            default_ctx = 32768 if (coding_mode or model_family == "minicpm5") else int(self.cfg.get("default_ctx_free") or 8192)
             ctx_size = _opt_int(payload.get("ctx_size"), default_ctx)
-            def_vis = False if coding_mode else bool(self.cfg.get("default_enable_vision_free", False))
-            enable_vision = bool(payload.get("enable_vision", def_vis))
-            default_kv = "k8v4" if coding_mode else str(self.cfg.get("default_kv_cache_type") or "q8_0")
+            def_vis = False if (coding_mode or model_family == "minicpm5") else bool(self.cfg.get("default_enable_vision_free", False))
+            enable_vision = False if model_family == "minicpm5" else bool(payload.get("enable_vision", def_vis))
+            default_kv = "q8_0" if model_family == "minicpm5" else ("k8v4" if coding_mode else str(self.cfg.get("default_kv_cache_type") or "q8_0"))
             default_cache_ram = 2048
         else:
             gpu = str(payload.get("gpu") or "L4").strip().upper()
@@ -932,8 +932,8 @@ class RuntimeManager:
             "long_doc_variant": long_doc_variant,
             "enable_eagle3": enable_eagle3,
             "spec_type": spec_type,
-            "batch_size": max(128, min(_opt_int(payload.get("batch_size"), 512 if (mode == "free" and model_family in {"qwen3.6", "inkling2", "muse_glimmer"}) else 2048), 4096)),
-            "ubatch": max(128, min(_opt_int(payload.get("ubatch"), 256 if (mode == "free" and model_family in {"qwen3.6", "inkling2", "muse_glimmer"}) else 1024), 4096)),
+            "batch_size": max(128, min(_opt_int(payload.get("batch_size"), 1024 if (mode == "free" and model_family == "minicpm5") else (512 if (mode == "free" and model_family in {"qwen3.6", "inkling2", "muse_glimmer"}) else 2048)), 4096)),
+            "ubatch": max(128, min(_opt_int(payload.get("ubatch"), 512 if (mode == "free" and model_family == "minicpm5") else (256 if (mode == "free" and model_family in {"qwen3.6", "inkling2", "muse_glimmer"}) else 1024)), 4096)),
             "ctx_size": ctx_size,
             "enable_vision": enable_vision,
             "enable_tunnel": bool(payload.get("enable_tunnel", self.cfg.get("default_enable_tunnel", False))),
@@ -948,6 +948,15 @@ class RuntimeManager:
             "sampling_profile": sampling_profile,
             "cache_ram_mb": cache_ram_mb,
             "cache_reuse": cache_reuse,
+            "slot_save_path": (
+                ""
+                if engine == "strata"
+                else (
+                    str(payload.get("slot_save_path")).strip()
+                    if payload.get("slot_save_path") is not None
+                    else str(self.cfg.get("default_slot_save_path") if self.cfg.get("default_slot_save_path") is not None else "/tmp/llama-kv-slots").strip()
+                )
+            ),
             "moe_cache_enabled": moe_cache_enabled,
             "moe_cache_mib": moe_cache_mib,
             "moe_cache_cpu_share": moe_cache_cpu_share,
@@ -1153,6 +1162,8 @@ class RuntimeManager:
                 "cache_ram_mb": plan["cache_ram_mb"],
                 "cache_reuse": plan["cache_reuse"],
                 "cache_reuse_active": 0 if (plan["enable_vision"] or plan["engine"] == "strata") else plan["cache_reuse"],
+                "slot_save_path": str(plan.get("slot_save_path") or ""),
+                "slot_save_enabled": bool(plan.get("slot_save_path")),
                 "moe_cache_enabled": plan["moe_cache_enabled"],
                 "moe_cache_mib": plan["moe_cache_mib"],
                 "moe_cache_cpu_share": plan["moe_cache_cpu_share"],
@@ -1781,6 +1792,7 @@ class RuntimeManager:
             "sampling_profile": plan["sampling_profile"],
             "cache_ram_mb": plan["cache_ram_mb"],
             "cache_reuse": plan["cache_reuse"],
+            "slot_save_path": str(plan.get("slot_save_path") or ""),
             "moe_cache_enabled": plan["moe_cache_enabled"],
             "moe_cache_mib": plan["moe_cache_mib"],
             "moe_cache_cpu_share": plan["moe_cache_cpu_share"],

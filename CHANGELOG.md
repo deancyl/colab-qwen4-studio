@@ -4,6 +4,39 @@
 
 ---
 
+## v0.2.12 (2026-12-24) — 接入 `MiniCPM5-15B-A2.5B`（Free T4 实测代码 `80.7` / 对话 `71.1 tok/s`）、`--slot-save-path` 磁盘 KV 快照（净提速 `57.1×`）、修复 Strata 统一 `strata` 可执行文件定位与 `Muse Glimmer 1.5` 升至 `b13665`
+
+### 1. 新增 `MiniCPM5-15B-A2.5B`（32K 极速工具调用主力 · 实测敲定 `DSpark n=2`）
+- **大白话**：在「终端编码与 Agent 工具（Codex / OpenCode）」卡片里新增了 OpenBMB 开源的 **`MiniCPM5-15B-A2.5B`**（纯文本、原生支持 `tool_calls` 与思考开关）。在免费 T4 上开满 `32K q8_0` 上下文还富余 `4~5.7 GiB` 显存——**不开草稿器对话 `71.12 tok/s`、代码 `72.08 tok/s`；开启官方 `DSpark n=2` 后代码飙到 `80.73 tok/s`（接受率 `89.6%`）**，比之前的 `LFM2.5-24B-A2B`（`66–70 tok/s`）还快。同时实测抓出了官方 README 没说清的大坑：如果盲目开到最大 `n=7`，对话速度会暴跌到 `27.82 tok/s`（慢 2.6 倍！），所以我们已经把默认值稳稳锁死在实测最优的 **`n=2`**，并强制开启 `--min-p 0.0` 防止复读。
+- **技术细节**：
+  - `src/core/model_catalog.py` 新增 `minicpm5` 家族识别、`openbmb-minicpm5-15b-a25b`（`Q4_K_M 8.490 GiB` / `Q8_0 14.875 GiB`）、`minicpm5-15b-dspark`（`0.803 GiB`）与 Codex 目录项；
+  - 修复 `is_compatible_external_mtp()` 原先将所有 `dspark` 锁死给 `inkling2` 的限制，实现 `minicpm5` 与 `inkling2` 跨族 DSpark 严格隔离；
+  - `src/core/remote_qwen4_worker.py` 为 `minicpm5` 注入 `--min-p 0.0 --repeat-penalty 1.05 --top-p 0.95`（`coding`: `temp=0.6`, `chat`: `temp=1.0`）；`src/core/runtime_manager.py` 强制纯文本（`enable_vision=False`）并配 `32K q8_0`、`batch=1024/ubatch=512`；
+  - **Free T4 实机实测基线**（`15360 MiB` VRAM，`llama.cpp b13171`，`Q4_K_M` + `32K q8_0`）：
+    - 无 DSpark：`9329 MiB`，对话 **`71.12 tok/s`**、代码 **`72.08 tok/s`**、Prefill `526.76 tok/s`；
+    - `DSpark n=2`（默认）：`10899 MiB`，对话 `54.20 tok/s`（接受率 `39.4%`）、代码 **`80.73 tok/s`**（接受率 **`89.6%`**）、Prefill **`627.19 tok/s`**；
+    - `DSpark n=4`：对话 `44.35 tok/s` / 代码 `60.65 tok/s`；`DSpark n=7`：对话 `27.82 tok/s` / 代码 `57.55 tok/s`（负优化）；
+    - `--jinja` 原生工具调用返回 `finish_reason="tool_calls"` 与合法 JSON 参数，`enable_thinking: true/false` 开关正常。
+
+### 2. 新增 `--slot-save-path` 磁盘 KV 快照（长上下文恢复净提速 `57.11×`）
+- **大白话**：借鉴端侧引擎思路，现在启动 `llama-server` 会默认挂载一个 `2 GiB` 自动清理的 KV 快照目录（`/tmp/llama-kv-slots`）。在免费 T4 实测 **`9368` tokens 长上下文**时，首次冷算要 `7.2` 秒，存盘只需 `0.13` 秒且文件仅 **`137 MB`**，清空后重新读盘恢复 + 命中首字合计只要 `0.126` 秒，**净提速 `57.11×`**（纯首字提速 `126.66×`）。
+- **技术细节**：
+  - `src/core/remote_qwen4_worker.py` 新增 `_sanitize_slot_filename()`（正则白名单防路径穿越）与 `_prune_slot_save_dir()`（默认 `2 GiB` LRU 淘汰），并在 `_assemble_llama_cmd()` 中按 `help_text` 探针守卫挂载 `--slot-save-path`；
+  - `src/core/runtime_manager.py` 默认透传 `slot_save_path="/tmp/llama-kv-slots"`（Strata 模式自动清空，亦支持请求参数 `""` 显式禁用）及 `slot_save_enabled` 遥测字段。
+
+### 3. Strata `v0.2.37`–`v0.2.40` 审计修复 + `Muse Glimmer 1.5` 升至 `b13665`
+- **大白话**：检查最新 Strata `v0.2.37`–`v0.2.40` 压缩包时抓到一个隐藏大雷——新版里已经没有叫 `strata-q4-lite` 的旧程序名了，统一都改叫 `strata`，以前走自定义 `.strata` 直下路径会找不到引擎启动。现在已经修复兼容新旧两种名字，并把离线回退更新到 **`v0.2.37 / 0.1.89`**。同时顺手修好了远端脚本遗漏 `draft-dflash2` 白名单的问题，并把 `Muse Glimmer 1.5` 的专用推理引擎升级到 **`llama.cpp b13665`**（老模型继续稳守 `b13171` 不变）；`Dory 2.0-4B` 因上游 `llama.cpp` 尚未合入 PR（`#32766` 仍为草稿）且仅支持英文，本版暂缓接入。
+- **技术细节**：
+  - 修复 `_find_strata_q4_lite_exe()` 优先匹配统一二进制名 `strata`（兼容旧名 `strata-q4-lite`）；实检 `strata-q4-lite 0.1.89` 与 `strata-engine 0.1.91` cuda13 包均确认 `entrypoint="strata"`；
+  - `_resolve_strata_q4_lite_asset_url()` 离线硬编码 fallback 升级至 `v0.2.37 / 0.1.89`（保留 `A100/H100/H200/V100 -> cuda12` 分流守卫，因 `0.1.89 cuda13` 仍缺 `sm_80/sm_90`）；
+  - `remote_qwen4_worker.py` `cfg_spec_type` 白名单补齐 `"draft-dflash2"`；
+  - `MUSE_GLIMMER_LLAMA_TAG` 由 `"b13518"` 升级至 **`"b13665"`**（合入 `#35283` token-aware parser、`#35371` 移除冗余 DFlash2 拷贝、`#35195` BF16 累加），并已在 Free T4 实测 `--help` 确认所需全部 flag 可用；`DEFAULT_LLAMA_TAG` 维持 `"b13171"`。
+
+### 4. 回归测试
+- `tests/test_qwen4_studio.py` 新增 `MiniCPM5AndSlotSaveTests` 并更新 Strata `v0.2.37 / 0.1.89` 与 Muse Glimmer `b13665` 用例，全量 **237/237** 单元测试、`py_compile` 与 `node --check` 全部通过。
+
+---
+
 ## v0.2.11 (2026-12-20) — 修复 Strata 回退路径误拉旧版 `0.1.79` Bug，对齐 `v0.2.34 / 0.1.84` 与 `v0.2.35`
 
 ### 1. 彻底修好 Strata 引擎回退直下「误选旧版、包还更大」的隐藏 Bug

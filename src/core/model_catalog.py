@@ -51,7 +51,10 @@ DEFAULT_ERNIE45_21B_REPO = "unsloth/ERNIE-4.5-21B-A3B-PT-GGUF"
 DEFAULT_LING_MINI_20_REPO = "inclusionAI/Ling-mini-2.0-GGUF"
 DEFAULT_GEMMA4_E4B_QAT_REPO = "unsloth/gemma-4-E4B-it-qat-GGUF"
 DEFAULT_QWEN35_9B_REPO = "unsloth/Qwen3.5-9B-GGUF"
-MUSE_GLIMMER_LLAMA_TAG = "b13518"
+DEFAULT_MINICPM5_15B_REPO = "openbmb/MiniCPM5-15B-A2.5B-GGUF"
+DEFAULT_MINICPM5_15B_DSPARK_REPO = "openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF"
+DEFAULT_MINICPM5_15B_DSPARK_FILE = "MiniCPM5-15B-A2.5B-DSpark.gguf"
+MUSE_GLIMMER_LLAMA_TAG = "b13665"
 DEFAULT_MUSE_GLIMMER_PRO_REPO = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
 DEFAULT_MUSE_GLIMMER_FREE_REPO = "bartowski/Muse-Glimmer-1.5-30B-GGUF"
 DEFAULT_MUSE_GLIMMER_UNCENSORED_REPO = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"
@@ -115,6 +118,8 @@ def detect_model_family(repo_id: str) -> str:
         return "ling_mini"
     if "muse-glimmer" in low or "muse_glimmer" in low:
         return "muse_glimmer"
+    if "minicpm5" in low or "minicpm-5" in low or "minicpm_5" in low:
+        return "minicpm5"
     return "generic"
 
 
@@ -140,8 +145,12 @@ def is_compatible_external_mtp(model_repo: str, model_family: str, mtp_file: str
         return fam == "qwen4"
     if "qwen3.5" in mf or "qwen-3.5" in mf:
         return fam == "qwen3.5"
-    if "dspark" in mf or "inkling" in mf:
+    if "minicpm5" in mf or "minicpm-5" in mf:
+        return fam == "minicpm5"
+    if "inkling" in mf:
         return fam == "inkling2"
+    if "dspark" in mf:
+        return fam in {"inkling2", "minicpm5"}
     if "muse-glimmer" in mf or "muse_glimmer" in mf:
         return fam == "muse_glimmer"
     return True
@@ -231,6 +240,12 @@ EXTERNAL_MTP_PRESETS: List[Dict[str, str]] = [
         "repo": DEFAULT_MUSE_GLIMMER_PRO_REPO,
         "file": DEFAULT_MUSE_GLIMMER_DFLASH_PRO_FILE,
         "label": "Muse Glimmer 1.5 官方 DFlash-2 Q4_K_M（1.755 GiB · Pro L4 推荐）",
+    },
+    {
+        "id": "minicpm5-15b-dspark",
+        "repo": DEFAULT_MINICPM5_15B_DSPARK_REPO,
+        "file": DEFAULT_MINICPM5_15B_DSPARK_FILE,
+        "label": "MiniCPM5-15B-A2.5B 官方 DSpark（0.803 GiB · draft-dspark 投机草稿）",
     },
 ]
 
@@ -831,7 +846,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         ],
         "mmproj_repo": DEFAULT_MUSE_GLIMMER_PRO_REPO,
         "mmproj_file": DEFAULT_MUSE_GLIMMER_MMPROJ_Q4_FILE,
-        "notes": "Meta 29.6B 稠密编程 Agent（DeepSWE v1.1 74.1% / Terminal-Bench 4.1 ~34.9%），3:1 局部滑动窗口 2048（关闭 --swa-full），自动路由 llama.cpp b13518 + draft-dflash2。",
+        "notes": "Meta 29.6B 稠密编程 Agent（DeepSWE v1.1 74.1% / Terminal-Bench 4.1 ~34.9%），3:1 局部滑动窗口 2048（关闭 --swa-full），自动路由 llama.cpp b13665 + draft-dflash2。",
     },
     {
         "id": "bartowski-muse-glimmer-15-30b",
@@ -888,6 +903,30 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "mmproj_repo": DEFAULT_MUSE_GLIMMER_PRO_REPO,
         "mmproj_file": DEFAULT_MUSE_GLIMMER_MMPROJ_Q4_FILE,
         "notes": "AtomicChat 2026-12-19 更新版 rank-1 残差消融：英文 low/xhigh 与俄文 low 0% 拒答，MMLU 持平原版；视觉投影器未改动，跨仓复用 unsloth 1.5 Q4_K_M mmproj (1.550 GiB)。",
+    },
+    {
+        "id": "openbmb-minicpm5-15b-a25b",
+        "label": "⚡ MiniCPM5-15B-A2.5B（Free T4 实测代码 80.7 / 对话 71.1 tok/s · 32K 工具调用）",
+        "repo_id": DEFAULT_MINICPM5_15B_REPO,
+        "source_base_repo": "openbmb/MiniCPM5-15B-A2.5B",
+        "model_alias": "minicpm5-15b-a2.5b",
+        "family": "minicpm5",
+        "is_qwen4": False,
+        "builtin_mtp": False,
+        "default_spec_type": "draft-dspark",
+        "default_quant_free": "Q4_K_M",
+        "default_quant_pro": "Q8_0",
+        "default_mtp_draft_max": 2,
+        "default_mtp_repo": DEFAULT_MINICPM5_15B_DSPARK_REPO,
+        "default_mtp_file_free": DEFAULT_MINICPM5_15B_DSPARK_FILE,
+        "default_mtp_file_pro": DEFAULT_MINICPM5_15B_DSPARK_FILE,
+        "quants": [
+            {"id": "Q4_K_M", "label": "Q4_K_M (8.49 GiB · Free T4 32K 实测代码 80.7 tok/s / DSpark n=2)", "patterns": ["*Q4_K_M*.gguf"]},
+            {"id": "Q8_0", "label": "Q8_0 (14.88 GiB · Pro L4 / A100 近无损)", "patterns": ["*Q8_0*.gguf"]},
+        ],
+        "mmproj_repo": "",
+        "mmproj_file": "",
+        "notes": "OpenBMB 15B-A2.5B 稀疏 MoE 端侧 Agent（Apache 2.0，纯文本，原生 tool_calls + enable_thinking）；Free T4 32K q8_0 实测：无 DSpark 对话 71.1 / 代码 72.1 tok/s（9329 MiB），DSpark n=2 代码 80.7 tok/s（89.6% 接受率，10899 MiB，n=4/7 为负优化）。",
     },
 ]
 
@@ -1110,7 +1149,7 @@ def resolve_scenario_deploy_config(
     if sid == "qwen_agent_cn":
         vis = False if enable_vision is None else bool(enable_vision)
         var35 = str(qwen35_variant or "").strip().lower()
-        if var35 not in {"lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs", "muse_glimmer_15", "muse_glimmer_15_uncensored"}:
+        if var35 not in {"minicpm5_15b", "lfm25_24b", "qwen35_9b", "gpt_oss_20b", "inkling2_mini", "qwen36_official", "qwen36_abliterated", "official", "heretic", "hauhaucs", "muse_glimmer_15", "muse_glimmer_15_uncensored"}:
             var35 = "heretic" if uncensored is True else DEFAULT_QWEN35_VARIANT
 
         if var35 in {"muse_glimmer_15", "muse_glimmer_15_uncensored"}:
@@ -1153,6 +1192,38 @@ def resolve_scenario_deploy_config(
                 "lora_repo": "",
                 "lora_file": "",
                 "llama_tag": MUSE_GLIMMER_LLAMA_TAG,
+                "enable_tunnel": False,
+            }
+
+        if var35 == "minicpm5_15b":
+            return {
+                "scenario_id": "qwen_agent_cn",
+                "qwen35_variant": "minicpm5_15b",
+                "enable_eagle3": False,
+                "model_repo": DEFAULT_MINICPM5_15B_REPO,
+                "model_alias": "minicpm5-15b-a2.5b",
+                "quant": "Q8_0" if is_pro else "Q4_K_M",
+                "ctx_size": 65536 if is_pro else 32768,
+                "batch_size": 2048 if is_pro else 1024,
+                "ubatch": 1024 if is_pro else 512,
+                "enable_vision": False,
+                "mmproj_repo": "",
+                "mmproj_file": "",
+                "builtin_mtp": False,
+                "spec_type": "draft-dspark",
+                "mtp_draft_max": 2,
+                "mtp_model_repo": DEFAULT_MINICPM5_15B_DSPARK_REPO,
+                "mtp_model_file": DEFAULT_MINICPM5_15B_DSPARK_FILE,
+                "kv_cache_type": "q8_0",
+                "sampling_profile": "coding",
+                "cache_reuse": 256,
+                "slot_save_path": "/tmp/llama-kv-slots",
+                "moe_cache_enabled": False,
+                "moe_cache_mib": 0,
+                "moe_cache_cpu_share": 0.0,
+                "n_parallel": 1,
+                "lora_repo": "",
+                "lora_file": "",
                 "enable_tunnel": False,
             }
 
@@ -1835,8 +1906,9 @@ def build_codex_model_catalog() -> Dict[str, Any]:
         ("qwen3.5-9b", "Qwen3.5-9B (4-bit 看图 + Codex · 32K)", "Qwen", 978, 32768, ["text", "image"], "Qwen3.5-9B 原生多模态 4-bit 高精度（Free T4 32K + 零显存 ngram-mod 加速）"),
         ("gpt-oss-20b", "GPT-OSS-20B MXFP4 (Colab 32K Logic)", "OpenAI", 978, 32768, ["text"], "GPT-OSS-20B 原生 4-bit MoE（Free T4 32K 全显存逻辑推理，可选 EAGLE-3）"),
         ("inkling-2-mini", "Inkling-2-Mini + DSpark (Agent 新王)", "Thinking Machines", 977, 16384, ["text", "image"], "Inkling-2-Mini 26.4B-A3.4B Looped MoE（SWE-bench 79.2% / MCP-Atlas 82.7%，Free T4 3-bit + DSpark 投机草稿）"),
-        ("muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B (DFlash-2 · 实验)", "Meta", 977, 32768, ["text", "image"], "Meta Muse Glimmer 1.5 30B 稠密编程 Agent（DeepSWE 74.1% · 3:1 滑动窗口 · b13518 + draft-dflash2）"),
-        ("muse-glimmer-1.5-30b-uncensored", "Muse Glimmer 1.5 30B 无审查 (AtomicChat · 实验)", "Meta / AtomicChat", 976, 32768, ["text", "image"], "AtomicChat 消融版（0% 拒答 · MMLU 持平 · b13518 + draft-dflash2）"),
+        ("muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B (DFlash-2 · 实验)", "Meta", 977, 32768, ["text", "image"], "Meta Muse Glimmer 1.5 30B 稠密编程 Agent（DeepSWE 74.1% · 3:1 滑动窗口 · b13665 + draft-dflash2）"),
+        ("muse-glimmer-1.5-30b-uncensored", "Muse Glimmer 1.5 30B 无审查 (AtomicChat · 实验)", "Meta / AtomicChat", 976, 32768, ["text", "image"], "AtomicChat 消融版（0% 拒答 · MMLU 持平 · b13665 + draft-dflash2）"),
+        ("minicpm5-15b-a2.5b", "MiniCPM5-15B-A2.5B (实测代码 80.7 / 对话 71.1 tok/s)", "OpenBMB", 977, 32768, ["text"], "OpenBMB 15B-A2.5B 稀疏 MoE 端侧 Agent（Free T4 实测代码 80.7 tok/s · DSpark n=2 · 无 DSpark 对话 71.1 tok/s）"),
         ("lfm2.5-24b-a2b", "LFM2.5-24B-A2B (32K 极速代理)", "Liquid AI", 976, 32768, ["text"], "LFM2.5-24B-A2B（2.45B 极小激活 MoE，Free T4 32K 全显存高频工具调用）"),
         ("ernie-4.5-21b-a3b", "ERNIE-4.5-21B-A3B (65–90 tok/s 中文写作)", "Baidu", 975, 16384, ["text"], "ERNIE-4.5-21B-A3B 原生 4-bit MoE（Free T4 全显存 + N-gram 自投机，预计 65–90 tok/s 中文写作主力）"),
         ("ling-mini-2.0", "Ling-mini-2.0 (实测 125–135 tok/s 极速破百)", "inclusionAI", 974, 16384, ["text"], "Ling-mini-2.0（16B-A1.4B 超低激活，Free T4 6-bit 准无损实测 125–135 tok/s 极速档）"),

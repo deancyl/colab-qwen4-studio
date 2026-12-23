@@ -130,6 +130,45 @@ def _should_enable_speculative(
     )
 
 
+_SLOT_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}\.bin$")
+
+
+def _sanitize_slot_filename(filename):
+    fn = str(filename or "").strip()
+    if (not fn) or ("/" in fn) or ("\\" in fn) or (".." in fn) or (not _SLOT_FILENAME_RE.fullmatch(fn)):
+        raise ValueError(f"非法的 KV 快照文件名: {fn}")
+    return fn
+
+
+def _prune_slot_save_dir(slot_dir, max_bytes=2 * 1024 * 1024 * 1024):
+    if not slot_dir or not os.path.isdir(slot_dir):
+        return 0
+    entries = []
+    total = 0
+    for fn in os.listdir(slot_dir):
+        fp = os.path.join(slot_dir, fn)
+        if not os.path.isfile(fp) or not fn.endswith(".bin"):
+            continue
+        try:
+            st = os.stat(fp)
+            entries.append((st.st_mtime, st.st_size, fp))
+            total += st.st_size
+        except OSError:
+            continue
+    entries.sort(key=lambda x: x[0])
+    removed = 0
+    for _, sz, fp in entries:
+        if total <= int(max_bytes):
+            break
+        try:
+            os.remove(fp)
+            total -= sz
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def _assemble_llama_cmd(
     *,
     server_dir,
@@ -161,6 +200,7 @@ def _assemble_llama_cmd(
     ple_file="",
     batch_size=2048,
     spec_type="draft-mtp",
+    slot_save_path="",
 ):
     fam = str(model_family or ("qwen4" if is_qwen4 else "generic")).strip().lower()
     is_q4 = bool(is_qwen4 or fam == "qwen4")
@@ -224,6 +264,13 @@ def _assemble_llama_cmd(
             "--top-p", "0.95",
             "--top-k", "64",
         ])
+    elif fam == "minicpm5":
+        c.extend([
+            "--temp", "0.6" if sampling_profile == "coding" else "1.0",
+            "--top-p", "0.95",
+            "--min-p", "0.0",
+            "--repeat-penalty", "1.05",
+        ])
     elif not is_qwen_fam:
         if sampling_profile == "coding":
             c.extend([
@@ -264,6 +311,8 @@ def _assemble_llama_cmd(
         c.append("--swa-full")
     if int(cache_reuse or 0) > 0 and (not has_vision_active) and ((not help_text) or ("--cache-reuse" in help_text)):
         c.extend(["--cache-reuse", str(int(cache_reuse))])
+    if slot_save_path and ((not help_text) or ("--slot-save-path" in help_text)):
+        c.extend(["--slot-save-path", str(slot_save_path)])
     is_ngram = _is_ngram_spec(eff_spec_type)
     mtp_capable = bool(is_q4 or builtin_mtp or external_mtp_path or is_ngram)
     # Guard: CPU-offloaded MoE experts (-cmoe --moe-cache-mib) + speculative drafting thrashes PCIe/RAM bus
@@ -358,6 +407,8 @@ def write_status(stage, message, **extra):
         "sampling_profile": str(CFG.get("sampling_profile") or "chat"),
         "cache_ram_mb": int(CFG.get("cache_ram_mb") or 2048),
         "cache_reuse": int(CFG.get("cache_reuse") if CFG.get("cache_reuse") is not None else 256),
+        "slot_save_path": str(CFG.get("slot_save_path") or ""),
+        "slot_save_enabled": bool(CFG.get("slot_save_path")),
         "moe_cache_enabled": bool(CFG.get("moe_cache_enabled", False)),
         "moe_cache_mib": int(CFG.get("moe_cache_mib") or 0),
         "moe_cache_cpu_share": float(CFG.get("moe_cache_cpu_share") or 0.0),
@@ -709,21 +760,25 @@ def _resolve_strata_native_spec(vram_total_mb, quant, model_repo="", qwen4_varia
 
 
 def _find_strata_q4_lite_exe(strata_home):
-    """Locate installed strata-q4-lite binary under strata_home."""
+    """Locate unified `strata` binary (0.1.89/0.1.91+) or legacy `strata-q4-lite` under strata_home."""
+    legacy = ""
     for root_d, _, fnames in os.walk(strata_home):
         for fn in fnames:
-            if fn == "strata-q4-lite":
-                cand = os.path.join(root_d, fn)
-                if os.path.isfile(cand):
-                    return cand
-    return ""
+            cand = os.path.join(root_d, fn)
+            if not os.path.isfile(cand):
+                continue
+            if fn == "strata":
+                return cand
+            if fn == "strata-q4-lite" and not legacy:
+                legacy = cand
+    return legacy
 
 
 def _resolve_strata_q4_lite_asset_url(cuda_mode="cuda13"):
-    """Resolve latest Linux x86_64 CUDA strata-q4-lite tarball URL via strata-feed.json -> recent releases -> v0.2.34 fallback."""
+    """Resolve latest Linux x86_64 CUDA strata-q4-lite tarball URL via strata-feed.json -> recent releases -> v0.2.37 fallback."""
     cm = "cuda12" if str(cuda_mode or "").strip().lower() == "cuda12" else "cuda13"
     suffix = f"-linux-x86_64-cuda-{cm}.tar.gz"
-    fallback = f"https://github.com/Niko1221/Strata/releases/download/v0.2.34/strata-q4-lite-0.1.84{suffix}"
+    fallback = f"https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89{suffix}"
     headers = {"User-Agent": "colab-qwen4-studio"}
 
     def _ver_key(ver_text, fallback_text=""):
@@ -2686,8 +2741,15 @@ def main():
         cfg_batch_size = max(128, min(int(CFG.get("batch_size") or 2048), 4096))
         cfg_ubatch = max(128, min(int(CFG.get("ubatch") or 1024), cfg_batch_size))
         cfg_spec_type = str(CFG.get("spec_type") or "draft-mtp").strip().lower()
-        if cfg_spec_type not in {"draft-mtp", "draft-eagle3", "draft-dspark", "draft-dflash", "ngram-simple", "ngram-mod"}:
+        if cfg_spec_type not in {"draft-mtp", "draft-eagle3", "draft-dspark", "draft-dflash", "draft-dflash2", "ngram-simple", "ngram-mod"}:
             cfg_spec_type = "draft-mtp"
+        cfg_slot_save_path = str(CFG.get("slot_save_path") if CFG.get("slot_save_path") is not None else "/tmp/llama-kv-slots").strip()
+        if cfg_slot_save_path:
+            try:
+                os.makedirs(cfg_slot_save_path, exist_ok=True)
+                _prune_slot_save_dir(cfg_slot_save_path, max_bytes=2 * 1024 * 1024 * 1024)
+            except OSError:
+                cfg_slot_save_path = ""
 
         def _build_llama_cmd(use_mtp: bool, ubatch: int = 1024, eff_ctx: int = 0, use_ext_mtp: bool = True, eff_moe_mib: int = 0, eff_np: int = 1, batch_size: int = 0):
             use_ctx = int(eff_ctx or ctx_size)
@@ -2721,6 +2783,7 @@ def main():
                 lora_path=lora_path,
                 lora_scale=lora_scale,
                 ple_file=ple_file,
+                slot_save_path=cfg_slot_save_path,
             )
 
         def _read_llama_log_tail(max_chars: int = 8000):

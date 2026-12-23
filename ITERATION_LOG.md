@@ -1,5 +1,18 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.12 (2026-12-24) — 接入 `MiniCPM5-15B-A2.5B`、`--slot-save-path` 磁盘 KV 快照、Strata `strata` 统一二进制修复与 `Muse Glimmer b13665`
+- **MiniCPM5-15B-A2.5B 全闭环实测与接入**（`model_catalog.py` / `runtime_manager.py` / `remote_qwen4_worker.py` / `index.html` / `app.js`）：
+  - 新增 `minicpm5` 家族识别、`openbmb-minicpm5-15b-a25b`、`minicpm5-15b-dspark` 与 `qwen_agent_cn` 卡片，修复 `is_compatible_external_mtp()` 对 `minicpm5` 与 `inkling2` 的 DSpark 跨族隔离；
+  - 注入强制 `--min-p 0.0 --repeat-penalty 1.05 --top-p 0.95`（`coding`: `temp=0.6`, `chat`: `temp=1.0`），Free 模式强制纯文本、`32K q8_0`、`1024/512`；
+  - Free T4 实测（`Q4_K_M 8.490 GiB` + `32K q8_0`，`b13171`）：无 DSpark 对话 `71.12` / 代码 `72.08 tok/s`（`9329 MiB`）；**`DSpark n=2`（已设默认）代码 `80.73 tok/s`（`89.6%` 接受率，`10899 MiB`）**、对话 `54.20 tok/s`；`n=4/7` 均负优化（`n=7` 对话 `27.82 tok/s`）；`--jinja` 原生 `tool_calls` 与 `enable_thinking` 均实测可用。
+- **`--slot-save-path` 磁盘 KV 快照**：
+  - 新增 `_sanitize_slot_filename()`（正则防穿越）与 `_prune_slot_save_dir()`（2 GiB LRU 上限），默认 `/tmp/llama-kv-slots`（Strata 清空、可传 `""` 关闭）并按 `help_text` 守卫挂载；
+  - Free T4 实测 `9368` tok 冷算 TTFT `7206.8 ms` → 保存 `127.4 ms`（`136.97 MB`）→ 恢复 `69.3 ms` + 命中 TTFT `56.9 ms`（净提速 **`57.11×`** / 纯 TTFT **`126.66×`**）。
+- **Strata `v0.2.37–v0.2.40` 审计修复 & `b13665`**：
+  - 实检 `strata-q4-lite 0.1.89` 与 `strata-engine 0.1.91` cuda13 包均确认 `entrypoint="strata"`（不再有 `strata-q4-lite`），修复 `_find_strata_q4_lite_exe()` 优先查找 `strata` 并保留旧名回退；离线 fallback 升至 `v0.2.37 / 0.1.89`（保留 `A100/H100/H200/V100 -> cuda12` 守卫）；
+  - 修复 `remote_qwen4_worker.py` `cfg_spec_type` 白名单遗漏 `"draft-dflash2"`；`MUSE_GLIMMER_LLAMA_TAG` 升至 **`b13665`**（T4 实测确认全部所需 flag 存在）；`Dory 2.0-4B` 因上游 `llama.cpp` PR `#32766`/`#32765` 未合入且仅支持英文暂缓接入。
+- **验证**：新增 `MiniCPM5AndSlotSaveTests`，全量 **237/237** 单元测试、`py_compile` 与 `node --check` 全部通过；临时 Free T4 已释放。
+
 ## v0.2.11 (2026-12-20) — 修复 Strata 回退选版误拉旧版 `0.1.79` Bug，对齐 `v0.2.34 / 0.1.84` 与 `v0.2.35`
 - **根因定位**：在线核验 `Niko1221/Strata` `strata-feed.json` 时发现 `shape_engines.packages` 中旧版 `q4_lite 0.1.79`（v0.2.30）排在 `0.1.84`（v0.2.34）之前，原 `_resolve_strata_q4_lite_asset_url()` 命中首项即返回，导致回退直下路径误拉体积更大的旧版（CUDA13 `743.5 MiB → 536.4 MiB`、安装后 `1.23 GiB → 849 MiB`）。
 - **最小修复**（`src/core/remote_qwen4_worker.py`）：

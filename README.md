@@ -1,6 +1,6 @@
 # Colab Qwen4 Studio
 
-[![Release](https://img.shields.io/badge/release-v0.2.11-blue)](https://github.com/deancyl/colab-qwen4-studio/releases/tag/v0.2.11)
+[![Release](https://img.shields.io/badge/release-v0.2.12-blue)](https://github.com/deancyl/colab-qwen4-studio/releases/tag/v0.2.12)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB)](#)
 [![Platform](https://img.shields.io/badge/Windows-Desktop%20WebUI-0078D6)](#)
 
@@ -9,7 +9,8 @@
 > 实机实测（Google Colab Free T4 `15360 MiB = 15.00 GiB`）：
 > - **Qwen4-35B-A3B Unbound**（`IQ2_M` + 非对称 `k8v4` KV + 内置 `MTP n=3`）：显存 **`13887 / 15360 MiB`**，内存 **`3.0 / 12.7 GB`**，对话 **`36.7–38.4 tok/s`**、代码 **`47.8–49.6 tok/s`**（MTP 接受率 **`62.4%`**）；
 > - **LFM2.5-24B-A2B**（`UD-Q3_K_XL` + `32K` 上下文）：显存 **`11141 / 15360 MiB`**，对话 **`66.0–67.5 tok/s`**、代码 **`68.3–70.3 tok/s`**；
-> - **Ling-mini-2.0**（`Q6_K` 极速纯文本）：对话 **`125–129 tok/s`**、代码 **`128–135 tok/s`**。
+> - **Ling-mini-2.0**（`Q6_K` 极速纯文本）：对话 **`125–129 tok/s`**、代码 **`128–135 tok/s`**；
+> - **MiniCPM5-15B-A2.5B**（`Q4_K_M` + `32K q8_0`）：无 DSpark 显存 **`9329 / 15360 MiB`**，对话 **`71.1 tok/s`**、代码 **`72.1 tok/s`**；开启 **`DSpark n=2`** 显存 **`10899 / 15360 MiB`**，代码 **`80.7 tok/s`**（接受率 **`89.6%`**，原生支持 `tool_calls`）。
 
 ---
 
@@ -24,7 +25,7 @@
 ### 2. Free T4 四大场景化傻瓜预设、能力徽章与任意 HuggingFace 探测
 - **按真实用途与硬件边界分类的 4 张场景卡片**（每项均标明能力徽章与实测/物理带宽核算速率）：
   - **🥇 全能默认与看图（Gemma 4）**：`Gemma 4 26B-A4B`（全能看图/编码）与 `Gemma 4 12B QAT`（`32K` 长文读图最稳）两档一键切换。
-  - **🛠️ 终端编码与 Agent 工具（Codex / OpenCode）**：全员经 GGUF `chat_template` 与多轮工具调用核验，聚合 `LFM2.5-24B-A2B`（`32K` 实测 `66–70 tok/s`）、`Qwen3.6-35B-A3B`（官方 / 无审查）、`Qwen3.5-35B-A3B`、`Inkling-2-Mini`（`3-bit + DSpark`）、`GPT-OSS-20B`（原生 `MXFP4` 逻辑推理），以及新增 **`Muse Glimmer 1.5 30B` 双选项实验档**（官方稳态版 + `AtomicChat` 0% 拒答无审查版，自动路由 `llama.cpp b13518` + `draft-dflash2`）。
+  - **🛠️ 终端编码与 Agent 工具（Codex / OpenCode）**：全员经 GGUF `chat_template` 与多轮工具调用核验，聚合 **`MiniCPM5-15B-A2.5B`**（`32K` 纯文本，实测代码 **`80.7`** / 对话 **`71.1 tok/s`**，`DSpark n=2`）、`LFM2.5-24B-A2B`（`32K` 实测 `66–70 tok/s`）、`Qwen3.6-35B-A3B`（官方 / 无审查）、`Qwen3.5-35B-A3B`、`Inkling-2-Mini`（`3-bit + DSpark`）、`GPT-OSS-20B`（原生 `MXFP4` 逻辑推理），以及 **`Muse Glimmer 1.5 30B` 双选项实验档**（官方稳态版 + `AtomicChat` 0% 拒答无审查版，自动路由 `llama.cpp b13665` + `draft-dflash2`）。
   - **⚡ 极速破百 · 纯对话与写作（100+ tok/s）**：`Ling-mini-2.0`（实测 `125–135 tok/s`）与 `ERNIE-4.5-21B-A3B`，开启零显存 `ngram-simple` 加速，显式标注「非 Agent 写文件」边界防误选。
   - **🔓 无审查与自由创作（Qwen4 35B）**：内置 `Unbound v1.2`（拒答低至 `0.5%`）、`SC117`、`OpenUncensored 短剧版` 与官方原版一键切换；支持 **Strata 统一主引擎** 与 **Engram 知识表精度一键切换**（默认 `10.7G` / 共享 `Q8_0` / `BF16`）。
 - 展开「⚙️ 高级专家参数」支持粘贴任意 HuggingFace 链接或 `owner/repo` 自动探测量化分片、独立 `MTP`、轻量 `LoRA` 与多模态投影文件。
@@ -48,7 +49,7 @@
   - 仅在存在 `transient_stock` 账号时自动排队，支持「立即重问」毫秒级唤醒；遇 **HTTP 412** 先安全领养，绝不擅自强杀外部浏览器会话，交由用户一键确认接管；
   - **Pro 严格防漏计费**：`pending_pro_sessions.json` 原子预登记防崩溃野卡、失败轮换 Session Epoch、闲置自动停机前先核查在途任务忙态（`is_relay_busy()`）防误停。
 - **桌面交互与旧版后台感知**：Win32 `SO_EXCLUSIVEADDRUSE` 单实例锁、`ensure_valid_stdio()` 防 `pythonw.exe` 空流崩溃、托盘右键「打开 / 释放云端 GPU / 打开日志目录 / 退出服务」（退出默认保留 Free 热复用、自动止费 Pro），以及顶部 `#restartBanner` 自动感知 `/api/health` 的 `buildStale` 字段并提供一键安全退出重启。
-- **T4 / L4 极致推理提速**：默认 **`llama.cpp b13171`**（`Muse Glimmer 1.5` 自动按模型路由至 **`b13518`**）+ 非对称 **`k8v4` KV Cache**（`K=q8_0, V=q4_0`）+ 内置/外挂 **MTP / DFlash / DFlash-2 / ngram-mod** 投机解码 + CPU 专家卸载（`-cmoe`）与 MTP 互斥护栏 + **一键实机微基准（Benchmark 横向对比）**。
+- **T4 / L4 极致推理提速**：默认 **`llama.cpp b13171`**（`Muse Glimmer 1.5` 自动按模型路由至 **`b13665`**）+ **`--slot-save-path` 磁盘 KV 快照**（`2 GiB` LRU，`9368` tok 恢复净提速 **`57.1×`**）+ 非对称 **`k8v4` KV Cache**（`K=q8_0, V=q4_0`）+ 内置/外挂 **MTP / DFlash / DFlash-2 / DSpark / ngram-mod** 投机解码 + CPU 专家卸载（`-cmoe`）与 MTP 互斥护栏 + **一键实机微基准（Benchmark 横向对比）**。
 
 ### 6. OpenAI / Codex / OpenCode / Claude Code / Ollama 多协议统一网关（默认 `http://127.0.0.1:18795`）
 - **OpenAI & Codex 原生**：`GET /v1/models`、`POST /v1/responses`（同步 + 标准 SSE，流式脏参数先缓冲清洗再发 delta，自动透传 `reasoning.effort`）、`POST /v1/chat/completions`（含非标准工具过滤、防双 Agent 抢权护栏、量化 `<tool_call>` 畸形 JSON 修复与前缀缓存友好上下文折叠）、`POST /v1/completions`、`POST /v1/embeddings`
@@ -94,7 +95,7 @@ wscript.exe .\run-gui.vbs
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前版本包含 **234 项端到端与单元测试**（覆盖 `Muse Glimmer 1.5 30B` 双选项与 `draft-dflash2` / `b13518` 按模型路由、常驻 `--serve` 桥接池与 `_is_transport_pool_error` 休眠/代理异常淘汰重建、网页退出防孤儿进程回收、2×2 错峰竞速抢卡与 412 安全领养、HTTP 412 冲突保护与确认接管、缺货自动排队与立即重问、Pro `pending_pro_sessions.json` 崩溃野卡闭环释放与忙态防误停、前端 `buildStale` `#restartBanner` 与 CLI 版本提醒、Strata 统一主引擎与 Qwen4 Engram 精度切换、非对称 `k8v4` KV Cache、`ngram-mod` / `draft-dflash` / MTP 投机解码、Codex `/v1/responses` + OpenCode `/v1/chat/completions` + Anthropic `/v1/messages` + Ollama 多协议网关、多模型预设与能力徽章、一键 Benchmark 及零显存文档解析）。
+当前版本包含 **237 项端到端与单元测试**（覆盖 `MiniCPM5-15B-A2.5B` 与 `DSpark` 跨族隔离、`--slot-save-path` LRU 与防路径穿越、统一 `strata` 可执行文件定位、`Muse Glimmer 1.5 30B` 双选项与 `draft-dflash2` / `b13665` 按模型路由、常驻 `--serve` 桥接池与 `_is_transport_pool_error` 休眠/代理异常淘汰重建、网页退出防孤儿进程回收、2×2 错峰竞速抢卡与 412 安全领养、HTTP 412 冲突保护与确认接管、缺货自动排队与立即重问、Pro `pending_pro_sessions.json` 崩溃野卡闭环释放与忙态防误停、前端 `buildStale` `#restartBanner` 与 CLI 版本提醒、Strata 统一主引擎与 Qwen4 Engram 精度切换、非对称 `k8v4` KV Cache、`ngram-mod` / `draft-dflash` / MTP 投机解码、Codex `/v1/responses` + OpenCode `/v1/chat/completions` + Anthropic `/v1/messages` + Ollama 多协议网关、多模型预设与能力徽章、一键 Benchmark 及零显存文档解析）。
 
 ---
 

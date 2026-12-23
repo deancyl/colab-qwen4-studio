@@ -9391,14 +9391,14 @@ class V025StrataAndQwen4EngramTests(unittest.TestCase):
                 self.assertEqual(name13, "strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda13.tar.gz")
                 self.assertTrue(any("per_page=10" in u for u in seen_urls))
 
-            # 3) All network calls fail -> hardcoded v0.2.34 / 0.1.84 fallback
+            # 3) All network calls fail -> hardcoded v0.2.37 / 0.1.89 fallback
             with patch.object(ns["urllib"].request, "urlopen", side_effect=OSError("offline")):
                 fb_url, fb_name = resolve_fn("cuda12")
                 self.assertEqual(
                     fb_url,
-                    "https://github.com/Niko1221/Strata/releases/download/v0.2.34/strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda12.tar.gz",
+                    "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-linux-x86_64-cuda-cuda12.tar.gz",
                 )
-                self.assertEqual(fb_name, "strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda12.tar.gz")
+                self.assertEqual(fb_name, "strata-q4-lite-0.1.89-linux-x86_64-cuda-cuda12.tar.gz")
 
     def test_02_strata_cuda_mode_forces_cuda12_on_a100_h100_v100(self):
         from core.model_catalog import DEFAULT_LLAMA_TAG
@@ -10848,7 +10848,7 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
         )
 
         self.assertEqual(DEFAULT_LLAMA_TAG, "b13171")
-        self.assertEqual(MUSE_GLIMMER_LLAMA_TAG, "b13518")
+        self.assertEqual(MUSE_GLIMMER_LLAMA_TAG, "b13665")
         self.assertEqual(detect_model_family("unsloth/Muse-Glimmer-1.5-30B-GGUF"), "muse_glimmer")
         self.assertEqual(detect_model_family("bartowski/Muse-Glimmer-1.5-30B-GGUF"), "muse_glimmer")
         self.assertEqual(detect_model_family("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"), "muse_glimmer")
@@ -10901,7 +10901,7 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
         self.assertEqual(off_free["mtp_model_file"], "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf")
         self.assertEqual(off_free["spec_type"], "draft-dflash2")
         self.assertEqual(off_free["mtp_draft_max"], 7)
-        self.assertEqual(off_free["llama_tag"], "b13518")
+        self.assertEqual(off_free["llama_tag"], "b13665")
         self.assertEqual(off_free["ctx_size"], 16384)
         self.assertEqual(off_free["kv_cache_type"], "q8_0")
         self.assertEqual(off_free["batch_size"], 512)
@@ -10924,7 +10924,7 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
         self.assertEqual(off_pro["mtp_model_file"], "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
         self.assertEqual(off_pro["mtp_draft_max"], 15)
         self.assertEqual(off_pro["ctx_size"], 32768)
-        self.assertEqual(off_pro["llama_tag"], "b13518")
+        self.assertEqual(off_pro["llama_tag"], "b13665")
 
         # Uncensored Free text-only: AtomicChat IQ3_XXS + ggml-org dflash Q4_0 (n=7)
         unc_free = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="muse_glimmer_15_uncensored", enable_vision=False)
@@ -10934,7 +10934,7 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
         self.assertEqual(unc_free["mtp_model_file"], "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf")
         self.assertEqual(unc_free["spec_type"], "draft-dflash2")
         self.assertEqual(unc_free["mtp_draft_max"], 7)
-        self.assertEqual(unc_free["llama_tag"], "b13518")
+        self.assertEqual(unc_free["llama_tag"], "b13665")
 
         # Uncensored Free vision: AtomicChat IQ2_M + cross-repo unsloth mmproj Q4_K_M
         unc_vis = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="muse_glimmer_15_uncensored", enable_vision=True)
@@ -10962,7 +10962,7 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
                 "mtp_model_file": "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
                 "mtp_draft_max": 15,
             })
-            self.assertEqual(p_mg["llama_tag"], "b13518")
+            self.assertEqual(p_mg["llama_tag"], "b13665")
             self.assertEqual(p_mg["spec_type"], "draft-dflash2")
             self.assertEqual(p_mg["mtp_draft_max"], 15)
             self.assertEqual(p_mg["model_family"], "muse_glimmer")
@@ -11095,7 +11095,236 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
         self.assertIn("muse_glimmer_15", js_txt)
         self.assertIn("muse_glimmer_15_uncensored", js_txt)
         self.assertIn("draft-dflash2", js_txt)
-        self.assertIn("b13518", html_txt)
+        self.assertIn("b13665", html_txt)
+
+
+class MiniCPM5AndSlotSaveTests(unittest.TestCase):
+    """Red-first TDD tests for MiniCPM5-15B-A2.5B + DSpark guard + --slot-save-path LRU/safety."""
+
+    def _load_worker_ns(self, tmpdir):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        src = build_remote_worker_script({"model_alias": "minicpm5-15b-a2.5b"})
+        ns = {"__name__": "test_minicpm5_worker"}
+        exec(compile(src, "remote_qwen4_worker_gen.py", "exec"), ns)
+        ns["WORK_DIR"] = tmpdir
+        return ns
+
+    def test_01_catalog_dspark_isolation_and_codex_slug(self):
+        from core.model_catalog import (
+            DEFAULT_LLAMA_TAG,
+            EXTERNAL_MTP_PRESETS,
+            MODEL_PRESETS,
+            build_codex_model_catalog,
+            detect_model_family,
+            is_compatible_external_mtp,
+            resolve_scenario_deploy_config,
+        )
+
+        self.assertEqual(DEFAULT_LLAMA_TAG, "b13171")
+        self.assertEqual(detect_model_family("openbmb/MiniCPM5-15B-A2.5B-GGUF"), "minicpm5")
+        self.assertEqual(detect_model_family("bartowski/MiniCPM5-15B-A2.5B-GGUF"), "minicpm5")
+
+        # Cross-family DSpark isolation
+        self.assertTrue(
+            is_compatible_external_mtp(
+                "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+                "minicpm5",
+                "MiniCPM5-15B-A2.5B-DSpark.gguf",
+            )
+        )
+        self.assertFalse(
+            is_compatible_external_mtp(
+                "unsloth/Inkling-2-Mini-GGUF",
+                "inkling2",
+                "MiniCPM5-15B-A2.5B-DSpark.gguf",
+            )
+        )
+        self.assertFalse(
+            is_compatible_external_mtp(
+                "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+                "minicpm5",
+                "dspark-Inkling-2-Mini-Q8_0.gguf",
+            )
+        )
+        self.assertFalse(
+            is_compatible_external_mtp(
+                "unsloth/gemma-4-12B-it-qat-GGUF",
+                "gemma4",
+                "MiniCPM5-15B-A2.5B-DSpark.gguf",
+            )
+        )
+
+        preset_ids = {p["id"] for p in MODEL_PRESETS}
+        self.assertIn("openbmb-minicpm5-15b-a25b", preset_ids)
+        ext_ids = {m["id"] for m in EXTERNAL_MTP_PRESETS}
+        self.assertIn("minicpm5-15b-dspark", ext_ids)
+        slugs = {m["slug"] for m in build_codex_model_catalog()["models"]}
+        self.assertIn("minicpm5-15b-a2.5b", slugs)
+
+        free_cfg = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="minicpm5_15b", enable_vision=True)
+        self.assertEqual(free_cfg["model_repo"], "openbmb/MiniCPM5-15B-A2.5B-GGUF")
+        self.assertEqual(free_cfg["quant"], "Q4_K_M")
+        self.assertFalse(free_cfg["enable_vision"])
+        self.assertEqual(free_cfg["ctx_size"], 32768)
+        self.assertEqual(free_cfg["kv_cache_type"], "q8_0")
+        self.assertEqual(free_cfg["spec_type"], "draft-dspark")
+        self.assertEqual(free_cfg["mtp_draft_max"], 2)
+        self.assertEqual(free_cfg["mtp_model_repo"], "openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF")
+        self.assertEqual(free_cfg["mtp_model_file"], "MiniCPM5-15B-A2.5B-DSpark.gguf")
+        self.assertEqual(free_cfg["slot_save_path"], "/tmp/llama-kv-slots")
+
+    def test_02_worker_minicpm5_sampling_slot_save_and_dflash2_allowlist(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        src = build_remote_worker_script({"model_alias": "muse-glimmer-1.5-30b"})
+        self.assertIn('"draft-dflash2"', src.split("def _build_llama_cmd")[0])
+
+        with tempfile.TemporaryDirectory() as td:
+            ns = self._load_worker_ns(td)
+            assemble = ns["_assemble_llama_cmd"]
+            cmd = assemble(
+                server_dir="/srv",
+                model_file="/m/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+                model_alias="minicpm5-15b-a2.5b",
+                is_qwen4=False,
+                model_family="minicpm5",
+                builtin_mtp=False,
+                use_ctx=32768,
+                batch_size=1024,
+                ubatch=512,
+                kv_cache_type="q8_0",
+                sampling_profile="coding",
+                cache_ram_mb=2048,
+                cache_reuse=256,
+                n_parallel=1,
+                use_mtp=True,
+                mtp_draft_max=7,
+                spec_type="draft-dspark",
+                external_mtp_path="/m/MiniCPM5-15B-A2.5B-DSpark.gguf",
+                moe_cache_mib=0,
+                moe_cache_cpu_share=0.0,
+                port=8081,
+                enable_vision=False,
+                mmproj_file="",
+                api_key="",
+                slot_save_path="/tmp/llama-kv-slots",
+                help_text="--spec-type --spec-draft-n-max --spec-draft-p-min --cache-type-k-draft --cache-type-v-draft -ngld --slot-save-path --cache-reuse --no-warmup",
+            )
+            self.assertEqual(cmd[cmd.index("--min-p") + 1], "0.0")
+            self.assertEqual(cmd[cmd.index("--spec-type") + 1], "draft-dspark")
+            self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "7")
+            self.assertNotIn("--spec-draft-p-min", cmd)
+            self.assertEqual(cmd[cmd.index("--slot-save-path") + 1], "/tmp/llama-kv-slots")
+            self.assertIn("--jinja", cmd)
+
+            # Graceful skip when llama-server --help lacks --slot-save-path
+            cmd_old = assemble(
+                server_dir="/srv",
+                model_file="/m/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+                model_alias="minicpm5-15b-a2.5b",
+                is_qwen4=False,
+                model_family="minicpm5",
+                builtin_mtp=False,
+                use_ctx=32768,
+                batch_size=1024,
+                ubatch=512,
+                kv_cache_type="q8_0",
+                sampling_profile="chat",
+                cache_ram_mb=2048,
+                cache_reuse=256,
+                n_parallel=1,
+                use_mtp=False,
+                mtp_draft_max=0,
+                spec_type="draft-dspark",
+                external_mtp_path="",
+                moe_cache_mib=0,
+                moe_cache_cpu_share=0.0,
+                port=8081,
+                enable_vision=False,
+                mmproj_file="",
+                api_key="",
+                slot_save_path="/tmp/llama-kv-slots",
+                help_text="--cache-reuse --no-warmup",
+            )
+            self.assertNotIn("--slot-save-path", cmd_old)
+            self.assertEqual(cmd_old[cmd_old.index("--temp") + 1], "1.0")
+            self.assertEqual(cmd_old[cmd_old.index("--min-p") + 1], "0.0")
+
+            # Filename sanitization & LRU eviction
+            san = ns["_sanitize_slot_filename"]
+            self.assertEqual(san("session_01.bin"), "session_01.bin")
+            for bad in ("../etc/passwd", "a/b.bin", "a\\b.bin", "", ".hidden", "bad name.bin"):
+                with self.assertRaises(ValueError):
+                    san(bad)
+
+            prune = ns["_prune_slot_save_dir"]
+            slot_dir = Path(td) / "slots"
+            slot_dir.mkdir()
+            f1 = slot_dir / "old.bin"
+            f2 = slot_dir / "mid.bin"
+            f3 = slot_dir / "new.bin"
+            f1.write_bytes(b"a" * 600)
+            f2.write_bytes(b"b" * 600)
+            f3.write_bytes(b"c" * 600)
+            import os as _os
+            _os.utime(f1, (100, 100))
+            _os.utime(f2, (200, 200))
+            _os.utime(f3, (300, 300))
+            removed = prune(str(slot_dir), max_bytes=1250)
+            self.assertEqual(removed, 1)
+            self.assertFalse(f1.exists())
+            self.assertTrue(f2.exists())
+            self.assertTrue(f3.exists())
+
+            # Unified `strata` binary lookup (0.1.89/0.1.91+) + legacy `strata-q4-lite` fallback
+            find_exe = ns["_find_strata_q4_lite_exe"]
+            st_new = Path(td) / "st_new"
+            st_new.mkdir()
+            (st_new / "strata").write_bytes(b"bin")
+            self.assertEqual(find_exe(str(st_new)), str(st_new / "strata"))
+            st_old = Path(td) / "st_old"
+            st_old.mkdir()
+            (st_old / "strata-q4-lite").write_bytes(b"bin")
+            self.assertEqual(find_exe(str(st_old)), str(st_old / "strata-q4-lite"))
+
+    def test_03_runtime_plan_and_frontend_wiring(self):
+        from core.runtime_manager import RuntimeManager
+
+        with tempfile.TemporaryDirectory() as td:
+            rm = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            plan = rm.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free1"],
+                    "model_repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+                    "quant": "Q4_K_M",
+                    "enable_vision": True,
+                }
+            )
+            self.assertEqual(plan["model_family"], "minicpm5")
+            self.assertFalse(plan["enable_vision"])
+            self.assertEqual(plan["ctx_size"], 32768)
+            self.assertEqual(plan["kv_cache_type"], "q8_0")
+            self.assertEqual(plan["spec_type"], "draft-dspark")
+            self.assertEqual(plan["mtp_model_file"], "MiniCPM5-15B-A2.5B-DSpark.gguf")
+            self.assertEqual(plan["slot_save_path"], "/tmp/llama-kv-slots")
+
+            plan_off = rm.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free1"],
+                    "model_repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+                    "slot_save_path": "",
+                }
+            )
+            self.assertEqual(plan_off["slot_save_path"], "")
+
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('value="minicpm5_15b"', html_txt)
+        self.assertIn("minicpm5_15b", js_txt)
+        self.assertIn("openbmb/MiniCPM5-15B-A2.5B-GGUF", js_txt)
 
 
 if __name__ == "__main__":
