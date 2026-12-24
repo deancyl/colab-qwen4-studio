@@ -58,7 +58,7 @@
     "gemma4-12b-qat": "Gemma 4 12B QAT",
     "qwen3.5-35b-a3b": "Qwen3.5-35B-A3B",
     "qwen4-35b-a3b": "Qwen4-35B-A3B",
-    "qwen4-35b-a3b-unbound": "Qwen4 Unbound v1.2",
+    "qwen4-35b-a3b-unbound": "Qwen4 Unbound v2.0",
     "qwen4-35b-a3b-sc117": "Qwen4-35B-A3B (SC117 无审查)",
     "qwen4-35b-a3b-openuncensored": "Qwen4-35B-A3B (OpenUncensored)",
     "qwen4-35b-a3b-atomicchat": "Qwen4-35B-A3B (AtomicChat)",
@@ -699,6 +699,10 @@
     if (wrapEagle3) {
       wrapEagle3.hidden = !(state.activeScenario === "qwen_agent_cn" && activeQ35Var === "gpt_oss_20b");
     }
+    const wrapMc5Dspark = $("#wrap-minicpm5-dspark");
+    if (wrapMc5Dspark) {
+      wrapMc5Dspark.hidden = !(state.activeScenario === "qwen_agent_cn" && activeQ35Var === "minicpm5_15b");
+    }
     const wrapDflash = $("#wrap-gemma-dflash");
     if (wrapDflash) {
       const gVarNow = getSelectedGemmaVariant();
@@ -707,7 +711,7 @@
     const visToggleEl = $("#simple-vision-toggle");
     if (visToggleEl) {
       const disableVis = state.activeScenario === "long_code_doc"
-        || (state.activeScenario === "qwen_agent_cn" && ["gpt_oss_20b", "lfm25_24b"].includes(activeQ35Var));
+        || (state.activeScenario === "qwen_agent_cn" && ["gpt_oss_20b", "lfm25_24b", "minicpm5_15b"].includes(activeQ35Var));
       visToggleEl.disabled = disableVis;
       if (disableVis) visToggleEl.checked = false;
     }
@@ -730,6 +734,8 @@
           visNote.textContent = "（LFM2.5-24B 为纯文本 32K 工具调用模型）";
         } else if (activeQ35Var === "gpt_oss_20b") {
           visNote.textContent = "（GPT-OSS-20B 为纯文本 32K 逻辑推理模型）";
+        } else if (activeQ35Var === "minicpm5_15b") {
+          visNote.textContent = "（MiniCPM5-15B 为纯文本 32K 工具调用模型）";
         } else if (!isPro && activeQ35Var === "inkling2_mini") {
           visNote.textContent = visOn ? "（支持看图 · 自动切轻量档 + 32K）" : "（纯文本 3-bit 高精度 + DSpark 草稿）";
         } else if (!isPro) {
@@ -826,19 +832,22 @@
         capSummary = "Codex调工具 + 32K长文 + 强逻辑思考（纯文本）";
       } else if (q35 === "muse_glimmer_15") {
         cfgTitle = "Muse Glimmer 1.5 30B 官方版（DFlash-2 · b13665）";
-        estQuality = "★★★★★（DeepSWE 74.1% · 3-bit 纯文本 / 2-bit 看图）";
-        estSpeed = isPro ? "预计 30–45 tok/s（L4 · n=15）" : "预计 25–48 tok/s（待实测 · n=7）";
+        estQuality = "★★★★★（DeepSWE 74.1% · 3-bit / 可选 AtomicChat RCO-10650M）";
+        estSpeed = isPro ? "预计 30–45 tok/s（L4 · n=15）" : "RCO 峰值 11.6 GiB · DFlash-2 代码 +25%–65%（长思考波动）";
         capSummary = "Codex写文件 + 看图(2-bit) + DFlash-2 + b13665";
       } else if (q35 === "muse_glimmer_15_uncensored") {
         cfgTitle = "Muse Glimmer 1.5 30B 无审查（AtomicChat · 0% 拒答 · b13665）";
-        estQuality = "★★★★★（0% 拒答 · Top-1 89.97%）";
-        estSpeed = isPro ? "预计 30–45 tok/s（L4 · n=15）" : "预计 25–48 tok/s（待实测 · n=7）";
+        estQuality = "★★★★★（0% 拒答 · 可选 RCO-10650M Top-1 89.95%）";
+        estSpeed = isPro ? "预计 30–45 tok/s（L4 · n=15）" : "RCO 峰值 11.6 GiB · DFlash-2 代码 +25%–65%（长思考/对话波动）";
         capSummary = "Codex写文件 + 看图(2-bit) + 无审查0% + DFlash-2 + b13665";
       } else if (q35 === "minicpm5_15b") {
-        cfgTitle = "MiniCPM5-15B-A2.5B（32K · DSpark n=2）";
+        const mc5DsparkOn = Boolean($("#toggle-minicpm5-dspark")?.checked);
+        cfgTitle = mc5DsparkOn ? "MiniCPM5-15B-A2.5B（32K · DSpark n=2）" : "MiniCPM5-15B-A2.5B（32K · 无草稿稳态）";
         estQuality = "★★★★☆（15B-A2.5B MoE · 原生工具调用）";
-        estSpeed = isPro ? "预计 90–140 tok/s（L4）" : "实测代码 80.7 / 对话 71.1 tok/s（无草稿）";
-        capSummary = "Codex写文件 + 32K长文 + DSpark n=2（纯文本）";
+        estSpeed = isPro
+          ? "预计 90–140 tok/s（L4）"
+          : (mc5DsparkOn ? "实测代码 70–79 / 对话 39–48 tok/s（首请求预热 ~64–70s）" : "实测对话 64–68 / 代码 64–66 tok/s（无草稿 · 首字 ~0.5s）");
+        capSummary = mc5DsparkOn ? "Codex写文件 + 32K长文 + DSpark n=2（代码加速 · 纯文本）" : "Codex写文件 + 32K长文 + 无草稿低延迟（纯文本）";
       } else if (q35 === "inkling2_mini") {
         cfgTitle = "Inkling-2-Mini（3-bit + DSpark）";
         estQuality = "★★★★★（SWE 79.2% · 工具 82.7%）";
@@ -873,9 +882,9 @@
     } else if (state.activeScenario === "qwen4_fast_uncensored") {
       const q4 = getSelectedQwen4Variant();
       if (q4 === "unbound") {
-        cfgTitle = "Qwen4 Unbound v1.2 无审查";
-        estQuality = "★★★★★（拒答 0.5% · 去 AI 味）";
-        estSpeed = isPro ? "70–120 tok/s" : (wantStrata ? "实测 29–39 tok/s（极速引擎）" : "实测 37–50 tok/s");
+        cfgTitle = "Qwen4 Unbound v2.0 无审查";
+        estQuality = "★★★★★（拒答 0.5% · 相对 Stock Qwen4 BFCL +7pp）";
+        estSpeed = isPro ? "70–120 tok/s" : (wantStrata ? "实测 29–39 tok/s（极速引擎）" : "实测对话 28–29 / 代码 44–47 tok/s");
         capSummary = "无审查0.5% + 看图 + 自由创作/对话 + 深度思考";
       } else if (q4 === "openuncensored") {
         cfgTitle = "Qwen4 OpenUncensored 短剧版";
@@ -1127,14 +1136,15 @@
       targetCtx = isPro ? 32768 : 16384;
       targetKv = isPro ? "q8_0" : "k8v4";
       if (q35Var === "minicpm5_15b") {
+        const useMc5Dspark = Boolean($("#toggle-minicpm5-dspark")?.checked);
         visOn = false;
         if (visToggle) visToggle.checked = false;
         targetRepo = "openbmb/MiniCPM5-15B-A2.5B-GGUF";
         targetQuant = isPro ? "Q8_0" : "Q4_K_M";
         targetCtx = isPro ? 65536 : 32768;
-        targetMtp = 2;
-        targetMtpRepo = "openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF";
-        targetMtpFile = "MiniCPM5-15B-A2.5B-DSpark.gguf";
+        targetMtp = useMc5Dspark ? 2 : 0;
+        targetMtpRepo = useMc5Dspark ? "openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF" : "";
+        targetMtpFile = useMc5Dspark ? "MiniCPM5-15B-A2.5B-DSpark.gguf" : "";
         targetKv = "q8_0";
       } else if (q35Var === "lfm25_24b") {
         visOn = false;
@@ -2112,10 +2122,12 @@
     const activeNgramName = (rt.mtp_mode === "ngram-mod" || rt.spec_type === "ngram-mod") ? "ngram-mod" : "ngram-simple";
     const isDflash2Active = rt.spec_type === "draft-dflash2";
     const isDflashActive = isDflash2Active || rt.spec_type === "draft-dflash" || String(rt.mtp_model_file || "").toLowerCase().includes("dflash");
+    const isDsparkActive = rt.spec_type === "draft-dspark" || String(rt.mtp_model_file || "").toLowerCase().includes("dspark");
+    const isEagle3Active = rt.spec_type === "draft-eagle3" || String(rt.mtp_model_file || "").toLowerCase().includes("eagle3");
     const mtpModeTag = rt.mtp_mode === "external" ? (isDflash2Active ? "DFlash2外挂" : (isDflashActive ? "DFlash外挂" : "外挂")) : "内置";
     const mtpLabel = rt.mtp_enabled
-      ? (isNgramActive ? `${activeNgramName} n=${rt.mtp_draft_max || 64} (零显存)` : (isDflash2Active ? `DFlash2 n=${rt.mtp_draft_max || 7} (块扩散)` : (isDflashActive ? `DFlash n=${rt.mtp_draft_max || 7} (块扩散)` : `MTP n=${rt.mtp_draft_max || 3} (${mtpModeTag})`)))
-      : (rt.ready ? "标准解码（未启用/已降级）" : (Number(rt.mtp_draft_max || 0) > 0 ? (isNgramActive ? `计划 ${activeNgramName} n=${rt.mtp_draft_max}` : `计划 MTP n=${rt.mtp_draft_max}`) : "标准解码"));
+      ? (isNgramActive ? `${activeNgramName} n=${rt.mtp_draft_max || 64} (零显存)` : (isDflash2Active ? `DFlash2 n=${rt.mtp_draft_max || 7} (块扩散)` : (isDflashActive ? `DFlash n=${rt.mtp_draft_max || 7} (块扩散)` : (isDsparkActive ? `DSpark n=${rt.mtp_draft_max || 2} (外挂)` : (isEagle3Active ? `EAGLE-3 n=${rt.mtp_draft_max || 3} (外挂)` : `MTP n=${rt.mtp_draft_max || 3} (${mtpModeTag})`)))))
+      : (rt.ready ? "标准解码（未启用/已降级）" : (Number(rt.mtp_draft_max || 0) > 0 ? (isNgramActive ? `计划 ${activeNgramName} n=${rt.mtp_draft_max}` : (isDsparkActive ? `计划 DSpark n=${rt.mtp_draft_max}` : (isEagle3Active ? `计划 EAGLE-3 n=${rt.mtp_draft_max}` : `计划 MTP n=${rt.mtp_draft_max}`))) : "标准解码"));
     const moeLabel = rt.moe_cache_enabled
       ? (Number(rt.moe_cache_mib || 0) > 0 ? `开启 (${rt.moe_cache_mib} MiB)` : "开启 (自动估算)")
       : "关闭 (全显存)";
@@ -2206,7 +2218,11 @@
                 ? `DFlash2${sn.mtp_draft_max || 7}`
                 : (sn.spec_type === "draft-dflash"
                   ? `DFlash${sn.mtp_draft_max || 7}`
-                  : `MTP${sn.mtp_draft_max || 3}${sn.mtp_mode === "external" ? "外挂" : ""}`))))
+                  : (sn.spec_type === "draft-dspark"
+                    ? `DSpark${sn.mtp_draft_max || 2}外挂`
+                    : (sn.spec_type === "draft-eagle3"
+                      ? `EAGLE3_${sn.mtp_draft_max || 3}外挂`
+                      : `MTP${sn.mtp_draft_max || 3}${sn.mtp_mode === "external" ? "外挂" : ""}`))))))
           : "无MTP";
         const moePart = sn.moe_cache_enabled ? ` · MoE${sn.moe_cache_mib || "auto"}` : "";
         th.textContent = `${sn.quant || sn.model || "direct"} · ${sn.kv_cache_type || "-"} · ${mtpPart}${moePart}`;
@@ -3433,8 +3449,9 @@
         const isGemmaDflash = (state.activeScenario === "code_vision_pro" && ["gemma4_26b", "gemma4_12b"].includes(getSelectedGemmaVariant()) && Boolean($("#toggle-gemma-dflash")?.checked))
           || (!isMuseGlimmerDflash2 && extMtpFile.toLowerCase().includes("dflash"));
         const isInklingDspark = (state.activeScenario === "qwen_agent_cn" && getSelectedQwen35Variant() === "inkling2_mini")
+          || (state.activeScenario === "qwen_agent_cn" && getSelectedQwen35Variant() === "minicpm5_15b" && Boolean($("#toggle-minicpm5-dspark")?.checked))
           || extMtpFile.toLowerCase().includes("dspark")
-          || /inkling[-_]?2/i.test(repoVal);
+          || /inkling[-_]?2|minicpm[-_]?5/i.test(repoVal);
         const isNgramMod = (state.activeScenario === "long_code_doc" && ["ernie45_21b", "ling_mini_20"].includes(getSelectedLongDocVariant()))
           || (state.activeScenario === "qwen_agent_cn" && ["lfm25_24b", "qwen35_9b"].includes(getSelectedQwen35Variant()))
           || /ernie[-_]?4\.5|ling[-_]?mini|lfm2\.5|qwen3\.5-9b/i.test(repoVal)
@@ -3593,6 +3610,9 @@
       });
     }
     $("#toggle-gpt-oss-eagle3")?.addEventListener("change", () => {
+      applyScenarioCard("qwen_agent_cn", { silent: true, preserveSwitches: true });
+    });
+    $("#toggle-minicpm5-dspark")?.addEventListener("change", () => {
       applyScenarioCard("qwen_agent_cn", { silent: true, preserveSwitches: true });
     });
     $("#toggle-gemma-dflash")?.addEventListener("change", () => {
@@ -4087,6 +4107,10 @@
       "inclusionai/ling-mini-2.0-gguf",
       "unsloth/lfm2.5-24b-a2b-gguf",
       "openbmb/minicpm5-15b-a2.5b-gguf",
+      "atomicchat/muse-glimmer-1.5-30b-gguf",
+      "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf",
+      "bartowski/muse-glimmer-1.5-30b-gguf",
+      "unsloth/muse-glimmer-1.5-30b-gguf",
       "ggml-org/gpt-oss-20b-gguf",
       "unsloth/inkling-2-mini-gguf",
       "unsloth/qwen3.6-35b-a3b-mtp-gguf",
@@ -4100,6 +4124,7 @@
       "sc117/qwen4-35b-a3b-abliterated-ud-gguf",
       "bartowski/openuncensored_qwen4-35b-a3b-uncensored-gguf",
       "nokeepai/qwen4-35b-a3b-unbound-gguf",
+      "ista-daslab/qwen4-35b-a3b-gsq-rco-gguf",
     ]);
     if (!isLegacyHeretic && effectiveSavedSc && (state.scenarioPresets || []).some((x) => x.id === effectiveSavedSc) && (!savedRepoLow || knownScenarioRepos.has(savedRepoLow))) {
       state.activeScenario = effectiveSavedSc;

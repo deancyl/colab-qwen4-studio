@@ -57,6 +57,7 @@ DEFAULT_MINICPM5_15B_DSPARK_FILE = "MiniCPM5-15B-A2.5B-DSpark.gguf"
 MUSE_GLIMMER_LLAMA_TAG = "b13665"
 DEFAULT_MUSE_GLIMMER_PRO_REPO = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
 DEFAULT_MUSE_GLIMMER_FREE_REPO = "bartowski/Muse-Glimmer-1.5-30B-GGUF"
+DEFAULT_MUSE_GLIMMER_ATOMIC_REPO = "AtomicChat/Muse-Glimmer-1.5-30B-GGUF"
 DEFAULT_MUSE_GLIMMER_UNCENSORED_REPO = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"
 DEFAULT_MUSE_GLIMMER_DFLASH_FREE_REPO = "ggml-org/Muse-Glimmer-1.5-30B-GGUF"
 DEFAULT_MUSE_GLIMMER_DFLASH_FREE_FILE = "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf"
@@ -273,11 +274,11 @@ LORA_PRESETS: List[Dict[str, str]] = [
 _REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 _QUANT_EXTRACT_RE = re.compile(
-    r"((?:UD|AD|GSQ-RCO|IQ|Q)[-_]?[A-Za-z0-9_]+(?:_(?:XXS|XS|S|M|L|XL|K_S|K_M|K_L|K_XL|NL|0|1))?)$",
+    r"(?<![A-Za-z0-9])((?:(?:GSQ-)?RCO-(?:\d+M-)?|UD-|AD-)?(?:IQ|Q)[-_]?[A-Za-z0-9_]+(?:-(?:Paired|RL|S|RCO))?)$",
     re.IGNORECASE,
 )
 _QUANT_DIR_RE = re.compile(
-    r"^(?:(?:UD|AD|GSQ-RCO|IQ|Q)[-_]?[A-Za-z0-9_]+|BF16|F16|F32|FP16|FP8|MXFP4|NVFP4)$",
+    r"^(?:(?:(?:GSQ-)?RCO-)?(?:UD-|AD-)?(?:IQ|Q)[-_]?[A-Za-z0-9_-]+|BF16|F16|F32|FP16|FP8|MXFP4|NVFP4)$",
     re.IGNORECASE,
 )
 
@@ -347,7 +348,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
     },
     {
         "id": "nokeepai-qwen4-unbound-v12",
-        "label": "Qwen4-35B-A3B Unbound v1.2 无审查 (nokeepai · 拒答 0.5% · 原生 Strata + GGUF)",
+        "label": "Qwen4-35B-A3B Unbound v2.0 无审查 (nokeepai · 拒答 0.5% · 原生 Strata + GGUF)",
         "repo_id": DEFAULT_UNBOUND_GGUF_REPO,
         "source_base_repo": "nokeepai/Qwen4-35B-A3B-Unbound",
         "model_alias": "qwen4-35b-a3b-unbound",
@@ -355,7 +356,9 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "default_quant_free": "IQ2_M",
         "default_quant_pro": "IQ4_XS",
         "quants": [
-            {"id": "IQ2_M", "label": "IQ2_M (13.04G+10.73G · Free T4 16GB · 含内置 1207 MTP)", "patterns": ["IQ2_M/*IQ2_M*.gguf"]},
+            {"id": "IQ2_M", "label": "IQ2_M (13.04G+10.73G · Free T4 默认 · 实测峰值 13.27 GiB)", "patterns": ["IQ2_M/*IQ2_M*.gguf"]},
+            {"id": "IQ2_M-Paired", "label": "IQ2_M-Paired (13.34G+10.73G · Free T4 可选 · 实测峰值 13.57 GiB)", "patterns": ["IQ2_M-Paired/*IQ2_M-Paired*.gguf"]},
+            {"id": "RCO-IQ3_XXS", "label": "RCO-IQ3_XXS (14.47G+10.73G · Pro L4 可选)", "patterns": ["RCO-IQ3_XXS/*RCO-IQ3_XXS*.gguf"]},
             {"id": "IQ3_XXS", "label": "IQ3_XXS (15.27G+10.73G · Pro L4 轻量)", "patterns": ["IQ3_XXS/*IQ3_XXS*.gguf"]},
             {"id": "IQ4_XS", "label": "IQ4_XS (19.28G+10.73G · Pro L4 推荐)", "patterns": ["IQ4_XS/*IQ4_XS*.gguf"]},
             {"id": "Q4_K_M", "label": "Q4_K_M (21.63G+13.11G · Pro A100 推荐)", "patterns": ["Q4_K_M/*Q4_K_M*.gguf"]},
@@ -363,7 +366,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "mmproj_repo": DEFAULT_UNBOUND_GGUF_REPO,
         "mmproj_file": "mmproj-Q8_0.gguf",
         "is_qwen4": True,
-        "notes": "nokeepai/Unbound v1.2 无审查旗舰：0.5% 拒答率、96.95% HumanEval、修复 99.1% 非中文乱漏汉字并去 AI 味；支持原生 Strata 零转换直跑（Compact 10.7G / Balanced 21.1G）。",
+        "notes": "nokeepai/Unbound v2.0（预设 id 保持 v12 兼容旧配置）：官方宣传 BFCL +7pp / 状态 +50pp / H8 2.4% vs 37.0% 均指 v2.0 BF16 vs Stock Qwen4；相对 v1.4：BFCL-100 93→95、Benign Helpful 10/24→19/24、GPQA/GSM8K/RULER 32K/State 持平、HumanEval 155→153。Free T4 实测 IQ2_M 对话 27.9–28.5 / 代码 45.0–46.8 tok/s（tool_call PASS）。支持原生 Strata 零转换直跑。",
     },
     {
         "id": "ista-qwen4-gsq-rco",
@@ -877,6 +880,33 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "notes": "bartowski imatrix 量化：Free T4 推荐 IQ3_XXS (10.754 GiB) + 跨仓 ggml-org DFlash-2 Q4_0 (1.466 GiB)，合计 12.220 GiB 留 ~2.03 GiB 余量。",
     },
     {
+        "id": "atomicchat-muse-glimmer-15-30b",
+        "label": "🧪 Muse Glimmer 1.5 30B 标准版 (AtomicChat RCO · DFlash-2 · 实验)",
+        "repo_id": DEFAULT_MUSE_GLIMMER_ATOMIC_REPO,
+        "source_base_repo": "meta-models/Muse-Glimmer-1.5-30B",
+        "model_alias": "muse-glimmer-1.5-30b",
+        "family": "muse_glimmer",
+        "is_qwen4": False,
+        "builtin_mtp": False,
+        "default_spec_type": "draft-dflash2",
+        "recommended_llama_tag": MUSE_GLIMMER_LLAMA_TAG,
+        "default_quant_free": "IQ3_XXS",
+        "default_quant_pro": "IQ4_XS",
+        "default_mtp_draft_max": 7,
+        "default_mtp_repo": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_REPO,
+        "default_mtp_file_free": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_FILE,
+        "default_mtp_file_pro": DEFAULT_MUSE_GLIMMER_DFLASH_PRO_FILE,
+        "quants": [
+            {"id": "IQ3_XXS", "label": "IQ3_XXS (10.38 GiB · Free T4 默认 3-bit)", "patterns": ["*IQ3_XXS*.gguf"]},
+            {"id": "RCO-10650M-IQ3_S_RCO", "label": "RCO-10650M-IQ3_S_RCO (9.92 GiB · 实验 · 峰值 11.6 GiB · Top-1 90.45%/90.63%)", "patterns": ["*RCO-10650M-IQ3_S_RCO*.gguf"]},
+            {"id": "IQ3_S", "label": "IQ3_S (11.66 GiB · Free T4 高精度纯文本)", "patterns": ["*IQ3_S*.gguf"]},
+            {"id": "IQ4_XS", "label": "IQ4_XS (14.17 GiB · Pro L4 推荐)", "patterns": ["*IQ4_XS*.gguf"]},
+        ],
+        "mmproj_repo": DEFAULT_MUSE_GLIMMER_PRO_REPO,
+        "mmproj_file": DEFAULT_MUSE_GLIMMER_MMPROJ_Q4_FILE,
+        "notes": "AtomicChat 标准版 RCO 实验档：Free T4 实测 RCO-10650M-IQ3_S_RCO 峰值 11849 MiB（11.57 GiB，距 14.25 GiB 余 2.68 GiB），DFlash-2 n=7 代码 +25%–65%（9.96–12.63 vs 7.65–7.98 tok/s），但长思考/自由对话可能波动（10.20–10.83 tok/s）。",
+    },
+    {
         "id": "atomicchat-muse-glimmer-15-30b-uncensored",
         "label": "🔓 Muse Glimmer 1.5 30B 无审查 (AtomicChat · 0% 拒答 · DFlash-2)",
         "repo_id": DEFAULT_MUSE_GLIMMER_UNCENSORED_REPO,
@@ -896,17 +926,18 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "quants": [
             {"id": "IQ2_M", "label": "IQ2_M (9.17 GiB · Free T4 看图 + DFlash-2 Q4_0 宽裕)", "patterns": ["*IQ2_M*.gguf"]},
             {"id": "IQ3_XXS", "label": "IQ3_XXS (10.38 GiB · Free T4 纯文本 3-bit 首选 · Top-1 89.97%)", "patterns": ["*IQ3_XXS*.gguf"]},
+            {"id": "RCO-10650M-IQ3_S_RCO", "label": "RCO-10650M-IQ3_S_RCO (9.92 GiB · 实验 · 峰值 11.6 GiB · Top-1 89.95%/89.97%)", "patterns": ["*RCO-10650M-IQ3_S_RCO*.gguf"]},
             {"id": "IQ3_S", "label": "IQ3_S (11.66 GiB · Free T4 高精度纯文本 · Top-1 92.06%)", "patterns": ["*IQ3_S*.gguf"]},
             {"id": "IQ4_XS", "label": "IQ4_XS (14.17 GiB · Pro L4 推荐 · Top-1 94.91% / KL 0.0236)", "patterns": ["*IQ4_XS*.gguf"]},
             {"id": "Q4_K_M", "label": "Q4_K_M (15.77 GiB · Pro L4 / A100 标准 4-bit)", "patterns": ["*Q4_K_M*.gguf"]},
         ],
         "mmproj_repo": DEFAULT_MUSE_GLIMMER_PRO_REPO,
         "mmproj_file": DEFAULT_MUSE_GLIMMER_MMPROJ_Q4_FILE,
-        "notes": "AtomicChat 2026-12-19 更新版 rank-1 残差消融：英文 low/xhigh 与俄文 low 0% 拒答，MMLU 持平原版；视觉投影器未改动，跨仓复用 unsloth 1.5 Q4_K_M mmproj (1.550 GiB)。",
+        "notes": "AtomicChat 2026-12-19 更新版 rank-1 残差消融：英文 low/xhigh 与俄文 low 0% 拒答；可选 RCO-10650M-IQ3_S_RCO 峰值 11.6 GiB 稳进预算，DFlash-2 n=7 代码 +25%–65%（11.24–12.81 vs 7.90–8.02 tok/s），但长思考/自由对话可能波动（7.69–9.38 tok/s，尾段最低 3.63 t/s）。",
     },
     {
         "id": "openbmb-minicpm5-15b-a25b",
-        "label": "⚡ MiniCPM5-15B-A2.5B（Free T4 实测代码 80.7 / 对话 71.1 tok/s · 32K 工具调用）",
+        "label": "⚡ MiniCPM5-15B-A2.5B（Free T4 默认无草稿对话 64–68 / 代码 64–66 tok/s · 可选 DSpark 代码加速）",
         "repo_id": DEFAULT_MINICPM5_15B_REPO,
         "source_base_repo": "openbmb/MiniCPM5-15B-A2.5B",
         "model_alias": "minicpm5-15b-a2.5b",
@@ -916,17 +947,17 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "default_spec_type": "draft-dspark",
         "default_quant_free": "Q4_K_M",
         "default_quant_pro": "Q8_0",
-        "default_mtp_draft_max": 2,
+        "default_mtp_draft_max": 0,
         "default_mtp_repo": DEFAULT_MINICPM5_15B_DSPARK_REPO,
         "default_mtp_file_free": DEFAULT_MINICPM5_15B_DSPARK_FILE,
         "default_mtp_file_pro": DEFAULT_MINICPM5_15B_DSPARK_FILE,
         "quants": [
-            {"id": "Q4_K_M", "label": "Q4_K_M (8.49 GiB · Free T4 32K 实测代码 80.7 tok/s / DSpark n=2)", "patterns": ["*Q4_K_M*.gguf"]},
+            {"id": "Q4_K_M", "label": "Q4_K_M (8.49 GiB · Free T4 32K 默认无草稿 · 9.3 GiB · 首字 ~0.5s)", "patterns": ["*Q4_K_M*.gguf"]},
             {"id": "Q8_0", "label": "Q8_0 (14.88 GiB · Pro L4 / A100 近无损)", "patterns": ["*Q8_0*.gguf"]},
         ],
         "mmproj_repo": "",
         "mmproj_file": "",
-        "notes": "OpenBMB 15B-A2.5B 稀疏 MoE 端侧 Agent（Apache 2.0，纯文本，原生 tool_calls + enable_thinking）；Free T4 32K q8_0 实测：无 DSpark 对话 71.1 / 代码 72.1 tok/s（9329 MiB），DSpark n=2 代码 80.7 tok/s（89.6% 接受率，10899 MiB，n=4/7 为负优化）。",
+        "notes": "OpenBMB 15B-A2.5B 稀疏 MoE 端侧 Agent（Apache 2.0，纯文本，原生 tool_calls + enable_thinking）；Free T4 四象限实测（32K q8_0）：默认无草稿（n=0）对话 64.0–67.7 / 代码 63.5–66.5 tok/s、首字 0.49–0.52s（9303–9307 MiB）；可选 DSpark n=2 代码加速至 69.7–78.8 tok/s（93.3%），但自由对话降至 39.2–47.7 tok/s 且首请求预热 64–70s、10K 冷首段额外 8–12s（10609–10771 MiB）。",
     },
 ]
 
@@ -976,7 +1007,7 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "title": "无审查与自由创作（Qwen4 35B）",
         "subtitle": "预计质量 ★★★★☆ · 拒答低至 0.5%",
         "speed_hint": "实测 37–50 tok/s（k8v4）· 专注低拒答与短剧创作",
-        "desc": "支持 Unbound v1.2 / SC117 / 短剧版 / 官方原版一键切换，适合自由创作与无审查对话。",
+        "desc": "支持 Unbound v2.0 / SC117 / 短剧版 / 官方原版一键切换，适合自由创作与无审查对话。",
         "default_vision": False,
         "supports_vision": True,
         "supports_uncensored": True,
@@ -1211,9 +1242,9 @@ def resolve_scenario_deploy_config(
                 "mmproj_file": "",
                 "builtin_mtp": False,
                 "spec_type": "draft-dspark",
-                "mtp_draft_max": 2,
+                "mtp_draft_max": 0,
                 "mtp_model_repo": DEFAULT_MINICPM5_15B_DSPARK_REPO,
-                "mtp_model_file": DEFAULT_MINICPM5_15B_DSPARK_FILE,
+                "mtp_model_file": "",
                 "kv_cache_type": "q8_0",
                 "sampling_profile": "coding",
                 "cache_reuse": 256,
@@ -1682,6 +1713,8 @@ def parse_gguf_siblings(repo_id: str, filenames: List[str]) -> Dict[str, Any]:
         base = parts[-1]
         base_low = base.lower()
         dir_parts_low = [p.lower() for p in parts[:-1]]
+        if "comparison" in dir_parts_low:
+            continue
         if "mmproj" in base_low:
             mmproj_files.append(norm_fn)
             continue
@@ -1908,7 +1941,7 @@ def build_codex_model_catalog() -> Dict[str, Any]:
         ("inkling-2-mini", "Inkling-2-Mini + DSpark (Agent 新王)", "Thinking Machines", 977, 16384, ["text", "image"], "Inkling-2-Mini 26.4B-A3.4B Looped MoE（SWE-bench 79.2% / MCP-Atlas 82.7%，Free T4 3-bit + DSpark 投机草稿）"),
         ("muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B (DFlash-2 · 实验)", "Meta", 977, 32768, ["text", "image"], "Meta Muse Glimmer 1.5 30B 稠密编程 Agent（DeepSWE 74.1% · 3:1 滑动窗口 · b13665 + draft-dflash2）"),
         ("muse-glimmer-1.5-30b-uncensored", "Muse Glimmer 1.5 30B 无审查 (AtomicChat · 实验)", "Meta / AtomicChat", 976, 32768, ["text", "image"], "AtomicChat 消融版（0% 拒答 · MMLU 持平 · b13665 + draft-dflash2）"),
-        ("minicpm5-15b-a2.5b", "MiniCPM5-15B-A2.5B (实测代码 80.7 / 对话 71.1 tok/s)", "OpenBMB", 977, 32768, ["text"], "OpenBMB 15B-A2.5B 稀疏 MoE 端侧 Agent（Free T4 实测代码 80.7 tok/s · DSpark n=2 · 无 DSpark 对话 71.1 tok/s）"),
+        ("minicpm5-15b-a2.5b", "MiniCPM5-15B-A2.5B (无草稿 64–68 / DSpark 代码 70–79 tok/s)", "OpenBMB", 977, 32768, ["text"], "OpenBMB 15B-A2.5B 稀疏 MoE 端侧 Agent（Free T4 默认无草稿对话 64–68 / 代码 64–66 tok/s、首字 ~0.5s；可选 DSpark n=2 代码 70–79 tok/s）"),
         ("lfm2.5-24b-a2b", "LFM2.5-24B-A2B (32K 极速代理)", "Liquid AI", 976, 32768, ["text"], "LFM2.5-24B-A2B（2.45B 极小激活 MoE，Free T4 32K 全显存高频工具调用）"),
         ("ernie-4.5-21b-a3b", "ERNIE-4.5-21B-A3B (65–90 tok/s 中文写作)", "Baidu", 975, 16384, ["text"], "ERNIE-4.5-21B-A3B 原生 4-bit MoE（Free T4 全显存 + N-gram 自投机，预计 65–90 tok/s 中文写作主力）"),
         ("ling-mini-2.0", "Ling-mini-2.0 (实测 125–135 tok/s 极速破百)", "inclusionAI", 974, 16384, ["text"], "Ling-mini-2.0（16B-A1.4B 超低激活，Free T4 6-bit 准无损实测 125–135 tok/s 极速档）"),
@@ -1919,7 +1952,7 @@ def build_codex_model_catalog() -> Dict[str, Any]:
         ("qwen3.5-35b-a3b-hauhaucs", "Qwen3.5-35B-A3B HauhauCS (零拒答实验版)", "Qwen", 965, 16384, ["text", "image"], "Qwen3.5-35B-A3B HauhauCS 零拒答版 + 外挂 MTP-ONLY（Free T4 16K 紧凑配置）"),
         ("qwen4-35b-a3b", "Qwen4-35B-A3B (Colab Free/Pro)", "Qwen", 960, 16384, ["text", "image"], "Qwen4-35B-A3B 官方原版（Free T4 16K 紧凑配置）"),
         ("qwen4-35b-a3b-sc117", "Qwen4-35B-A3B SC117 (无审查满速)", "Qwen", 955, 16384, ["text", "image"], "Qwen4-35B-A3B SC117 原位融合无审查版（Free T4 16K 紧凑配置）"),
-        ("qwen4-35b-a3b-unbound", "Qwen4-35B-A3B Unbound v1.2 (0.5% 拒答)", "Qwen", 957, 16384, ["text", "image"], "Qwen4-35B-A3B Unbound v1.2 无审查旗舰（0.5% 拒答 + 去 AI 味 + 原生 Strata）"),
+        ("qwen4-35b-a3b-unbound", "Qwen4-35B-A3B Unbound v2.0 (0.5% 拒答)", "Qwen", 957, 16384, ["text", "image"], "Qwen4-35B-A3B Unbound v2.0 无审查旗舰（0.5% 拒答 + 去 AI 味 + 原生 Strata）"),
         ("qwen4-35b-a3b-ista", "Qwen4-35B-A3B ISTA GSQ-RCO (Pro 高精度)", "Qwen", 956, 32768, ["text", "image"], "ISTA-DASLab GSQ-RCO-IQ3_XXS + ngram-Q8_0（Pro L4/A100 专享高精度原版）"),
         ("qwen4-35b-a3b-openuncensored", "Qwen4-35B-A3B OpenUncensored (短剧)", "Qwen", 950, 16384, ["text", "image"], "Qwen4-35B-A3B OpenUncensored 原位融合版（Free T4 16K 紧凑配置）"),
     ]

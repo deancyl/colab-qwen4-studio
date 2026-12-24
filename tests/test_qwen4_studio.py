@@ -5587,10 +5587,17 @@ class TestResumableKernelRelayV010(unittest.TestCase):
                         text=True,
                         encoding="utf-8",
                     )
-                    first_two = [p1.stdout.readline().strip(), p1.stdout.readline().strip()]
-                    p1.kill()
-                    p1.wait(timeout=3)
-                    self.assertTrue(first_two[0].startswith("__QWEN4_SSEQ__0__"), f"got={first_two!r} err={p1.stderr.read()!r}")
+                    try:
+                        first_two = [p1.stdout.readline().strip(), p1.stdout.readline().strip()]
+                        p1.kill()
+                        p1.wait(timeout=3)
+                        err_out = p1.stderr.read()
+                    finally:
+                        if p1.stdout is not None:
+                            p1.stdout.close()
+                        if p1.stderr is not None:
+                            p1.stderr.close()
+                    self.assertTrue(first_two[0].startswith("__QWEN4_SSEQ__0__"), f"got={first_two!r} err={err_out!r}")
                     self.assertTrue(first_two[1].startswith("__QWEN4_SSEQ__1__"), f"got={first_two!r}")
 
                     # Resume with since_seq=2 and verify remaining chunks + DONE arrive from background worker
@@ -9391,14 +9398,14 @@ class V025StrataAndQwen4EngramTests(unittest.TestCase):
                 self.assertEqual(name13, "strata-q4-lite-0.1.84-linux-x86_64-cuda-cuda13.tar.gz")
                 self.assertTrue(any("per_page=10" in u for u in seen_urls))
 
-            # 3) All network calls fail -> hardcoded v0.2.37 / 0.1.89 fallback
+            # 3) All network calls fail -> hardcoded v0.2.41 / 0.1.93 fallback
             with patch.object(ns["urllib"].request, "urlopen", side_effect=OSError("offline")):
                 fb_url, fb_name = resolve_fn("cuda12")
                 self.assertEqual(
                     fb_url,
-                    "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-linux-x86_64-cuda-cuda12.tar.gz",
+                    "https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-q4-lite-0.1.93-linux-x86_64-cuda-cuda12.tar.gz",
                 )
-                self.assertEqual(fb_name, "strata-q4-lite-0.1.89-linux-x86_64-cuda-cuda12.tar.gz")
+                self.assertEqual(fb_name, "strata-q4-lite-0.1.93-linux-x86_64-cuda-cuda12.tar.gz")
 
     def test_02_strata_cuda_mode_forces_cuda12_on_a100_h100_v100(self):
         from core.model_catalog import DEFAULT_LLAMA_TAG
@@ -9408,9 +9415,10 @@ class V025StrataAndQwen4EngramTests(unittest.TestCase):
             ns = self._load_worker_ns({"engine": "strata"}, td)
             select_fn = ns["_select_strata_cuda_mode"]
 
-            self.assertEqual(select_fn("580.65", "NVIDIA A100-SXM4-40GB")[0], "cuda12")
-            self.assertEqual(select_fn("590.10", "NVIDIA H100 80GB HBM3")[0], "cuda12")
-            self.assertEqual(select_fn("590.10", "NVIDIA H200")[0], "cuda12")
+            # Strata 0.1.93 cuda13 includes sm_75/80/86/89/90/120; only V100 (sm_70) needs cuda12
+            self.assertEqual(select_fn("580.65", "NVIDIA A100-SXM4-40GB")[0], "cuda13")
+            self.assertEqual(select_fn("590.10", "NVIDIA H100 80GB HBM3")[0], "cuda13")
+            self.assertEqual(select_fn("590.10", "NVIDIA H200")[0], "cuda13")
             self.assertEqual(select_fn("585.00", "Tesla V100-SXM2-16GB")[0], "cuda12")
             self.assertEqual(select_fn("580.65", "Tesla T4")[0], "cuda13")
             self.assertEqual(select_fn("580.65", "NVIDIA L4")[0], "cuda13")
@@ -11169,9 +11177,9 @@ class MiniCPM5AndSlotSaveTests(unittest.TestCase):
         self.assertEqual(free_cfg["ctx_size"], 32768)
         self.assertEqual(free_cfg["kv_cache_type"], "q8_0")
         self.assertEqual(free_cfg["spec_type"], "draft-dspark")
-        self.assertEqual(free_cfg["mtp_draft_max"], 2)
+        self.assertEqual(free_cfg["mtp_draft_max"], 0)
         self.assertEqual(free_cfg["mtp_model_repo"], "openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF")
-        self.assertEqual(free_cfg["mtp_model_file"], "MiniCPM5-15B-A2.5B-DSpark.gguf")
+        self.assertEqual(free_cfg["mtp_model_file"], "")
         self.assertEqual(free_cfg["slot_save_path"], "/tmp/llama-kv-slots")
 
     def test_02_worker_minicpm5_sampling_slot_save_and_dflash2_allowlist(self):
@@ -11307,8 +11315,22 @@ class MiniCPM5AndSlotSaveTests(unittest.TestCase):
             self.assertEqual(plan["ctx_size"], 32768)
             self.assertEqual(plan["kv_cache_type"], "q8_0")
             self.assertEqual(plan["spec_type"], "draft-dspark")
-            self.assertEqual(plan["mtp_model_file"], "MiniCPM5-15B-A2.5B-DSpark.gguf")
+            self.assertEqual(plan["mtp_draft_max"], 0)
+            self.assertEqual(plan["mtp_model_file"], "")
             self.assertEqual(plan["slot_save_path"], "/tmp/llama-kv-slots")
+
+            plan_dspark = rm.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free1"],
+                    "model_repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+                    "quant": "Q4_K_M",
+                    "mtp_draft_max": 2,
+                }
+            )
+            self.assertEqual(plan_dspark["spec_type"], "draft-dspark")
+            self.assertEqual(plan_dspark["mtp_draft_max"], 2)
+            self.assertEqual(plan_dspark["mtp_model_file"], "MiniCPM5-15B-A2.5B-DSpark.gguf")
 
             plan_off = rm.validate_deploy_request(
                 {
@@ -11325,6 +11347,256 @@ class MiniCPM5AndSlotSaveTests(unittest.TestCase):
         self.assertIn('value="minicpm5_15b"', html_txt)
         self.assertIn("minicpm5_15b", js_txt)
         self.assertIn("openbmb/MiniCPM5-15B-A2.5B-GGUF", js_txt)
+
+
+class V0213VerifiedImprovementsTests(unittest.TestCase):
+    """Red-first TDD tests for v0.2.13 grounded in Free T4 four-quadrant / Muse RCO / Unbound v2.0 verification."""
+
+    def test_01_parse_gguf_siblings_paired_rco_and_skip_comparison(self):
+        from core.model_catalog import parse_gguf_siblings
+
+        unbound = parse_gguf_siblings(
+            "nokeepai/Qwen4-35B-A3B-Unbound-GGUF",
+            [
+                "IQ2_M/Qwen4-35B-A3B-Unbound-IQ2_M-00001-of-00002.gguf",
+                "IQ2_M/Qwen4-35B-A3B-Unbound-IQ2_M-00002-of-00002.gguf",
+                "IQ2_M-Paired/Qwen4-35B-A3B-Unbound-IQ2_M-Paired-00001-of-00002.gguf",
+                "IQ2_M-Paired/Qwen4-35B-A3B-Unbound-IQ2_M-Paired-00002-of-00002.gguf",
+                "RCO-IQ3_XXS/Qwen4-35B-A3B-Unbound-RCO-IQ3_XXS-00001-of-00002.gguf",
+                "RCO-IQ3_XXS/Qwen4-35B-A3B-Unbound-RCO-IQ3_XXS-00002-of-00002.gguf",
+                "RCO-IQ3_S/Qwen4-35B-A3B-Unbound-RCO-IQ3_S-00001-of-00002.gguf",
+                "RCO-IQ3_S/Qwen4-35B-A3B-Unbound-RCO-IQ3_S-00002-of-00002.gguf",
+                "MTP/mtp-Qwen4-35B-A3B-Unbound-Q8_0.gguf",
+            ],
+        )
+        self.assertEqual(
+            [q["id"] for q in unbound["quants"]],
+            ["IQ2_M", "IQ2_M-Paired", "RCO-IQ3_S", "RCO-IQ3_XXS"],
+        )
+
+        atomic_std = parse_gguf_siblings(
+            "AtomicChat/Muse-Glimmer-1.5-30B-GGUF",
+            [
+                "Muse-Glimmer-1.5-30B-RCO-10650M-IQ3_S_RCO.gguf",
+                "Muse-Glimmer-1.5-30B-RCO-9800M-IQ2_XXS_RL.gguf",
+                "Muse-Glimmer-1.5-30B-GSQ-RCO-7460M-IQ2_XXS_XS.gguf",
+                "comparison/Muse-Glimmer-1.5-30B-GSQ-RCO-10650M-IQ3_S_GSQ.gguf",
+                "comparison/Muse-Glimmer-1.5-30B-RCO-7460M-IQ2_XXS_RXS.gguf",
+                "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+                "mmproj-Muse-Glimmer-1.5-30B-F16.gguf",
+            ],
+        )
+        std_ids = [q["id"] for q in atomic_std["quants"]]
+        self.assertIn("RCO-10650M-IQ3_S_RCO", std_ids)
+        self.assertIn("RCO-9800M-IQ2_XXS_RL", std_ids)
+        self.assertIn("GSQ-RCO-7460M-IQ2_XXS_XS", std_ids)
+        self.assertFalse(any("comparison" in qid.lower() for qid in std_ids))
+        self.assertEqual(len(std_ids), 3)
+
+    def test_02_catalog_unbound_v20_and_atomic_muse_rco_presets(self):
+        from core.model_catalog import (
+            MODEL_PRESETS,
+            SCENARIO_PRESETS,
+            build_codex_model_catalog,
+        )
+
+        presets = {p["id"]: p for p in MODEL_PRESETS}
+        unbound = presets["nokeepai-qwen4-unbound-v12"]
+        self.assertIn("v2.0", unbound["label"])
+        self.assertIn("v2.0", unbound["notes"])
+        self.assertIn("Stock", unbound["notes"])
+        self.assertIn("v1.4", unbound["notes"])
+        self.assertEqual(unbound["default_quant_free"], "IQ2_M")
+        ub_qids = [q["id"] for q in unbound["quants"]]
+        self.assertIn("IQ2_M-Paired", ub_qids)
+        self.assertIn("RCO-IQ3_XXS", ub_qids)
+
+        q4_sc = next(s for s in SCENARIO_PRESETS if s["id"] == "qwen4_fast_uncensored")
+        self.assertIn("Unbound v2.0", q4_sc["desc"])
+        self.assertNotIn("Unbound v1.2", q4_sc["desc"])
+
+        codex_unbound = next(m for m in build_codex_model_catalog()["models"] if m["slug"] == "qwen4-35b-a3b-unbound")
+        self.assertIn("v2.0", codex_unbound["display_name"])
+
+        self.assertIn("atomicchat-muse-glimmer-15-30b", presets)
+        std_mg = presets["atomicchat-muse-glimmer-15-30b"]
+        self.assertEqual(std_mg["repo_id"], "AtomicChat/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual(std_mg["default_quant_free"], "IQ3_XXS")
+        self.assertIn("RCO-10650M-IQ3_S_RCO", [q["id"] for q in std_mg["quants"]])
+
+        unc_mg = presets["atomicchat-muse-glimmer-15-30b-uncensored"]
+        self.assertEqual(unc_mg["default_quant_free"], "IQ3_XXS")
+        self.assertIn("RCO-10650M-IQ3_S_RCO", [q["id"] for q in unc_mg["quants"]])
+
+        mc5 = presets["openbmb-minicpm5-15b-a25b"]
+        self.assertEqual(mc5["default_mtp_draft_max"], 0)
+        self.assertNotIn("80.7 / 对话 71.1", mc5["label"])
+
+    def test_03_remote_worker_minicpm5_mtp_tags_vram_guard_health_timeout_and_strata_flags(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        src = build_remote_worker_script({"model_alias": "test"})
+        self.assertIn('"minicpm5" in low_mr', src)
+        self.assertIn('mtp_tag = f"DFlash-2 n={mtp_draft_max}"', src)
+        self.assertIn('mtp_tag = f"DSpark n={mtp_draft_max}"', src)
+        self.assertIn('mtp_tag = f"EAGLE-3 n={mtp_draft_max}"', src)
+        self.assertIn('{"qwen3.6", "inkling2", "muse_glimmer"}', src)
+        self.assertIn('health_timeout_sec = 300 if (use_mtp and cfg_spec_type in {"draft-dspark", "draft-dflash2"}) else 240', src)
+        self.assertIn("for sec in range(health_timeout_sec):", src)
+
+        ns: Dict[str, Any] = {"__name__": "__test_v0213_strata__"}
+        exec(compile(src, "<remote_worker_v0213>", "exec"), ns)
+        build_cfg = ns["_build_custom_strata_run_config"]
+        with tempfile.TemporaryDirectory() as td:
+            _, cfg_unified = build_cfg(
+                strata_home=td,
+                exe_path="/tmp/strata",
+                pack_path="/tmp/models/Qwen4-35B-A3B-Unbound-Compact.strata",
+                ple_path="/tmp/models/Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+                mtp_path="",
+                vision_path="",
+                tokenizer_dir="/tmp/models/tokenizer",
+                model_alias="qwen4-35b-a3b-unbound",
+                ctx_size=16384,
+                kv_cache_type="q4_0",
+            )
+            self.assertIn("--native", cfg_unified["args"])
+            self.assertIn("--max-context", cfg_unified["args"])
+            self.assertNotIn("--model", cfg_unified["args"])
+            self.assertNotIn("--max-ctx", cfg_unified["args"])
+
+    def test_04_frontend_copy_fixes_and_minicpm5_dspark_toggle(self):
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("80.7 / 对话 71.1 tok/s（无草稿）", js_txt)
+        self.assertNotIn("80.7 / 对话 71.1 tok/s", html_txt)
+        self.assertNotIn("Unbound v1.2", js_txt)
+        self.assertNotIn("Unbound v1.2", html_txt)
+        self.assertIn("Unbound v2.0", js_txt)
+        self.assertIn("Unbound v2.0", html_txt)
+        self.assertIn("toggle-minicpm5-dspark", html_txt)
+        self.assertIn("toggle-minicpm5-dspark", js_txt)
+        self.assertIn("RCO-10650M", html_txt)
+
+    def test_05_review_fixes_dspark_optin_comparison_skip_and_ui_consistency(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+        from core.runtime_manager import RuntimeManager
+
+        # 1) Explicit mtp_model_file for MiniCPM5 DSpark with omitted mtp_draft_max must enable n=2
+        with tempfile.TemporaryDirectory() as td:
+            rm = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            plan_explicit = rm.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free1"],
+                    "model_repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+                    "quant": "Q4_K_M",
+                    "mtp_model_file": "MiniCPM5-15B-A2.5B-DSpark.gguf",
+                }
+            )
+            self.assertEqual(plan_explicit["spec_type"], "draft-dspark")
+            self.assertEqual(plan_explicit["mtp_draft_max"], 2)
+            self.assertEqual(plan_explicit["mtp_model_file"], "MiniCPM5-15B-A2.5B-DSpark.gguf")
+
+            plan_explicit_zero = rm.validate_deploy_request(
+                {
+                    "mode": "free",
+                    "accounts": ["free1"],
+                    "model_repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+                    "quant": "Q4_K_M",
+                    "mtp_model_file": "MiniCPM5-15B-A2.5B-DSpark.gguf",
+                    "mtp_draft_max": 0,
+                }
+            )
+            self.assertEqual(plan_explicit_zero["mtp_draft_max"], 0)
+
+        # 2) remote_qwen4_worker _resolve_gguf_shards & llama.cpp scan must skip comparison/
+        src = build_remote_worker_script({"model_alias": "muse-glimmer-1.5-30b"})
+        self.assertIn('"/comparison/"', src)
+        self.assertIn("DFlash-2 首次推理预热约 30–90s", src)
+        ns: Dict[str, Any] = {"__name__": "__test_v0213_comp__"}
+        exec(compile(src, "<remote_worker_v0213_comp>", "exec"), ns)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "comparison").mkdir()
+            (p / "comparison" / "Muse-Glimmer-1.5-30B-GSQ-RCO-10650M-IQ3_S_GSQ.gguf").write_bytes(b"x")
+            (p / "Muse-Glimmer-1.5-30B-RCO-10650M-IQ3_S_RCO.gguf").write_bytes(b"x")
+            s1, _ = ns["_resolve_gguf_shards"](td, "GSQ-RCO-10650M-IQ3_S_GSQ")
+            self.assertNotIn("comparison", s1.lower())
+            self.assertTrue(s1.endswith("Muse-Glimmer-1.5-30B-RCO-10650M-IQ3_S_RCO.gguf"))
+
+        # 3) Frontend consistency: pure-text vision disable, knownScenarioRepos, DSpark/EAGLE-3 labels, TTFT ~0.5s
+        html_txt = (TOOL_ROOT / "src" / "static" / "index.html").read_text(encoding="utf-8")
+        js_txt = (TOOL_ROOT / "src" / "static" / "app.js").read_text(encoding="utf-8")
+        cat_txt = (TOOL_ROOT / "src" / "core" / "model_catalog.py").read_text(encoding="utf-8")
+        self.assertIn('["gpt_oss_20b", "lfm25_24b", "minicpm5_15b"]', js_txt)
+        for repo_slug in (
+            "atomicchat/muse-glimmer-1.5-30b-gguf",
+            "atomicchat/muse-glimmer-1.5-30b-uncensored-gguf",
+            "bartowski/muse-glimmer-1.5-30b-gguf",
+            "unsloth/muse-glimmer-1.5-30b-gguf",
+            "ista-daslab/qwen4-35b-a3b-gsq-rco-gguf",
+        ):
+            self.assertIn(f'"{repo_slug}"', js_txt)
+        self.assertIn("DSpark n=", js_txt)
+        self.assertIn("EAGLE-3 n=", js_txt)
+        self.assertNotIn("首字 <0.5s", cat_txt)
+        self.assertNotIn("首字 <0.5s", js_txt)
+        self.assertNotIn("首字 &lt;0.5s", html_txt)
+
+    def test_06_strata_v0241_explicit_ple_io_mmap(self):
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        src = build_remote_worker_script({"engine": "strata", "strata_ple_mode": "mmap"})
+        ns: Dict[str, Any] = {"__name__": "__test_strata_ple_io_v0241__"}
+        exec(compile(src, "<remote_worker_ple_io_v0241>", "exec"), ns)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            cfg_p = home / "strata-qwen4-35b-a3b-compact.json"
+            cfg_p.write_text(
+                json.dumps(
+                    {
+                        "exe": "component:strata-q4-lite",
+                        "args": [
+                            "--native", "/m/Compact.gguf",
+                            "--ple-io", "direct",
+                            "--max-context", "16384",
+                        ],
+                        "tokenizer": "/m/tokenizer",
+                        "model_name": "qwen4-35b-a3b-compact",
+                        "arch": "qwen4exp_q4_lite",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # mmap mode must explicitly pass ["--ple-io", "mmap"] (Strata 0.1.93 ignores STRATA_Q4_PLE_IO)
+            _, c_mmap = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b-unbound", "k", strata_ple_mode="mmap"
+            )
+            idx = c_mmap["args"].index("--ple-io")
+            self.assertEqual(c_mmap["args"][idx + 1], "mmap")
+            self.assertNotIn("direct", c_mmap["args"])
+            self.assertNotIn("--ple-ram", c_mmap["args"])
+
+            # Idempotent on second call
+            _, c_mmap2 = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b-unbound", "k", strata_ple_mode="mmap"
+            )
+            self.assertEqual(c_mmap2["args"].count("--ple-io"), 1)
+
+            # Switching to ram replaces --ple-io mmap with --ple-ram
+            _, c_ram = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b-unbound", "k", strata_ple_mode="ram"
+            )
+            self.assertIn("--ple-ram", c_ram["args"])
+            self.assertNotIn("--ple-io", c_ram["args"])
+
+            # Switching to auto strips both
+            _, c_auto = ns["_locate_and_patch_strata_run_config"](
+                str(home), "qwen4-35b-a3b-unbound", "k", strata_ple_mode="auto"
+            )
+            self.assertNotIn("--ple-ram", c_auto["args"])
+            self.assertNotIn("--ple-io", c_auto["args"])
 
 
 if __name__ == "__main__":

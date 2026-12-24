@@ -4,6 +4,42 @@
 
 ---
 
+## v0.2.13 (2026-12-24) — 对齐 `Strata v0.2.41 (engine 0.1.93)` 并修复 `--ple-io mmap` 显式透传、升级 `Unbound v2.0`、调整 `MiniCPM5` 默认免预热直答与双仓接入 `Muse Glimmer 1.5 RCO-10650M`
+
+### 1. 抓出并修好 `Strata v0.2.41 (engine 0.1.93)` 暗回退慢速 `--ple-io direct` 的真实大坑
+- **大白话**：以前我们只在环境变量里写了 `STRATA_Q4_PLE_IO=mmap` 并把 `setup.py` 生成的 `--ple-io direct` 删掉，以为引擎就会乖乖走 `mmap`。在免费 T4 上跑 **`Strata v0.2.41 (engine 0.1.93)`** 真机日志实锤后发现：**它根本不理那个环境变量，照样回退成慢速 `direct` 模式（随机 4K 读仅 `10 MB/s`，还疯狂报警可能触发看门狗超时！）**。改成在启动参数里明写 `--ple-io mmap` 后，告警彻底消失、**启动时间从 `76.1s` 骤降到 `56.1s`（快 `26.4%`）**；而且在同样关闭思考模式下比 `llama.cpp IQ2_M` 对话快 **`38%–70%`**、代码快 **`14%–36%`**、还省了 **`~1.62–1.70 GiB` 显存**，12.7 GiB 内存机器拉到 `15.7K` 上下文也稳稳剩 `5.5 GiB` 内存不爆。
+- **技术细节**：
+  - `src/core/remote_qwen4_worker.py` 的 `_locate_and_patch_strata_run_config()` 在 `ple_mode == "mmap"` 时显式追加 `["--ple-io", "mmap"]`（切换 `ram` / `auto` 时幂等剥离并清理 `--ple-ram`）；
+  - 离线硬编码回退从 `v0.2.37 / 0.1.89` 升级至 **`v0.2.41 / 0.1.93`**；鉴于 `0.1.93 cuda13` 已包含 `sm_75/80/86/89/90/120`（仅缺 `V100` 的 `sm_70`），`_select_strata_cuda_mode()` 收窄为仅 `V100` 强走 `cuda12`；
+  - `_build_custom_strata_run_config()` 适配统一 `strata` 可执行文件的 `--native` / `--max-context` 参数名（注：仅影响 `engram_prec in {"q8_0", "bf16"}` 或 `setup.py` 失败时的直启回退分支，该分支仍待实机进一步核验，Strata 保持 Beta）；
+  - **Free T4 同口径实测对比**（`Unbound v2.0 Compact.strata`, `enable_thinking: False`, `16K k8v4`, `STRATA_SM75_PERF=1`）：
+    - 仅环境变量 `STRATA_Q4_PLE_IO=mmap`（修复前）：触发 `--ple-io direct measures slow here (2463 rows/s, ~10 MB/s)` 告警，启动 `76.12s`，预填 `34.8s (247 MB/s)`；
+    - 显式 `--ple-io mmap`（修复后）：**0 告警**，启动 **`56.05s`**，预填 **`27.9s (307 MB/s)`**，对话 **`38.5–48.3 tok/s`**、代码 **`51.5–63.5 tok/s`**，显存 `11891–11969 MiB`（`11.61–11.69 GiB`）；
+    - 多轮递增上下文（Free `12.7 GiB` RAM）：`5360` tok (`pp=566.8`, `tg=52.2`, `min_avail=5889 MiB`) → `10299` tok (`pp=857.2`, `tg=54.0`, `min_avail=5769 MiB`) → `15675` tok (`pp=835.1`, `tg=49.9`, `min_avail=5660 MiB`, `vram=11969 MiB`, 零 OOM)。
+
+### 2. `Qwen4-35B-A3B Unbound` 升级至 **`v2.0`**（GGUF + Strata）并修复新量化名解析正则
+- **大白话**：上游 `nokeepai/Unbound` 发布了 `v2.0` 大更新（GGUF 与 Strata 同步），我们保留了旧配置 ID 兼容不让老配置失效，默认继续用免费 T4 更省 `306 MiB` 显存的 `IQ2_M`，同时新增了 **`IQ2_M-Paired`**（Free 可选）和 **`RCO-IQ3_XXS`**（Pro L4 可选）。特别注明官方宣传的 `BFCL +7pp` 等数据是相对 **Stock 原版 Qwen4**，而不是相对 `v1.4`（相对 `v1.4`：`BFCL-100 93→95`、`Benign Helpful 10/24→19/24`，其余基本持平）。
+- **技术细节**：
+  - `src/core/model_catalog.py` 修复 `_QUANT_EXTRACT_RE` / `_QUANT_DIR_RE` 与 `parse_gguf_siblings()`，完整解析 `IQ2_M-Paired`、`RCO-IQ3_XXS`、`RCO-IQ3_S`、`RCO-10650M-IQ3_S_RCO`、`RCO-9800M-IQ2_XXS_RL` 并过滤 `comparison/`；
+  - `src/core/remote_qwen4_worker.py` 两处本地 GGUF 扫描（`_resolve_gguf_shards` 与 `all_ggufs`）同步跳过 `comparison/`；
+  - **Free T4 实测**（`b13171`, `k8v4`, `enable_thinking: False`）：`IQ2_M` 峰值 `13593 MiB`，对话 `27.92–28.48` / 代码 `45.04–46.75 tok/s` / `tool_calls` PASS；`IQ2_M-Paired` 峰值 `13899 MiB`（`+306 MiB`），对话 `28.40–29.07` / 代码 `44.05–46.69 tok/s` / `tool_calls` PASS；对比同口径 `cache_n=0` 历史 `v1.2`（`26.58 / 36.62`）不掉速且代码更快。
+
+### 3. `MiniCPM5-15B-A2.5B` 改为默认免预热直答（关 `DSpark`），纠偏速度文案与首字延迟
+- **大白话**：四象限真机复测揭开了两个关键事实：① 开 `DSpark n=2` 只加速模板化代码（`+19%–24%`），但会把**中文自由对话拖慢 `25%–42%`**，还平白增加 **`64–70s` 首字专属预热**和首次 `10K` 长文 `8–12s` 卡顿；② 之前 UI 误把开 `DSpark` 的 `80.7` 标成了`（无草稿）`。现在默认改为**关闭 `DSpark`**：开聊首字只要 **`~0.5s`**、对话稳跑 **`64–68 tok/s`**、代码 **`64–66 tok/s`**；想要极限代码补全依然可以一键勾选开启 `DSpark n=2`（调用方显式传 `dspark` 文件且省略 `n` 时仍自动启用 `n=2`）。
+- **技术细节**：
+  - `src/core/model_catalog.py` 将 `MiniCPM5` 默认 `default_mtp_draft_max` 改为 `0`，纠偏 `首字 <0.5s` → `首字 ~0.5s`（实测 `488.74 ms / 524.69 ms`）；`src/core/runtime_manager.py` 保留显式传入 `dspark` 文件时的 `n=2` 默认；
+  - `src/static/app.js` 禁用纯文本 `minicpm5_15b` 的 `#simple-vision-toggle`，纠偏 `L840` 文案，补齐 `renderRuntime()` / `renderBenchmarks()` 对 `DSpark` / `EAGLE-3` 标签展示及 `isInklingDspark` 对 `minicpm5` 的识别；
+  - `remote_qwen4_worker.py` 兜底 `model_family` 识别补齐 `minicpm5`，`mtp_tag` 区分 `draft-dflash2`/`draft-dspark`/`draft-eagle3`，`DSpark`/`DFlash-2` `/health` 超时放宽至 **`300s`** 并补齐 `spec_warmup_hint`；
+  - **保持 `DEFAULT_LLAMA_TAG = "b13171"`**：四象限反序实测证明共享 T4 单轮顺序抖动达 `±10%–20%`，待上游合入 `#35512`/`#34944` 出包后再做 A-B-B-A 交错复测；`--slot-save-path` 四组全部稳定秒级恢复（净提速 **`46.6×–89.5×`**）。
+
+### 4. 双仓接入 `Muse Glimmer 1.5 RCO-10650M` 实验档 & 工程卫生清理
+- **大白话**：不仅无审查版，`AtomicChat` 标准版 `Muse-Glimmer-1.5-30B-GGUF` 也同步上架了更省显存精度更高的 `RCO-10650M-IQ3_S_RCO`（`9.919 GiB`）。两版现在都放进实验区可选档位，免费 T4 峰值仅 `11.571 GiB`（稳进预算）；UI 如实标注“开 `DFlash-2 n=7` 代码提速 `+25%–65%`，但长思考/自由对话可能波动”。
+- **技术细节**：
+  - `src/core/model_catalog.py` 双仓新增 `RCO-10650M-IQ3_S_RCO`；`src/core/remote_qwen4_worker.py` `<=16500 MiB` 主动显存保护覆盖 `muse_glimmer`（`b=512, ub=256`）；`app.js` `knownScenarioRepos` 补齐 5 个缺失的 Muse Glimmer / ISTA 仓库；
+  - `tests/test_qwen4_studio.py` 新增 `V0213VerifiedImprovementsTests`（含 `test_06_strata_v0241_explicit_ple_io_mmap`），清理 2 条既有 `ResourceWarning: unclosed file`，全量 **243/243** 单元测试、`py_compile` 与 `node --check` 全部通过（**0 `ResourceWarning`**）。
+
+---
+
 ## v0.2.12 (2026-12-24) — 接入 `MiniCPM5-15B-A2.5B`（Free T4 实测代码 `80.7` / 对话 `71.1 tok/s`）、`--slot-save-path` 磁盘 KV 快照（净提速 `57.1×`）、修复 Strata 统一 `strata` 可执行文件定位与 `Muse Glimmer 1.5` 升至 `b13665`
 
 ### 1. 新增 `MiniCPM5-15B-A2.5B`（32K 极速工具调用主力 · 实测敲定 `DSpark n=2`）

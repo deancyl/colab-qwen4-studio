@@ -776,7 +776,8 @@ class RuntimeManager:
                     mtp_model_file = ""
         if mtp_model_file and ("dspark" in mtp_model_file.lower()):
             spec_type = "draft-dspark"
-            mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), default_mtp), 7))
+            dspark_default_n = default_mtp if default_mtp > 0 else (2 if payload.get("mtp_draft_max") is None else 0)
+            mtp_draft_max = max(0, min(_opt_int(payload.get("mtp_draft_max"), dspark_default_n), 7))
         elif mtp_model_file and ("dflash" in mtp_model_file.lower()):
             if model_family == "muse_glimmer":
                 spec_type = "draft-dflash2"

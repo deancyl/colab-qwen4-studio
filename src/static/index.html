@@ -464,7 +464,7 @@
                   <input id="qwen35-var-muse-glimmer-15" type="radio" name="qwen35-variant" value="muse_glimmer_15">
                   <span class="variant-radio-copy">
                     <strong>🧪 Muse Glimmer 1.5 30B 官方版（DFlash-2 · 实验）</strong>
-                    <small>预计质量 ★★★★★（DeepSWE 74.1% · 3-bit + DFlash-2） · 预计速度 25–48 tok/s（待实测）</small>
+                    <small>预计质量 ★★★★★（DeepSWE 74.1%） · 可选 RCO-10650M 峰值 11.6 GiB（代码 +25%–65%，长思考可能波动）</small>
                     <span class="variant-cap-tags">
                       <span class="cap-tag cap-ok">Codex 写文件</span>
                       <span class="cap-tag cap-ok">看图(2-bit)</span>
@@ -478,7 +478,7 @@
                   <input id="qwen35-var-muse-glimmer-15-uncensored" type="radio" name="qwen35-variant" value="muse_glimmer_15_uncensored">
                   <span class="variant-radio-copy">
                     <strong>🔓 Muse Glimmer 1.5 30B 无审查（AtomicChat · 0% 拒答 · 实验）</strong>
-                    <small>预计质量 ★★★★★（Top-1 89.97% · 3-bit + DFlash-2） · 预计速度 25–48 tok/s（待实测）</small>
+                    <small>预计质量 ★★★★★（0% 拒答） · 可选 RCO-10650M 峰值 11.6 GiB（代码 +25%–65%，长思考/自由对话可能波动）</small>
                     <span class="variant-cap-tags">
                       <span class="cap-tag cap-ok">Codex 写文件</span>
                       <span class="cap-tag cap-ok">看图(2-bit)</span>
@@ -492,11 +492,11 @@
                   <input id="qwen35-var-minicpm5" type="radio" name="qwen35-variant" value="minicpm5_15b">
                   <span class="variant-radio-copy">
                     <strong>⚡ MiniCPM5-15B-A2.5B（32K 极速工具 · 新主力）</strong>
-                    <small>预计质量 ★★★★☆（2.5B 激活 · 原生 tool_calls） · 实测代码 80.7 / 对话 71.1 tok/s</small>
+                    <small>默认无草稿：对话 64–68 / 代码 64–66 tok/s · 首字 ~0.5s（可选 DSpark 代码 70–79 tok/s）</small>
                     <span class="variant-cap-tags">
                       <span class="cap-tag cap-ok">Codex 写文件</span>
                       <span class="cap-tag cap-ok">32K 长文</span>
-                      <span class="cap-tag cap-info">DSpark n=2</span>
+                      <span class="cap-tag cap-info">可选 DSpark</span>
                       <span class="cap-tag">纯文本</span>
                     </span>
                   </span>
@@ -522,6 +522,13 @@
                   <small class="muted-text">T4 上建议先跑默认纯 MXFP4 基线，再勾选做同提示词 A/B 对比</small>
                 </label>
               </div>
+              <div id="wrap-minicpm5-dspark" class="strata-sub-row" hidden>
+                <label class="simple-toggle-chip" for="toggle-minicpm5-dspark">
+                  <input id="toggle-minicpm5-dspark" type="checkbox">
+                  <span>⚡ 启用 DSpark n=2 代码加速（默认关）</span>
+                  <small class="muted-text">代码加速至 70–79 tok/s（93.3%），但自由对话降至 39–48 tok/s 且首请求预热约 64–70s、10K 冷首段额外 8–12s</small>
+                </label>
+              </div>
             </fieldset>
 
             <fieldset id="wrap-qwen4-variant" class="qwen4-variant-group" hidden>
@@ -530,8 +537,8 @@
                 <label class="variant-radio-chip" for="qwen4-var-unbound">
                   <input id="qwen4-var-unbound" type="radio" name="qwen4-variant" value="unbound">
                   <span class="variant-radio-copy">
-                    <strong>⚡ Unbound v1.2 无审查（新推荐）</strong>
-                    <small>预计质量 ★★★★★（拒答 0.5% · 去 AI 味） · 实测 37–50 tok/s</small>
+                    <strong>⚡ Unbound v2.0 无审查（新推荐）</strong>
+                    <small>预计质量 ★★★★★（拒答 0.5% · 相对 Stock Qwen4 BFCL +7pp） · 实测对话 28–29 / 代码 44–47 tok/s</small>
                     <span class="variant-cap-tags">
                       <span class="cap-tag cap-warn">无审查 0.5%</span>
                       <span class="cap-tag cap-ok">看图/截图</span>

@@ -1,5 +1,18 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.13 (2026-12-24) — 对齐 `Strata v0.2.41 (0.1.93)` 与显式 `--ple-io mmap` 修复、升级 `Unbound v2.0`、`MiniCPM5` 默认免预热直答与 `Muse Glimmer 1.5 RCO-10650M` 双仓接入
+- **Strata `v0.2.41 (engine 0.1.93)` 实机探针与真实 Bug 修复**（`src/core/remote_qwen4_worker.py`）：
+  - Free T4 实测证实 `0.1.93` **忽略环境变量 `STRATA_Q4_PLE_IO=mmap`**，剥离 `--ple-io direct` 后仍回退默认 `direct`（报 `2463 rows/s, ~10 MB/s` 慢速告警，启动 `76.12s`）；
+  - 在 `_locate_and_patch_strata_run_config()` 中改为显式注入 `["--ple-io", "mmap"]`（切换 `ram`/`auto` 幂等清理），实测消除告警且启动降至 **`56.05s`（`-26.4%`）**；
+  - 同口径 `enable_thinking: False` 实测 `Compact.strata`：对话 **`38.5–48.3`** / 代码 **`51.5–63.5 tok/s`**，显存 **`11891–11969 MiB`**；递增上下文至 **`15675` tok** 零 OOM、`min_avail=5660 MiB`；
+  - 离线回退升至 `v0.2.41 / 0.1.93`，`cuda12` 守卫收窄为仅 `V100` (`sm_70`)；`_build_custom_strata_run_config()` 对统一 `strata` 切换 `--native`/`--max-context`（该直启回退路径仍待实机核验，Strata 保持 Beta）。
+- **`Unbound v2.0` 与正则/扫描修复**（`model_catalog.py` / `remote_qwen4_worker.py` / `app.js` / `index.html`）：
+  - 修复 `_QUANT_EXTRACT_RE` / `_QUANT_DIR_RE` / `parse_gguf_siblings()` 并在 Worker 两处 `os.walk` 中过滤 `comparison/`；升级 `Unbound v2.0`（保留 `id` 兼容，严格区分 `vs Stock` 与 `vs v1.4` 口径），Free 默认维持 `IQ2_M`（`13593 MiB`），新增 `IQ2_M-Paired`（`13899 MiB`）与 `RCO-IQ3_XXS`。
+- **`MiniCPM5` 四象限复测与前端修正**：
+  - 默认 `default_mtp_draft_max: 0`（对话 `64–68` / 代码 `64–66 tok/s`，首字 `~0.5s`），显式传 `dspark` 文件省略 `n` 时仍默认 `n=2`（代码 `70–79 tok/s`，对话降速 `25–42%`，首字 `64–70s`）；保持 `DEFAULT_LLAMA_TAG = "b13171"`；
+  - 修复 `app.js` `L840` 误标`（无草稿）`、纯文本视觉开关禁用、`knownScenarioRepos` 缺 5 个仓库、`DSpark`/`EAGLE-3` 遥测标签、`minicpm5` 兜底识别、`muse_glimmer` 主动显存保护及 `DSpark`/`DFlash-2` `300s` `/health` 超时与预热提示；双仓新增 `Muse Glimmer 1.5 RCO-10650M-IQ3_S_RCO`。
+- **验证**：`V0213VerifiedImprovementsTests`（含 `test_06_strata_v0241_explicit_ple_io_mmap` 红→绿），全量 **243/243** 单测通过（**0 `ResourceWarning`**），`py_compile` 与 `node --check` 全部通过；全部 5 个 Colab 账号经双重核验归零。
+
 ## v0.2.12 (2026-12-24) — 接入 `MiniCPM5-15B-A2.5B`、`--slot-save-path` 磁盘 KV 快照、Strata `strata` 统一二进制修复与 `Muse Glimmer b13665`
 - **MiniCPM5-15B-A2.5B 全闭环实测与接入**（`model_catalog.py` / `runtime_manager.py` / `remote_qwen4_worker.py` / `index.html` / `app.js`）：
   - 新增 `minicpm5` 家族识别、`openbmb-minicpm5-15b-a25b`、`minicpm5-15b-dspark` 与 `qwen_agent_cn` 卡片，修复 `is_compatible_external_mtp()` 对 `minicpm5` 与 `inkling2` 的 DSpark 跨族隔离；

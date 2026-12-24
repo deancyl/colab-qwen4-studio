@@ -652,10 +652,10 @@ def _select_strata_cuda_mode(driver_version, gpu_name=""):
         return ("fallback", f"当前 Colab 节点驱动版本过旧（{raw} < 575.51），自动回退至 llama.cpp 继续部署")
     gpu_raw = str(gpu_name or "").strip()
     gpu_up = gpu_raw.upper()
-    if any(tok in gpu_up for tok in ("A100", "H100", "H200", "V100")):
+    if "V100" in gpu_up:
         return (
             "cuda12",
-            f"检测到 {gpu_raw}（Strata CUDA 13 引擎包缺少 sm_80/sm_90 内核），自动启用 Strata CUDA 12 兼容引擎 (STRATA_CUDA=12)",
+            f"检测到 {gpu_raw}（Strata CUDA 13 引擎包缺少 sm_70 内核），自动启用 Strata CUDA 12 兼容引擎 (STRATA_CUDA=12)",
         )
     if drv >= (580, 65):
         return ("cuda13", f"节点驱动 {raw} >= 580.65，启用 Strata 默认 CUDA 13 引擎")
@@ -775,10 +775,10 @@ def _find_strata_q4_lite_exe(strata_home):
 
 
 def _resolve_strata_q4_lite_asset_url(cuda_mode="cuda13"):
-    """Resolve latest Linux x86_64 CUDA strata-q4-lite tarball URL via strata-feed.json -> recent releases -> v0.2.37 fallback."""
+    """Resolve latest Linux x86_64 CUDA strata-q4-lite tarball URL via strata-feed.json -> recent releases -> v0.2.41 fallback."""
     cm = "cuda12" if str(cuda_mode or "").strip().lower() == "cuda12" else "cuda13"
     suffix = f"-linux-x86_64-cuda-{cm}.tar.gz"
-    fallback = f"https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89{suffix}"
+    fallback = f"https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-q4-lite-0.1.93{suffix}"
     headers = {"User-Agent": "colab-qwen4-studio"}
 
     def _ver_key(ver_text, fallback_text=""):
@@ -952,10 +952,14 @@ def _build_custom_strata_run_config(
     if tier_low not in {"compact", "balanced", "ultra"}:
         tier_low = "compact"
     canonical_model_name = f"qwen4-35b-a3b-{tier_low}"
+    exe_base = os.path.basename(str(exe_path or "")).lower()
+    is_unified_strata = exe_base in {"strata", "strata.exe"}
+    model_flag = "--native" if is_unified_strata else "--model"
+    ctx_flag = "--max-context" if is_unified_strata else "--max-ctx"
     args = [
-        "--model", str(pack_path),
+        model_flag, str(pack_path),
         "--ple-gguf", str(ple_path),
-        "--max-ctx", str(int(ctx_size)),
+        ctx_flag, str(int(ctx_size)),
     ]
     kv_low = str(kv_cache_type or "").strip().lower()
     if kv_low in {"q8_0", "int8", "f16", "fp16", "k8v4"}:
@@ -1193,6 +1197,7 @@ def _resolve_gguf_shards(repo_model_dir, quant):
             or "/mtp/" in f"/{rel_dir}/"
             or "/dspark/" in f"/{rel_dir}/"
             or "/dflash/" in f"/{rel_dir}/"
+            or "/comparison/" in f"/{rel_dir}/"
         ):
             continue
         for fn in fnames:
@@ -1449,6 +1454,9 @@ def _locate_and_patch_strata_run_config(
 
         if ple_mode == "ram":
             cleaned_args.append("--ple-ram")
+        elif ple_mode == "mmap":
+            # Strata v0.2.41 (engine 0.1.93) ignores STRATA_Q4_PLE_IO=mmap and keeps default direct (2463 rows/s)
+            cleaned_args.extend(["--ple-io", "mmap"])
 
         if draft_mode == "dflash2":
             cfg["drafting"] = "dflash2"
@@ -1986,7 +1994,7 @@ def _run_strata_pro_beta(
                 except Exception:
                     pass
                 if is_third_party_pack:
-                    # Smooth fallback to direct strata-q4-lite (latest resolved, offline v0.2.34/0.1.84) if main-engine prep fails (e.g. tight disk)
+                    # Smooth fallback to direct strata-q4-lite (latest resolved, offline v0.2.41/0.1.93) if main-engine prep fails (e.g. tight disk)
                     custom_direct_cfg_path, direct_err = _direct_q4_lite_launch()
                     if not direct_err and custom_direct_cfg_path:
                         prefer_substr = os.path.basename(custom_direct_cfg_path).lower()
@@ -2322,6 +2330,8 @@ def main():
                 model_family = "ling_mini"
             elif "muse-glimmer" in low_mr or "muse_glimmer" in low_mr:
                 model_family = "muse_glimmer"
+            elif "minicpm5" in low_mr or "minicpm-5" in low_mr or "minicpm_5" in low_mr:
+                model_family = "minicpm5"
             else:
                 model_family = "generic"
         is_qwen4 = bool(CFG.get("is_qwen4", model_family == "qwen4"))
@@ -2622,6 +2632,7 @@ def main():
                 or "/mtp/" in f"/{rel_dir}/"
                 or "/dspark/" in f"/{rel_dir}/"
                 or "/dflash/" in f"/{rel_dir}/"
+                or "/comparison/" in f"/{rel_dir}/"
             ):
                 continue
             for fn in fnames:
@@ -2812,7 +2823,8 @@ def main():
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
-            for sec in range(240):
+            health_timeout_sec = 300 if (use_mtp and cfg_spec_type in {"draft-dspark", "draft-dflash2"}) else 240
+            for sec in range(health_timeout_sec):
                 if proc.poll() is not None:
                     return None, proc.returncode, _read_llama_log_tail(2000)
                 try:
@@ -2838,15 +2850,26 @@ def main():
                         mtp_tag = "MTP=已因MoE卸载自动关闭"
                     elif use_mtp and _is_ngram_spec(cfg_spec_type):
                         mtp_tag = f"{cfg_spec_type} n={mtp_draft_max}"
+                    elif use_mtp and cfg_spec_type == "draft-dflash2":
+                        mtp_tag = f"DFlash-2 n={mtp_draft_max}"
                     elif use_mtp and cfg_spec_type == "draft-dflash":
                         mtp_tag = f"DFlash n={mtp_draft_max}"
+                    elif use_mtp and cfg_spec_type == "draft-dspark":
+                        mtp_tag = f"DSpark n={mtp_draft_max}"
+                    elif use_mtp and cfg_spec_type == "draft-eagle3":
+                        mtp_tag = f"EAGLE-3 n={mtp_draft_max}"
                     else:
                         mtp_tag = f"MTP n={mtp_draft_max}" + ("(外挂)" if (use_mtp and use_ext_mtp and external_mtp_path) else "") if use_mtp else "标准解码"
                     moe_tag = f" · MoE缓存={eff_moe_mib}MiB" if eff_moe_mib > 0 else ""
+                    spec_warmup_hint = (
+                        " · 首次推理预热约 64–70s"
+                        if (use_mtp and cfg_spec_type == "draft-dspark")
+                        else (" · DFlash-2 首次推理预热约 30–90s" if (use_mtp and cfg_spec_type == "draft-dflash2") else "")
+                    )
                     load_pct = _asymptotic_pct(sec, tau=75.0, cap=96.0)
                     write_status(
                         "loading_model",
-                        f"正在加载权重至显存与 mmap（{mtp_tag} · KV={kv_cache_type}{moe_tag}{vram_part} · 已等待 {_format_eta(sec)}）...",
+                        f"正在加载权重至显存与 mmap（{mtp_tag} · KV={kv_cache_type}{moe_tag}{vram_part}{spec_warmup_hint} · 已等待 {_format_eta(sec)}）...",
                         llama_pid=proc.pid,
                         mtp_enabled=use_mtp,
                         ctx_size=use_ctx,
@@ -2862,12 +2885,12 @@ def main():
                         },
                     )
                 time.sleep(1)
-            return None, -1, "等待 llama-server /health 超时（240s）"
+            return None, -1, f"等待 llama-server /health 超时（{health_timeout_sec}s）"
 
-        # Proactive VRAM protection on 16GB (15.00 GiB) T4 for Qwen3.6 / Inkling-2 tight budget and vision+16K
+        # Proactive VRAM protection on 16GB (15.00 GiB) T4 for Qwen3.6 / Inkling-2 / Muse Glimmer tight budget and vision+16K
         init_ubatch = cfg_ubatch
         if stats["vram_total_mb"] and stats["vram_total_mb"] <= 16500:
-            if model_family in {"qwen3.6", "inkling2"}:
+            if model_family in {"qwen3.6", "inkling2", "muse_glimmer"}:
                 cfg_batch_size = min(cfg_batch_size, 512)
                 init_ubatch = min(init_ubatch, 256)
             elif enable_vision and ctx_size >= 16384:
@@ -2994,7 +3017,15 @@ def main():
         warm_intro = (
             "模型已载入，正在执行 1-token 内存热身（首次 Engram 分页可能需要 1~3 分钟）..."
             if is_qwen4
-            else "模型已载入，正在执行 1-token 快速热身（约 5~15 秒）..."
+            else (
+                "模型已载入，正在执行 1-token 预热（DSpark 首次推理预热约 64–70 秒）..."
+                if (mtp_enabled and cfg_spec_type == "draft-dspark")
+                else (
+                    "模型已载入，正在执行 1-token 预热（DFlash-2 首次推理预热可能需 30–90 秒）..."
+                    if (mtp_enabled and cfg_spec_type == "draft-dflash2")
+                    else "模型已载入，正在执行 1-token 快速热身（约 5~15 秒）..."
+                )
+            )
         )
         write_status(
             "warming_up",
