@@ -21,7 +21,7 @@ except (ImportError, ValueError):
     from core.storage_utils import create_safe_httpx_client  # type: ignore
 
 DEFAULT_MODEL_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
-DEFAULT_LLAMA_TAG = "b13171"
+DEFAULT_LLAMA_TAG = "b13721"
 DEFAULT_MMPROJ_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 DEFAULT_MMPROJ_FILE = "mmproj-F16.gguf"
 DEFAULT_MTP_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
@@ -54,7 +54,7 @@ DEFAULT_QWEN35_9B_REPO = "unsloth/Qwen3.5-9B-GGUF"
 DEFAULT_MINICPM5_15B_REPO = "openbmb/MiniCPM5-15B-A2.5B-GGUF"
 DEFAULT_MINICPM5_15B_DSPARK_REPO = "openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF"
 DEFAULT_MINICPM5_15B_DSPARK_FILE = "MiniCPM5-15B-A2.5B-DSpark.gguf"
-MUSE_GLIMMER_LLAMA_TAG = "b13665"
+MUSE_GLIMMER_LLAMA_TAG = "b13721"
 DEFAULT_MUSE_GLIMMER_PRO_REPO = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
 DEFAULT_MUSE_GLIMMER_FREE_REPO = "bartowski/Muse-Glimmer-1.5-30B-GGUF"
 DEFAULT_MUSE_GLIMMER_ATOMIC_REPO = "AtomicChat/Muse-Glimmer-1.5-30B-GGUF"
@@ -154,6 +154,8 @@ def is_compatible_external_mtp(model_repo: str, model_family: str, mtp_file: str
         return fam in {"inkling2", "minicpm5"}
     if "muse-glimmer" in mf or "muse_glimmer" in mf:
         return fam == "muse_glimmer"
+    if "eagle3" in mf or "gpt-oss" in mf or "gpt_oss" in mf:
+        return fam == "gpt_oss"
     return True
 
 
@@ -266,7 +268,7 @@ LORA_PRESETS: List[Dict[str, str]] = [
     {
         "id": "heretic-v2-lora",
         "repo": DEFAULT_LORA_REPO,
-        "file": "lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf",
+        "file": "v2/lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf",
         "label": "Heretic-v2 无审查 LoRA（199 MiB · ⚠️ 动态 MoE LoRA 降速 ~80%，仅作兼容保留）",
     },
 ]
@@ -566,7 +568,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         ],
         "mmproj_repo": DEFAULT_QWEN35_MTP_REPO,
         "mmproj_file": "mmproj-F16.gguf",
-        "notes": "Unsloth 官方内置 MTP 版（35.51B），llama.cpp b13171 原生支持 draft-mtp 投机加速且与视觉 --mmproj 共存，无 Qwen4 大表内存瓶颈。",
+        "notes": "Unsloth 官方内置 MTP 版（35.51B），llama.cpp b13721 原生支持 draft-mtp 投机加速且与视觉 --mmproj 共存，无 Qwen4 大表内存瓶颈。",
     },
     {
         "id": "qwen35-35b-a3b-heretic",
@@ -581,7 +583,6 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "default_mtp_draft_max": 3,
         "quants": [
             {"id": "i1-Q2_K", "label": "i1-Q2_K (12.34 GiB · Free T4 原生 MTP 完整保留)", "patterns": ["*i1-Q2_K*.gguf"]},
-            {"id": "i1-IQ2_M", "label": "i1-IQ2_M (11.5 GiB · Free T4 轻量档)", "patterns": ["*i1-IQ2_M*.gguf"]},
         ],
         "mmproj_repo": DEFAULT_QWEN35_HERETIC_STATIC_REPO,
         "mmproj_file": "Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved.mmproj-Q8_0.gguf",
@@ -603,7 +604,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
             {"id": "Q4_K_S", "label": "Q4_K_S (19.03 GiB · Pro L4/A100 高精度)", "patterns": ["*Q4_K_S*.gguf"]},
         ],
         "mmproj_repo": DEFAULT_QWEN35_HERETIC_PRO_REPO,
-        "mmproj_file": "mmproj-BF16.gguf",
+        "mmproj_file": "Qwen3.5-35B-A3B-uncensored-heretic-mmproj-BF16.gguf",
         "notes": "llmfan46 原生 MTP 保留版，适配 Pro L4 24GB 显存。",
     },
     {
@@ -838,6 +839,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "default_quant_pro": "UD-Q4_K_XL",
         "default_mtp_draft_max": 7,
         "default_mtp_repo": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_REPO,
+        "default_mtp_repo_pro": DEFAULT_MUSE_GLIMMER_PRO_REPO,
         "default_mtp_file_free": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_FILE,
         "default_mtp_file_pro": DEFAULT_MUSE_GLIMMER_DFLASH_PRO_FILE,
         "quants": [
@@ -849,7 +851,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         ],
         "mmproj_repo": DEFAULT_MUSE_GLIMMER_PRO_REPO,
         "mmproj_file": DEFAULT_MUSE_GLIMMER_MMPROJ_Q4_FILE,
-        "notes": "Meta 29.6B 稠密编程 Agent（DeepSWE v1.1 74.1% / Terminal-Bench 4.1 ~34.9%），3:1 局部滑动窗口 2048（关闭 --swa-full），自动路由 llama.cpp b13665 + draft-dflash2。",
+        "notes": "Meta 29.6B 稠密编程 Agent（DeepSWE v1.1 74.1% / Terminal-Bench 4.1 ~34.9%），3:1 局部滑动窗口 2048（关闭 --swa-full），自动路由 llama.cpp b13721 + draft-dflash2。",
     },
     {
         "id": "bartowski-muse-glimmer-15-30b",
@@ -866,6 +868,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "default_quant_pro": "IQ4_XS",
         "default_mtp_draft_max": 7,
         "default_mtp_repo": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_REPO,
+        "default_mtp_repo_pro": DEFAULT_MUSE_GLIMMER_PRO_REPO,
         "default_mtp_file_free": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_FILE,
         "default_mtp_file_pro": DEFAULT_MUSE_GLIMMER_DFLASH_PRO_FILE,
         "quants": [
@@ -894,6 +897,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "default_quant_pro": "IQ4_XS",
         "default_mtp_draft_max": 7,
         "default_mtp_repo": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_REPO,
+        "default_mtp_repo_pro": DEFAULT_MUSE_GLIMMER_PRO_REPO,
         "default_mtp_file_free": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_FILE,
         "default_mtp_file_pro": DEFAULT_MUSE_GLIMMER_DFLASH_PRO_FILE,
         "quants": [
@@ -921,6 +925,7 @@ MODEL_PRESETS: List[Dict[str, Any]] = [
         "default_quant_pro": "IQ4_XS",
         "default_mtp_draft_max": 7,
         "default_mtp_repo": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_REPO,
+        "default_mtp_repo_pro": DEFAULT_MUSE_GLIMMER_PRO_REPO,
         "default_mtp_file_free": DEFAULT_MUSE_GLIMMER_DFLASH_FREE_FILE,
         "default_mtp_file_pro": DEFAULT_MUSE_GLIMMER_DFLASH_PRO_FILE,
         "quants": [
@@ -994,7 +999,7 @@ SCENARIO_PRESETS: List[Dict[str, Any]] = [
         "title": "极速破百 · 纯对话与写作（100+ tok/s）",
         "subtitle": "预计质量 ★★★☆~★★★★☆ · 纯对话 / 写作 / 快速出片段",
         "speed_hint": "实测 125–135 tok/s（Ling-mini）· 预计 65–90 tok/s（ERNIE-4.5）",
-        "desc": "专为极限响应速度打造（已开零显存 ngram-simple 加速），适合问答、写作与轻量代码片段（非 Agent 写文件）。",
+        "desc": "专为极限响应速度打造（已开零显存 ngram-mod 加速），适合问答、写作与轻量代码片段（非 Agent 写文件）。",
         "default_vision": False,
         "supports_vision": False,
         "supports_uncensored": False,
@@ -1399,7 +1404,7 @@ def resolve_scenario_deploy_config(
                 q35_repo = DEFAULT_QWEN35_HERETIC_PRO_REPO
                 q35_quant = "Q3_K_M"
                 q35_mm_repo = DEFAULT_QWEN35_HERETIC_PRO_REPO
-                q35_mm_file = "mmproj-BF16.gguf"
+                q35_mm_file = "Qwen3.5-35B-A3B-uncensored-heretic-mmproj-BF16.gguf"
             else:
                 q35_repo = DEFAULT_QWEN35_HERETIC_I1_REPO
                 q35_quant = "i1-Q2_K"
@@ -1938,9 +1943,9 @@ def build_codex_model_catalog() -> Dict[str, Any]:
         ("gemma4-e4b-qat", "Gemma 4 E4B QAT (极速看图 + Codex · 32K)", "Google", 979, 32768, ["text", "image"], "Gemma 4 E4B 边缘多模态（Free T4 80–120 tok/s + 看图 + 32K + 官方 MTP）"),
         ("qwen3.5-9b", "Qwen3.5-9B (4-bit 看图 + Codex · 32K)", "Qwen", 978, 32768, ["text", "image"], "Qwen3.5-9B 原生多模态 4-bit 高精度（Free T4 32K + 零显存 ngram-mod 加速）"),
         ("gpt-oss-20b", "GPT-OSS-20B MXFP4 (Colab 32K Logic)", "OpenAI", 978, 32768, ["text"], "GPT-OSS-20B 原生 4-bit MoE（Free T4 32K 全显存逻辑推理，可选 EAGLE-3）"),
-        ("inkling-2-mini", "Inkling-2-Mini + DSpark (Agent 新王)", "Thinking Machines", 977, 16384, ["text", "image"], "Inkling-2-Mini 26.4B-A3.4B Looped MoE（SWE-bench 79.2% / MCP-Atlas 82.7%，Free T4 3-bit + DSpark 投机草稿）"),
-        ("muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B (DFlash-2 · 实验)", "Meta", 977, 32768, ["text", "image"], "Meta Muse Glimmer 1.5 30B 稠密编程 Agent（DeepSWE 74.1% · 3:1 滑动窗口 · b13665 + draft-dflash2）"),
-        ("muse-glimmer-1.5-30b-uncensored", "Muse Glimmer 1.5 30B 无审查 (AtomicChat · 实验)", "Meta / AtomicChat", 976, 32768, ["text", "image"], "AtomicChat 消融版（0% 拒答 · MMLU 持平 · b13665 + draft-dflash2）"),
+        ("inkling-2-mini", "Inkling-2-Mini + DSpark (Agent 新王)", "Thinking Machines", 977, 32768, ["text", "image"], "Inkling-2-Mini 26.4B-A3.4B Looped MoE（SWE-bench 79.2% / MCP-Atlas 82.7%，Free T4 3-bit + DSpark 投机草稿）"),
+        ("muse-glimmer-1.5-30b", "Muse Glimmer 1.5 30B (DFlash-2 · 实验)", "Meta", 977, 16384, ["text", "image"], "Meta Muse Glimmer 1.5 30B 稠密编程 Agent（DeepSWE 74.1% · 3:1 滑动窗口 · b13721 + draft-dflash2）"),
+        ("muse-glimmer-1.5-30b-uncensored", "Muse Glimmer 1.5 30B 无审查 (AtomicChat · 实验)", "Meta / AtomicChat", 976, 16384, ["text", "image"], "AtomicChat 消融版（0% 拒答 · MMLU 持平 · b13721 + draft-dflash2）"),
         ("minicpm5-15b-a2.5b", "MiniCPM5-15B-A2.5B (无草稿 64–68 / DSpark 代码 70–79 tok/s)", "OpenBMB", 977, 32768, ["text"], "OpenBMB 15B-A2.5B 稀疏 MoE 端侧 Agent（Free T4 默认无草稿对话 64–68 / 代码 64–66 tok/s、首字 ~0.5s；可选 DSpark n=2 代码 70–79 tok/s）"),
         ("lfm2.5-24b-a2b", "LFM2.5-24B-A2B (32K 极速代理)", "Liquid AI", 976, 32768, ["text"], "LFM2.5-24B-A2B（2.45B 极小激活 MoE，Free T4 32K 全显存高频工具调用）"),
         ("ernie-4.5-21b-a3b", "ERNIE-4.5-21B-A3B (65–90 tok/s 中文写作)", "Baidu", 975, 16384, ["text"], "ERNIE-4.5-21B-A3B 原生 4-bit MoE（Free T4 全显存 + N-gram 自投机，预计 65–90 tok/s 中文写作主力）"),

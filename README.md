@@ -1,6 +1,6 @@
 # Colab Qwen4 Studio
 
-[![Release](https://img.shields.io/badge/release-v0.2.13-blue)](https://github.com/deancyl/colab-qwen4-studio/releases/tag/v0.2.13)
+[![Release](https://img.shields.io/badge/release-v0.2.14-blue)](https://github.com/deancyl/colab-qwen4-studio/releases/tag/v0.2.14)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB)](#)
 [![Platform](https://img.shields.io/badge/Windows-Desktop%20WebUI-0078D6)](#)
 
@@ -49,7 +49,7 @@
   - 仅在存在 `transient_stock` 账号时自动排队，支持「立即重问」毫秒级唤醒；遇 **HTTP 412** 先安全领养，绝不擅自强杀外部浏览器会话，交由用户一键确认接管；
   - **Pro 严格防漏计费**：`pending_pro_sessions.json` 原子预登记防崩溃野卡、失败轮换 Session Epoch、闲置自动停机前先核查在途任务忙态（`is_relay_busy()`）防误停。
 - **桌面交互与旧版后台感知**：Win32 `SO_EXCLUSIVEADDRUSE` 单实例锁、`ensure_valid_stdio()` 防 `pythonw.exe` 空流崩溃、托盘右键「打开 / 释放云端 GPU / 打开日志目录 / 退出服务」（退出默认保留 Free 热复用、自动止费 Pro），以及顶部 `#restartBanner` 自动感知 `/api/health` 的 `buildStale` 字段并提供一键安全退出重启。
-- **T4 / L4 极致推理提速**：默认 **`llama.cpp b13171`**（`Muse Glimmer 1.5` 自动按模型路由至 **`b13665`**）+ **`--slot-save-path` 磁盘 KV 快照**（`2 GiB` LRU，`9368` tok 恢复净提速 **`57.1×`**）+ 非对称 **`k8v4` KV Cache**（`K=q8_0, V=q4_0`）+ 内置/外挂 **MTP / DFlash / DFlash-2 / DSpark / ngram-mod** 投机解码 + CPU 专家卸载（`-cmoe`）与 MTP 互斥护栏 + **一键实机微基准（Benchmark 横向对比）**。
+- **T4 / L4 极致推理提速**：默认 **`llama.cpp b13721`**（Free T4 A-B-B-A 实测计算缓冲 `-22.5%`，`Muse Glimmer 1.5` 同样使用 **`b13721`**）+ **`--slot-save-path` 磁盘 KV 快照**（`2 GiB` LRU，`9368` tok 恢复净提速 **`57.1×`**）+ 非对称 **`k8v4` KV Cache**（`K=q8_0, V=q4_0`）+ 内置/外挂 **MTP / DFlash / DFlash-2 / DSpark / ngram-mod** 投机解码 + CPU 专家卸载（`-cmoe`）与 MTP 互斥护栏 + **一键实机微基准（Benchmark 横向对比）**。
 
 ### 6. OpenAI / Codex / OpenCode / Claude Code / Ollama 多协议统一网关（默认 `http://127.0.0.1:18795`）
 - **OpenAI & Codex 原生**：`GET /v1/models`、`POST /v1/responses`（同步 + 标准 SSE，流式脏参数先缓冲清洗再发 delta，自动透传 `reasoning.effort`）、`POST /v1/chat/completions`（含非标准工具过滤、防双 Agent 抢权护栏、量化 `<tool_call>` 畸形 JSON 修复与前缀缓存友好上下文折叠）、`POST /v1/completions`、`POST /v1/embeddings`
@@ -95,7 +95,7 @@ wscript.exe .\run-gui.vbs
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前版本包含 **243 项端到端与单元测试**（新增 `Strata v0.2.41 / 0.1.93` 显式 `--ple-io mmap`、`Unbound v2.0` 量化正则与 `comparison/` 过滤、`MiniCPM5` 默认免预热直答与显式 `DSpark` 开关、`Muse Glimmer 1.5 RCO-10650M` 双仓与 `300s` `/health` 超时，覆盖 `MiniCPM5-15B-A2.5B` 与 `DSpark` 跨族隔离、`--slot-save-path` LRU 与防路径穿越、统一 `strata` 可执行文件定位、常驻 `--serve` 桥接池与 `_is_transport_pool_error`、2×2 错峰竞速抢卡与 412 安全领养、Pro `pending_pro_sessions.json` 防野卡、Codex/Claude/Ollama 多协议网关与零显存文档解析）。
+当前版本包含 **261 项端到端与单元测试**（新增 `Strata v0.2.41 / 0.1.93` 显式 `--ple-io mmap`、`Unbound v2.0` 量化正则与 `comparison/` 过滤、`MiniCPM5` 默认免预热直答与显式 `DSpark` 开关、`Muse Glimmer 1.5 RCO-10650M` 双仓与 `300s` `/health` 超时，覆盖 `MiniCPM5-15B-A2.5B` 与 `DSpark` 跨族隔离、`--slot-save-path` LRU 与防路径穿越、统一 `strata` 可执行文件定位、常驻 `--serve` 桥接池与 `_is_transport_pool_error`、2×2 错峰竞速抢卡与 412 安全领养、Pro `pending_pro_sessions.json` 防野卡、Codex/Claude/Ollama 多协议网关与零显存文档解析）。
 
 ---
 
@@ -126,7 +126,7 @@ colab-qwen4-studio/
 │   │   └── studio_router.py       # Studio 管理、模型、Drive、文档与调试接口
 │   └── static/                    # 纯原生 HTML/CSS/JS 前端工作台
 ├── vendor/colab-bridge/           # 零个人数据的 Google Colab 桥接纯源码骨架
-├── tests/test_qwen4_studio.py     # 243 项自动化测试套件
+├── tests/test_qwen4_studio.py     # 261 项自动化测试套件
 ├── install.ps1                    # 一键隔离装机脚本
 ├── export-portable.ps1            # 一键脱敏便携包打包脚本
 ├── run-gui.vbs / run.ps1 / stop.ps1

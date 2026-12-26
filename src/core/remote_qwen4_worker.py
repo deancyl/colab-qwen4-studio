@@ -1,7 +1,7 @@
 """Generator for the self-contained headless Qwen4-35B-A3B Colab worker script.
 
 Runs inside Google Colab (/content/qwen4_studio/worker.py):
-- Downloads precompiled llama.cpp b13171 CUDA 12.8 + cudart (explicit LD_LIBRARY_PATH)
+- Downloads precompiled llama.cpp b13721 CUDA 12.8 + cudart (explicit LD_LIBRARY_PATH)
 - Downloads selected Qwen4-35B-A3B GGUF + optional mmproj + optional external MTP draft head
 - Launches llama-server on port 8081 with Engram mmap CPU offload, MTP speculative decoding (with draft KV quant, silent-failure verification & OOM fallback), non-vision prefix cache reuse, optional dynamic MoE expert cache (-cmoe/--moe-cache-mib), configurable -np slots, --jinja, and per-session --api-key
 - Optionally launches zero-signup cloudflared quick tunnel for low-latency SSE streaming
@@ -396,7 +396,7 @@ def write_status(stage, message, **extra):
         "deploy_id": str(CFG.get("deploy_id") or ""),
         "updated_at": time.time(),
         "pid": os.getpid(),
-        "llama_tag": str(CFG.get("llama_tag") or "b13171"),
+        "llama_tag": str(CFG.get("llama_tag") or "b13721"),
         "quant": CFG.get("quant", "UD-IQ2_XXS"),
         "ctx_size": int(CFG.get("ctx_size", 8192)),
         "enable_vision": bool(CFG.get("enable_vision", False)),
@@ -943,6 +943,8 @@ def _build_custom_strata_run_config(
     cwd="",
     port=8081,
     strata_build="Compact",
+    n_parallel=1,
+    strata_ple_mode="mmap",
 ):
     """Build a direct Strata run_config.json for third-party/v3 .strata packs, matching setup.py:13328."""
     os.makedirs(strata_home, exist_ok=True)
@@ -956,11 +958,25 @@ def _build_custom_strata_run_config(
     is_unified_strata = exe_base in {"strata", "strata.exe"}
     model_flag = "--native" if is_unified_strata else "--model"
     ctx_flag = "--max-context" if is_unified_strata else "--max-ctx"
+    eff_spec = max(2, min(int(strata_mtp_spec or 2), 5))
+    eff_ple_mode = str(strata_ple_mode or "mmap").strip().lower()
+    if eff_ple_mode not in {"mmap", "ram", "auto"}:
+        eff_ple_mode = "mmap"
+    try:
+        eff_parallel = max(1, min(int(n_parallel or 1), 4))
+    except (TypeError, ValueError):
+        eff_parallel = 1
     args = [
         model_flag, str(pack_path),
         "--ple-gguf", str(ple_path),
         ctx_flag, str(int(ctx_size)),
     ]
+    if eff_ple_mode == "ram":
+        args.append("--ple-ram")
+    elif eff_ple_mode == "mmap":
+        args.extend(["--ple-io", "mmap"])
+    if is_unified_strata:
+        args.extend(["--spec", str(eff_spec)])
     kv_low = str(kv_cache_type or "").strip().lower()
     if kv_low in {"q8_0", "int8", "f16", "fp16", "k8v4"}:
         args.extend(["--kv", _map_strata_kv(kv_low)])
@@ -980,11 +996,12 @@ def _build_custom_strata_run_config(
         "cwd": str(cwd or exe_dir),
         "lib_dirs": [exe_dir] if exe_dir else [],
         "port": int(port or 8081),
+        "parallel": eff_parallel,
         "qwen4_mtp": str(mtp_path or ""),
         "drafting": "mtp" if mtp_path else "off",
         "mtp": bool(mtp_path),
         "qwen4_mtp_mode": "on" if mtp_path else "off",
-        "qwen4_mtp_spec": max(2, min(int(strata_mtp_spec or 2), 5)) if mtp_path else 0,
+        "qwen4_mtp_spec": eff_spec if mtp_path else 0,
         "args": args,
     }
     if api_key:
@@ -2299,7 +2316,7 @@ def main():
             write_status("failed", "未检测到 NVIDIA GPU，请勿在纯 CPU/TPU 节点部署大模型推理服务。", error="NO_GPU")
             return 1
 
-        llama_tag = str(CFG.get("llama_tag") or "b13171")
+        llama_tag = str(CFG.get("llama_tag") or "b13721")
         model_repo = str(CFG.get("model_repo") or "unsloth/Qwen4-35B-A3B-GGUF")
         quant = str(CFG.get("quant") or "UD-IQ2_XXS")
         download_patterns = CFG.get("download_patterns")

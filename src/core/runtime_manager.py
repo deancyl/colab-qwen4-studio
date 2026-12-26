@@ -790,9 +790,13 @@ class RuntimeManager:
             if ".." in mtp_model_file or mtp_model_file.startswith("/") or not _MTP_FILE_RE.fullmatch(mtp_model_file):
                 raise ValueError(f"非法的外挂 MTP 模型文件路径: {mtp_model_file}")
             default_mtp_repo_for_model = (
-                str(preset.get("default_mtp_repo") or "").strip()
-                if (preset and preset.get("default_mtp_repo"))
-                else (model_repo if (not is_qwen4) else DEFAULT_MTP_REPO)
+                str(preset.get("default_mtp_repo_pro") or preset.get("default_mtp_repo") or "").strip()
+                if (mode == "pro" and preset and (preset.get("default_mtp_repo_pro") or preset.get("default_mtp_repo")))
+                else (
+                    str(preset.get("default_mtp_repo") or "").strip()
+                    if (preset and preset.get("default_mtp_repo"))
+                    else (model_repo if (not is_qwen4) else DEFAULT_MTP_REPO)
+                )
             )
             raw_mtp_repo = (
                 default_mtp_repo_for_model

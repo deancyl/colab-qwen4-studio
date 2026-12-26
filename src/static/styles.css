@@ -583,7 +583,7 @@ body {
 
 /* Gateway Tab */
 .gateway-grid { padding: 16px; height: 100%; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
-.endpoint-cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+.endpoint-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
 .endpoint-box { padding: 12px; border-radius: 10px; background: var(--surface-alt); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
 .endpoint-label { font-size: 12px; font-weight: 700; color: var(--muted); }
 .endpoint-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -614,18 +614,39 @@ dialog::backdrop {
 .form-stack label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; font-weight: 600; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 
-.toast-container { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 9999; }
+.toast-container { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 6px; z-index: 9999; max-width: min(440px, calc(100vw - 36px)); pointer-events: none; }
 .toast {
-  padding: 9px 14px; border-radius: 9px; font-size: 13px; font-weight: 600;
+  padding: 7px 12px; border-radius: 9px; font-size: 12.5px; font-weight: 600;
   background: var(--surface); color: var(--text); border: 1px solid var(--accent);
-  box-shadow: 0 8px 24px rgba(0,0,0,0.2);
+  box-shadow: 0 6px 18px rgba(0,0,0,0.18); pointer-events: auto;
 }
 
 /* v0.0.5 2-Step Simple Deploy & Accessible Native <details> Drawers (modern-web-guidance: accordion & content-first-noise-reduction) */
 .mode-bar-card { padding: 10px 12px; }
 .mode-bar-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .compact-mode-switch { flex: 1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-.compact-mode-switch .mode-btn { padding: 7px 10px; font-size: 12.5px; text-align: center; justify-content: center; }
+.compact-mode-switch .mode-btn { padding: 7px 10px; font-size: 12px; text-align: center; justify-content: center; white-space: nowrap; }
+.pro-gpu-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 10px; border-radius: 9px;
+  border: 1px solid var(--pro-bd); background: var(--pro-bg);
+  font-size: 12px; font-weight: 600;
+}
+.sticky-deploy-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px -14px -14px;
+  padding: 10px 14px 12px;
+  background: var(--surface);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(8px);
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 12px 12px;
+}
 
 .scenario-grid {
   display: grid;

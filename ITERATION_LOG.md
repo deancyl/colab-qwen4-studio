@@ -1,5 +1,11 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.14 (2026-12-27) — 配置闭环审计修复、WebUI 体验修复与 `llama.cpp b13721`
+- **闭环审计**：104 种场景/变体/开关组合 × 34 个 HuggingFace 仓库实测，`MODEL_PRESETS` 28 项中 6 项有问题，确认并修复 `heretic-pro` 的 `mmproj_file` 404、`i1-IQ2_M` 缺失、`heretic-v2-lora` 路径漂移、`Muse Glimmer` Pro 草稿仓错配（新增 `default_mtp_repo_pro`）、`is_compatible_external_mtp()` 缺 `eagle3`/`gpt-oss` 拦截、`_build_custom_strata_run_config()` 缺 `parallel`/`--ple-io mmap`/`--spec`，以及 `ngram-simple` 文案与 Codex 目录上下文漂移。
+- **WebUI**：Pro 显卡选择移出专家抽屉、粘性部署栏、`toast()` 去重限 2、`bootstrap()` 补 `gemma4_e4b`/`qwen35_9b`、变体与场景即时落盘、闲置遥测同步、Gateway `<code>` 与动态模型徽章、favicon、三列端点卡。
+- **引擎**：Free T4 A-B-B-A 实测 `b13721` 计算缓冲 `-36 MiB (-22.5%)`、代码解码 `+1.30%`、`tool_calls` `4/4`，`DEFAULT_LLAMA_TAG` 与 `MUSE_GLIMMER_LLAMA_TAG` 升至 `b13721`；Strata 保持 `v0.2.41 (0.1.93)`（`v0.2.42` 的 Terminal `0.1.96` 内置 Python 缺 `pip`）。
+- **验证**：全量 **261/261** 通过，0 `ResourceWarning`；`py_compile` 与 `node --check` 通过；全部 Colab 账号运行时清零，未触碰 Pro 账号。
+
 ## v0.2.13 (2026-12-24) — 对齐 `Strata v0.2.41 (0.1.93)` 与显式 `--ple-io mmap` 修复、升级 `Unbound v2.0`、`MiniCPM5` 默认免预热直答与 `Muse Glimmer 1.5 RCO-10650M` 双仓接入
 - **Strata `v0.2.41 (engine 0.1.93)` 实机探针与真实 Bug 修复**（`src/core/remote_qwen4_worker.py`）：
   - Free T4 实测证实 `0.1.93` **忽略环境变量 `STRATA_Q4_PLE_IO=mmap`**，剥离 `--ple-io direct` 后仍回退默认 `direct`（报 `2463 rows/s, ~10 MB/s` 慢速告警，启动 `76.12s`）；

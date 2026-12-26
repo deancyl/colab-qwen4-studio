@@ -1904,7 +1904,7 @@ class TestCodingAgentsAndSpeedOptimizations(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             cfg = json.loads((TOOL_ROOT / "config" / "config.json").read_text(encoding="utf-8"))
-            self.assertEqual(cfg.get("llama_tag"), "b13171")
+            self.assertEqual(cfg.get("llama_tag"), "b13721")
 
             rm = RuntimeManager(adapter=FakeAdapter(), data_dir=tmp, cfg=cfg)
             plan = rm.validate_deploy_request(
@@ -2912,7 +2912,7 @@ class TestAuditVulnerabilityFixesV003(unittest.TestCase):
     def test_09_default_config_sync_preference_persistence_async_offload_and_shutdown_cleanup(self):
         import main as studio_main
 
-        self.assertEqual(studio_main.DEFAULT_CONFIG.get("llama_tag"), "b13171")
+        self.assertEqual(studio_main.DEFAULT_CONFIG.get("llama_tag"), "b13721")
         self.assertEqual(studio_main.DEFAULT_CONFIG.get("default_mtp_draft_max"), 3)
         self.assertEqual(studio_main.DEFAULT_CONFIG.get("default_kv_cache_type"), "q8_0")
         self.assertEqual(studio_main.DEFAULT_CONFIG.get("default_sampling_profile"), "chat")
@@ -3234,7 +3234,7 @@ class TestV004MemoryMoeMtpBenchmark(unittest.TestCase):
             self.assertEqual(p_free["cache_ram_mb"], 2048)
             self.assertEqual(p_free["cache_reuse"], 256)
             self.assertEqual(p_free["n_parallel"], 1)
-            self.assertEqual(p_free["llama_tag"], "b13171")
+            self.assertEqual(p_free["llama_tag"], "b13721")
 
             # Free T4 strictly rejects n_parallel > 1
             with self.assertRaises(ValueError):
@@ -3283,7 +3283,7 @@ class TestV004MemoryMoeMtpBenchmark(unittest.TestCase):
         )
         self.assertEqual(cmd[cmd.index("-np") + 1], "3")
 
-    def test_05_model_catalog_ud_q4_k_xl_external_mtp_presets_and_default_b13171(self):
+    def test_05_model_catalog_ud_q4_k_xl_external_mtp_presets_and_default_b13721(self):
         import main as studio_main
         from core.model_catalog import EXTERNAL_MTP_PRESETS, MODEL_PRESETS
 
@@ -3296,7 +3296,7 @@ class TestV004MemoryMoeMtpBenchmark(unittest.TestCase):
 
         disk_cfg = json.loads((TOOL_ROOT / "config" / "config.json").read_text(encoding="utf-8-sig"))
         for cfg_obj in (disk_cfg, studio_main.DEFAULT_CONFIG):
-            self.assertEqual(cfg_obj.get("llama_tag"), "b13171")
+            self.assertEqual(cfg_obj.get("llama_tag"), "b13721")
             self.assertEqual(cfg_obj.get("default_cache_reuse"), 256)
             self.assertFalse(bool(cfg_obj.get("default_moe_cache_enabled", True)))
             self.assertEqual(cfg_obj.get("default_n_parallel"), 1)
@@ -7127,11 +7127,11 @@ class Qwen35MtpAndUncensoredV016Tests(unittest.TestCase):
         self.assertTrue(s_her_vis["builtin_mtp"])
         self.assertEqual(s_her_vis["mtp_draft_max"], 3)
 
-        # Heretic-v2 Pro -> llmfan46 Q3_K_M + mmproj-BF16
+        # Heretic-v2 Pro -> llmfan46 Q3_K_M + Qwen3.5-35B-A3B-uncensored-heretic-mmproj-BF16.gguf
         s_her_pro = resolve_scenario_deploy_config("qwen_agent_cn", mode="pro", enable_vision=True, qwen35_variant="heretic")
         self.assertEqual(s_her_pro["model_repo"], "llmfan46/Qwen3.5-35B-A3B-uncensored-heretic-v2-Native-MTP-Preserved-GGUF")
         self.assertEqual(s_her_pro["quant"], "Q3_K_M")
-        self.assertEqual(s_her_pro["mmproj_file"], "mmproj-BF16.gguf")
+        self.assertEqual(s_her_pro["mmproj_file"], "Qwen3.5-35B-A3B-uncensored-heretic-mmproj-BF16.gguf")
         self.assertTrue(s_her_pro["builtin_mtp"])
 
         # 3) HauhauCS Aggressive + external a4lg MTP-ONLY
@@ -7649,19 +7649,19 @@ class Qwen4AuditFixesV018Tests(unittest.TestCase):
             )
             self.assertEqual(detect([str(log_mtp_off)], "mtp", 2), ("off", 0))
 
-    def test_04_spec_draft_p_min_isolated_by_model_family_and_default_b13171(self):
+    def test_04_spec_draft_p_min_isolated_by_model_family_and_default_b13721(self):
         import main as studio_main
         from core.model_catalog import DEFAULT_LLAMA_TAG
 
-        self.assertEqual(DEFAULT_LLAMA_TAG, "b13171")
-        self.assertEqual(studio_main.DEFAULT_CONFIG.get("llama_tag"), "b13171")
+        self.assertEqual(DEFAULT_LLAMA_TAG, "b13721")
+        self.assertEqual(studio_main.DEFAULT_CONFIG.get("llama_tag"), "b13721")
         disk_cfg = json.loads((TOOL_ROOT / "config" / "config.json").read_text(encoding="utf-8-sig"))
-        self.assertEqual(disk_cfg.get("llama_tag"), "b13171")
+        self.assertEqual(disk_cfg.get("llama_tag"), "b13721")
 
         ns = self._load_worker_ns({"model_family": "qwen4"})
         assemble = ns["_assemble_llama_cmd"]
         common = dict(
-            server_dir="/content/llama/llama-b13171",
+            server_dir="/content/llama/llama-b13721",
             model_file="/content/models/m.gguf",
             use_ctx=16384,
             ubatch=1024,
@@ -7737,7 +7737,7 @@ class Qwen4AuditFixesV018Tests(unittest.TestCase):
         ns = self._load_worker_ns({"model_family": "qwen4"})
         assemble = ns["_assemble_llama_cmd"]
         base = dict(
-            server_dir="/content/llama/llama-b13171",
+            server_dir="/content/llama/llama-b13721",
             model_file="/content/models/m.gguf",
             model_alias="qwen4-35b-a3b",
             is_qwen4=True,
@@ -8887,7 +8887,7 @@ class UltraFast100TpsV021Tests(unittest.TestCase):
 
     def test_02_ngram_simple_worker_cmd_and_runtime_validation(self):
         script = build_remote_worker_script({
-            "llama_tag": "b13171",
+            "llama_tag": "b13721",
             "model_repo": "unsloth/ERNIE-4.5-21B-A3B-PT-GGUF",
             "quant": "IQ4_XS",
             "spec_type": "ngram-simple",
@@ -8961,7 +8961,7 @@ class UltraFast100TpsV021Tests(unittest.TestCase):
 
     def test_04_ngram_simple_want_mtp_and_telemetry_activation(self):
         script = build_remote_worker_script({
-            "llama_tag": "b13171",
+            "llama_tag": "b13721",
             "model_repo": "inclusionAI/Ling-mini-2.0-GGUF",
             "quant": "Q6_K",
             "spec_type": "ngram-simple",
@@ -9410,7 +9410,7 @@ class V025StrataAndQwen4EngramTests(unittest.TestCase):
     def test_02_strata_cuda_mode_forces_cuda12_on_a100_h100_v100(self):
         from core.model_catalog import DEFAULT_LLAMA_TAG
 
-        self.assertEqual(DEFAULT_LLAMA_TAG, "b13171")
+        self.assertEqual(DEFAULT_LLAMA_TAG, "b13721")
         with tempfile.TemporaryDirectory() as td:
             ns = self._load_worker_ns({"engine": "strata"}, td)
             select_fn = ns["_select_strata_cuda_mode"]
@@ -10855,8 +10855,8 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
             is_compatible_external_mtp,
         )
 
-        self.assertEqual(DEFAULT_LLAMA_TAG, "b13171")
-        self.assertEqual(MUSE_GLIMMER_LLAMA_TAG, "b13665")
+        self.assertEqual(DEFAULT_LLAMA_TAG, "b13721")
+        self.assertEqual(MUSE_GLIMMER_LLAMA_TAG, "b13721")
         self.assertEqual(detect_model_family("unsloth/Muse-Glimmer-1.5-30B-GGUF"), "muse_glimmer")
         self.assertEqual(detect_model_family("bartowski/Muse-Glimmer-1.5-30B-GGUF"), "muse_glimmer")
         self.assertEqual(detect_model_family("AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"), "muse_glimmer")
@@ -10909,7 +10909,7 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
         self.assertEqual(off_free["mtp_model_file"], "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf")
         self.assertEqual(off_free["spec_type"], "draft-dflash2")
         self.assertEqual(off_free["mtp_draft_max"], 7)
-        self.assertEqual(off_free["llama_tag"], "b13665")
+        self.assertEqual(off_free["llama_tag"], "b13721")
         self.assertEqual(off_free["ctx_size"], 16384)
         self.assertEqual(off_free["kv_cache_type"], "q8_0")
         self.assertEqual(off_free["batch_size"], 512)
@@ -10932,7 +10932,7 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
         self.assertEqual(off_pro["mtp_model_file"], "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
         self.assertEqual(off_pro["mtp_draft_max"], 15)
         self.assertEqual(off_pro["ctx_size"], 32768)
-        self.assertEqual(off_pro["llama_tag"], "b13665")
+        self.assertEqual(off_pro["llama_tag"], "b13721")
 
         # Uncensored Free text-only: AtomicChat IQ3_XXS + ggml-org dflash Q4_0 (n=7)
         unc_free = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="muse_glimmer_15_uncensored", enable_vision=False)
@@ -10942,7 +10942,7 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
         self.assertEqual(unc_free["mtp_model_file"], "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf")
         self.assertEqual(unc_free["spec_type"], "draft-dflash2")
         self.assertEqual(unc_free["mtp_draft_max"], 7)
-        self.assertEqual(unc_free["llama_tag"], "b13665")
+        self.assertEqual(unc_free["llama_tag"], "b13721")
 
         # Uncensored Free vision: AtomicChat IQ2_M + cross-repo unsloth mmproj Q4_K_M
         unc_vis = resolve_scenario_deploy_config("qwen_agent_cn", mode="free", qwen35_variant="muse_glimmer_15_uncensored", enable_vision=True)
@@ -10957,7 +10957,7 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
         self.assertEqual(unc_pro["mtp_model_file"], "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf")
         self.assertEqual(unc_pro["mtp_draft_max"], 15)
 
-        # RuntimeManager per-model llama_tag routing + cap 15 for draft-dflash2; legacy models stay on b13171
+        # RuntimeManager per-model llama_tag routing + cap 15 for draft-dflash2; legacy models stay on b13721
         with tempfile.TemporaryDirectory() as td:
             mgr = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
             p_mg = mgr.validate_deploy_request({
@@ -10970,7 +10970,7 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
                 "mtp_model_file": "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
                 "mtp_draft_max": 15,
             })
-            self.assertEqual(p_mg["llama_tag"], "b13665")
+            self.assertEqual(p_mg["llama_tag"], "b13721")
             self.assertEqual(p_mg["spec_type"], "draft-dflash2")
             self.assertEqual(p_mg["mtp_draft_max"], 15)
             self.assertEqual(p_mg["model_family"], "muse_glimmer")
@@ -10992,7 +10992,7 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
                 "model_repo": "unsloth/gemma-4-12B-it-qat-GGUF",
                 "quant": "UD-Q4_K_XL",
             })
-            self.assertEqual(p_gemma["llama_tag"], "b13171")
+            self.assertEqual(p_gemma["llama_tag"], "b13721")
 
     def test_03_worker_assemble_cmd_dflash2_sampling_vision_and_fallback(self):
         from core.remote_qwen4_worker import build_remote_worker_script
@@ -11103,7 +11103,7 @@ class MuseGlimmer15IntegrationTests(unittest.TestCase):
         self.assertIn("muse_glimmer_15", js_txt)
         self.assertIn("muse_glimmer_15_uncensored", js_txt)
         self.assertIn("draft-dflash2", js_txt)
-        self.assertIn("b13665", html_txt)
+        self.assertIn("b13721", html_txt)
 
 
 class MiniCPM5AndSlotSaveTests(unittest.TestCase):
@@ -11129,7 +11129,7 @@ class MiniCPM5AndSlotSaveTests(unittest.TestCase):
             resolve_scenario_deploy_config,
         )
 
-        self.assertEqual(DEFAULT_LLAMA_TAG, "b13171")
+        self.assertEqual(DEFAULT_LLAMA_TAG, "b13721")
         self.assertEqual(detect_model_family("openbmb/MiniCPM5-15B-A2.5B-GGUF"), "minicpm5")
         self.assertEqual(detect_model_family("bartowski/MiniCPM5-15B-A2.5B-GGUF"), "minicpm5")
 

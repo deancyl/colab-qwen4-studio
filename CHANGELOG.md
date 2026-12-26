@@ -4,6 +4,32 @@
 
 ---
 
+## v0.2.14 (2026-12-27) — 修复 Pro 看图 404 / 失效量化与 LoRA 路径、Muse Glimmer Pro 草稿仓错配，WebUI 补齐 Pro 显卡选择与粘性部署栏，并升级 `llama.cpp b13721`
+
+### 1. 配置审计抓出并修好的 7 个真实坑（104 种组合 × 34 个 HuggingFace 仓库实测）
+- **大白话**：对每张场景卡、每个变体、每个开关逐一跑完整条部署流水线，并实时去 HuggingFace 核对文件是否真的存在。结果发现：Pro 档 `Qwen3.5 Heretic` 一开看图就会 404、一个量化档和一个 LoRA 路径在上游已经改名、`Muse Glimmer` 的 Pro 草稿头指错了仓库。现在全部修好，并加了回归测试。
+- **技术细节**（`src/core/model_catalog.py` / `runtime_manager.py` / `remote_qwen4_worker.py`）：
+  - `qwen35-35b-a3b-heretic-pro` 与 `resolve_scenario_deploy_config()` 的 `mmproj_file` 改为 `Qwen3.5-35B-A3B-uncensored-heretic-mmproj-BF16.gguf`（`0.841 GiB`）；
+  - 移除上游不存在的 `i1-IQ2_M` 量化；`heretic-v2-lora` 路径改为 `v2/lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf`（`id` 不变）；
+  - 4 个 `Muse Glimmer` 预设新增 `default_mtp_repo_pro`（`unsloth/Muse-Glimmer-1.5-30B-GGUF`），`validate_deploy_request()` 在 Pro 模式下优先取它，自选仓库 Pro 部署不再去 `ggml-org` 找不到 `Q4_K_M` 草稿；
+  - `is_compatible_external_mtp()` 新增 `eagle3` / `gpt-oss` 跨家族拦截；
+  - `_build_custom_strata_run_config()` 独立输出补齐 `parallel`、`--ple-io mmap`（或 `--ple-ram`）与统一 `strata` 的 `--spec`；
+  - 文案 `ngram-simple` 统一为 `ngram-mod`，Codex 目录里 `inkling-2-mini=32768`、`muse-glimmer*=16384` 与解析器对齐。
+
+### 2. WebUI 体验修复（Playwright 实测 0 console error / 0 page error）
+- **大白话**：Pro 用户现在不用展开「专家设置」就能选 `L4 / A100 / H100`；一键启动按钮固定在底部不会被挤出屏幕；提示条最多叠 2 条且不再重复；重启后 `Gemma 4 E4B` 与 `Qwen3.5-9B` 不会丢选中状态；总结栏不再同时写「看图」和「纯文本」。
+- **技术细节**（`src/static/index.html` / `app.js` / `styles.css`）：`#wrap-deploy-gpu` 移入 `#panel-colab-deploy`；新增 `.sticky-deploy-bar`；`toast()` 去重并限 `<=2`；`bootstrap()` 补 `gemma-4-e4b` / `qwen3.5-9b`；`active_scenario` 与变体单选即时落盘；闲置遥测随左侧选择同步；Gateway 提示改用 `<code>`；加内联 SVG favicon；`.endpoint-cards` 三列。
+
+### 3. `llama.cpp` 升级至 `b13721`（Free T4 同机 A-B-B-A 实测）
+- **大白话**：同一台免费 T4 上交替测 `b13171` 与 `b13721`：新版少占约 `36 MiB` 显存，代码生成略快，其余持平，工具调用全部通过。
+- **技术细节**：`DEFAULT_LLAMA_TAG` 与 `MUSE_GLIMMER_LLAMA_TAG` 均升至 **`b13721`**（含 `#34944` GLU 原地计算与 `#35512` MoE 共享专家重叠）；`MiniCPM5-15B-A2.5B Q4_K_M`、`32K q8_0`、`-b 1024 -ub 512`、`temp=0`：`CUDA0` 计算缓冲 `160.01 → 124.01 MiB`（`-22.5%`），峰值 `9349 → 9313 MiB`；对话 `80.35 → 80.06`、代码 `77.98 → 78.99 tok/s`（`+1.30%`）、预填充 `1335.40 → 1333.29 tok/s`（噪声内）；`tool_calls` `4/4` 通过；`--spec-type`、`draft-dflash2`、`--slot-save-path`、`--image-max-tokens`、`--cache-reuse` 全部保留。
+- **Strata 仍固定 `v0.2.41 (0.1.93)`**：`v0.2.42` 的安装脚本拉到的 Terminal `0.1.96` 自带 Python 缺 `pip`，`setup.py` 第 3 步失败，等上游修复后再升。
+
+### 4. 验证
+- 全量 `unittest discover` **261/261** 通过（0 失败、0 `ResourceWarning`），`py_compile` 与 `node --check src/static/app.js` 全部通过；新增 `tests/test_v0214_config_fixes.py`（7 项）与 `tests/test_v0214_webui_ux.py`（11 项）。
+
+---
+
 ## v0.2.13 (2026-12-24) — 对齐 `Strata v0.2.41 (engine 0.1.93)` 并修复 `--ple-io mmap` 显式透传、升级 `Unbound v2.0`、调整 `MiniCPM5` 默认免预热直答与双仓接入 `Muse Glimmer 1.5 RCO-10650M`
 
 ### 1. 抓出并修好 `Strata v0.2.41 (engine 0.1.93)` 暗回退慢速 `--ple-io direct` 的真实大坑
