@@ -11598,6 +11598,77 @@ class V0213VerifiedImprovementsTests(unittest.TestCase):
             self.assertNotIn("--ple-ram", c_auto["args"])
             self.assertNotIn("--ple-io", c_auto["args"])
 
+    def test_07_strata_v0241_pinned_feed_and_installer(self):
+        from unittest.mock import MagicMock, patch
+        from core.remote_qwen4_worker import build_remote_worker_script
+
+        src = build_remote_worker_script({"engine": "strata"})
+        ns: Dict[str, Any] = {"__name__": "__test_strata_pinned_v0241__"}
+        exec(compile(src, "<remote_worker_pinned_v0241>", "exec"), ns)
+
+        expected_base = "https://github.com/Niko1221/Strata/releases/download/v0.2.41"
+        self.assertEqual(ns.get("STRATA_PINNED_TAG"), "v0.2.41")
+        self.assertEqual(ns.get("STRATA_PINNED_ENGINE_VER"), "0.1.93")
+        self.assertEqual(ns.get("STRATA_PINNED_FEED_BASE"), expected_base)
+
+        seen_urls = []
+
+        class _FakeResp:
+            def __init__(self, payload):
+                self._data = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def _fake_urlopen(req, timeout=15):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            seen_urls.append(u)
+            return _FakeResp(
+                {
+                    "shape_engines": {
+                        "packages": [
+                            {
+                                "shape": "q4_lite",
+                                "platform": "linux-x86_64",
+                                "backend": "cuda",
+                                "variant": "cuda13",
+                                "version": "0.1.93",
+                                "url": "strata-q4-lite-0.1.93-linux-x86_64-cuda-cuda13.tar.gz",
+                            }
+                        ]
+                    }
+                }
+            )
+
+        with patch.object(ns["urllib"].request, "urlopen", side_effect=_fake_urlopen):
+            dl_url, dl_name = ns["_resolve_strata_q4_lite_asset_url"]("cuda13")
+        self.assertEqual(seen_urls[0], f"{expected_base}/strata-feed.json")
+        self.assertNotIn("releases/latest/download/strata-feed.json", seen_urls[0])
+        self.assertEqual(dl_url, f"{expected_base}/strata-q4-lite-0.1.93-linux-x86_64-cuda-cuda13.tar.gz")
+        self.assertEqual(dl_name, "strata-q4-lite-0.1.93-linux-x86_64-cuda-cuda13.tar.gz")
+
+        fake_proc = MagicMock(returncode=0, stdout="ok")
+        with patch.object(ns["subprocess"], "run", return_value=fake_proc) as mock_run:
+            ns["run_step"](["echo", "hi"], env={"STRATA_FEED": expected_base})
+        self.assertEqual(mock_run.call_args.kwargs.get("env"), {"STRATA_FEED": expected_base})
+
+        self.assertIn('f"{STRATA_PINNED_FEED_BASE}/install.sh"', src)
+        self.assertLess(
+            src.index('f"{STRATA_PINNED_FEED_BASE}/install.sh"'),
+            src.index('"https://github.com/Niko1221/Strata/releases/latest/download/install.sh"'),
+        )
+        self.assertIn('inst_env["STRATA_FEED"] = STRATA_PINNED_FEED_BASE', src)
+        self.assertIn('run_step(["bash", inst_script], env=inst_env)', src)
+        self.assertIn('env["STRATA_FEED"] = STRATA_PINNED_FEED_BASE', src)
+        self.assertIn('env["STRATA_UPDATE_FEED"] = STRATA_PINNED_FEED_BASE', src)
+        self.assertIn('env["STRATA_PREBUILT_URL"] = f"{STRATA_PINNED_FEED_BASE}/"', src)
+
 
 if __name__ == "__main__":
     unittest.main()

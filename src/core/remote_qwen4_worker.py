@@ -601,8 +601,8 @@ def _snapshot_download_with_progress(
     _emit(final_done, time.monotonic(), final=True)
 
 
-def run_step(cmd):
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+def run_step(cmd, env=None):
+    proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     if proc.returncode != 0:
         tail = (proc.stdout or "").strip()[-1200:]
         raise RuntimeError(f"命令失败 (code={proc.returncode}): {' '.join(cmd)} | {tail}")
@@ -774,11 +774,16 @@ def _find_strata_q4_lite_exe(strata_home):
     return legacy
 
 
+STRATA_PINNED_TAG = "v0.2.41"
+STRATA_PINNED_ENGINE_VER = "0.1.93"
+STRATA_PINNED_FEED_BASE = f"https://github.com/Niko1221/Strata/releases/download/{STRATA_PINNED_TAG}"
+
+
 def _resolve_strata_q4_lite_asset_url(cuda_mode="cuda13"):
-    """Resolve latest Linux x86_64 CUDA strata-q4-lite tarball URL via strata-feed.json -> recent releases -> v0.2.41 fallback."""
+    """Resolve Linux x86_64 CUDA strata-q4-lite tarball URL pinned to STRATA_PINNED_TAG -> recent releases -> pinned fallback."""
     cm = "cuda12" if str(cuda_mode or "").strip().lower() == "cuda12" else "cuda13"
     suffix = f"-linux-x86_64-cuda-{cm}.tar.gz"
-    fallback = f"https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-q4-lite-0.1.93{suffix}"
+    fallback = f"{STRATA_PINNED_FEED_BASE}/strata-q4-lite-{STRATA_PINNED_ENGINE_VER}{suffix}"
     headers = {"User-Agent": "colab-qwen4-studio"}
 
     def _ver_key(ver_text, fallback_text=""):
@@ -791,10 +796,10 @@ def _resolve_strata_q4_lite_asset_url(cuda_mode="cuda13"):
                     pass
         return ()
 
-    # 1) Prefer official strata-feed.json manifest (survives releases that omit Linux CUDA assets)
+    # 1) Prefer pinned strata-feed.json manifest (survives releases that omit Linux CUDA assets or ship broken Terminal)
     try:
         req = urllib.request.Request(
-            "https://github.com/Niko1221/Strata/releases/latest/download/strata-feed.json",
+            f"{STRATA_PINNED_FEED_BASE}/strata-feed.json",
             headers=headers,
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -804,7 +809,7 @@ def _resolve_strata_q4_lite_asset_url(cuda_mode="cuda13"):
         base_dl = (
             f"https://github.com/Niko1221/Strata/releases/download/v{app_ver}/"
             if app_ver
-            else "https://github.com/Niko1221/Strata/releases/latest/download/"
+            else f"{STRATA_PINNED_FEED_BASE}/"
         )
         shape_engines = feed.get("shape_engines") if isinstance(feed, dict) else None
         packages = shape_engines.get("packages") if isinstance(shape_engines, dict) else None
@@ -1702,6 +1707,7 @@ def _run_strata_pro_beta(
             inst_script = os.path.join(WORK_DIR, "strata_install.sh")
             downloaded = False
             for url in (
+                f"{STRATA_PINNED_FEED_BASE}/install.sh",
                 "https://github.com/Niko1221/Strata/releases/latest/download/install.sh",
                 "https://github.com/Niko1221/Strata/raw/main/install.sh",
             ):
@@ -1717,7 +1723,9 @@ def _run_strata_pro_beta(
                     break
             if not downloaded:
                 return _fallback("无法下载 Niko1221/Strata 官方 install.sh", cleanup=False)
-            run_step(["bash", inst_script])
+            inst_env = os.environ.copy()
+            inst_env["STRATA_FEED"] = STRATA_PINNED_FEED_BASE
+            run_step(["bash", inst_script], env=inst_env)
             strata_bin = _locate_strata_bin()
             if not strata_bin:
                 return _fallback("Strata 官方 install.sh 执行完成但未找到可执行 strata", cleanup=False)
@@ -1729,6 +1737,9 @@ def _run_strata_pro_beta(
         _ensure_hf_transfer_deps()
 
         env = os.environ.copy()
+        env["STRATA_FEED"] = STRATA_PINNED_FEED_BASE
+        env["STRATA_UPDATE_FEED"] = STRATA_PINNED_FEED_BASE
+        env["STRATA_PREBUILT_URL"] = f"{STRATA_PINNED_FEED_BASE}/"
         env["STRATA_CONTROL_INSTALL"] = "1"
         env["STRATA_INSTALL_DIR"] = strata_home
         env["STRATA_CUDA"] = "12" if cuda_mode == "cuda12" else "13"

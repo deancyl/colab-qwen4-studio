@@ -4,6 +4,25 @@
 
 ---
 
+## v0.2.15 (2026-12-28) — 锁定 Strata v0.2.41 (engine 0.1.93) 全链路防漂移，根治上游 latest 安装脚本缺 pip 导致的静默回退
+
+### 1. 根治 Strata 默认路径被上游 `latest` 拖进坏包而静默回退的问题
+- **大白话**：例行检查上游 `Niko1221/Strata` 时发现，虽然我们代码里的离线兜底写的是 `v0.2.41`，但线上部署默认拉的是 `releases/latest`。而上游最新 `v0.2.44`（Terminal `0.1.96`）自带的 Python 漏打包了 `pip`，导致用户勾选「启用极速加速引擎（Strata）」走默认 `PLE-Q4` 时会在安装第 3 步直接报错 `No module named pip` 并被迫退回 `llama.cpp`；同时 `latest` 里的 `q4-lite 0.1.94` 在上游也有未修复的前缀缓存跳过工具调用缺陷（`#11593`）。本次把安装脚本、签名 feed 和引擎下载全链路统一钉死在实测稳定的 **`v0.2.41`（Terminal `0.1.93` + `q4-lite 0.1.93`）**，等上游发布修复了 `pip` 并合入 Turing `sm_75` 提速（`#12135` / `#11750` / `#11833`）的新版本后再实测升级。
+- **技术细节**（`src/core/remote_qwen4_worker.py`）：
+  - 新增模块常量 `STRATA_PINNED_TAG = "v0.2.41"`、`STRATA_PINNED_ENGINE_VER = "0.1.93"` 与 `STRATA_PINNED_FEED_BASE = f"https://github.com/Niko1221/Strata/releases/download/{STRATA_PINNED_TAG}"`；
+  - `run_step(cmd, env=None)` 支持可选 `env` 并透传给 `subprocess.run`；
+  - `install.sh` 下载候选改为首选 `{STRATA_PINNED_FEED_BASE}/install.sh`（次选兜底 `releases/latest/download/install.sh`），执行 `bash inst_script` 时显式注入 `STRATA_FEED=STRATA_PINNED_FEED_BASE` 约束其仅安装并验签 `v0.2.41`；
+  - `setup.py` 执行环境同步注入 `STRATA_FEED`、`STRATA_UPDATE_FEED` 与 `STRATA_PREBUILT_URL`（带尾 `/`），防止装配阶段拉取 shape engine 时漂移回 `latest`；
+  - `_resolve_strata_q4_lite_asset_url()` 改为优先请求 `{STRATA_PINNED_FEED_BASE}/strata-feed.json`，默认 `base_dl` 与离线兜底均指向 `v0.2.41 / 0.1.93`（保留第 2 步 `/releases?per_page=10` 降级分支兼容既有单测）。
+
+### 2. 上游雷达（持续追踪，待合入发版后实测）
+- 追踪 `Niko1221/Strata` 社区针对 Free T4 (`sm_75`) 与 Pro L4 (`sm_89`) 的在途优化：`#12135`（Turing `sm_75` Muse Glimmer 16-row tiles `GLIMMER_TILES_SM75=1`）、`#11750` / `#11833`（Turing `sm_75` Qwen4 SoA128 / INT8 Tensor Core `hc_up`）、`#12127`（Ada `sm_89` DFlash2 GEMM）及 `#12125`（Qwen4 LoRA 支持）。
+
+### 3. 验证
+- 新增 TDD 单测 `test_07_strata_v0241_pinned_feed_and_installer`（先红后绿）；全量 `unittest discover` **262/262** 通过（0 失败、0 `ResourceWarning`），`py_compile` 与 `node --check src/static/app.js` 全部通过。
+
+---
+
 ## v0.2.14 (2026-12-27) — 修复 Pro 看图 404 / 失效量化与 LoRA 路径、Muse Glimmer Pro 草稿仓错配，WebUI 补齐 Pro 显卡选择与粘性部署栏，并升级 `llama.cpp b13721`
 
 ### 1. 配置审计抓出并修好的 7 个真实坑（104 种组合 × 34 个 HuggingFace 仓库实测）

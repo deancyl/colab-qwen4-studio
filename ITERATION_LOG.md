@@ -1,5 +1,14 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.15 (2026-12-28) — 锁定 Strata `v0.2.41 (0.1.93)` 全链路防漂移
+- **问题定位**：例行检查上游 `Niko1221/Strata` 发现 `releases/latest` 已指向 `v0.2.44`（Terminal `0.1.96` 内置 Python 缺失 `pip`，导致默认 `PLE-Q4` 路径在 `setup.py` Step 3 报 `No module named pip` 回退 `llama.cpp`），且 `q4-lite 0.1.94` 存在上游 `#11593` 前缀缓存跳过工具调用缺陷。
+- **修复**（`src/core/remote_qwen4_worker.py`）：
+  - 新增 `STRATA_PINNED_TAG = "v0.2.41"`、`STRATA_PINNED_ENGINE_VER = "0.1.93"` 与 `STRATA_PINNED_FEED_BASE`；
+  - `run_step(cmd, env=None)` 支持透传 `env`；
+  - `install.sh` 首选 `{STRATA_PINNED_FEED_BASE}/install.sh`，执行时注入 `STRATA_FEED`；`setup.py` 注入 `STRATA_FEED`、`STRATA_UPDATE_FEED`、`STRATA_PREBUILT_URL`（带尾 `/`）；
+  - `_resolve_strata_q4_lite_asset_url()` 优先请求 `{STRATA_PINNED_FEED_BASE}/strata-feed.json`，默认 `base_dl` 与离线兜底均钉死在 `v0.2.41 / 0.1.93`（保留 `/releases?per_page=10` 回退）。
+- **验证**：新增 `test_07_strata_v0241_pinned_feed_and_installer`（先红后绿）；全量 **262/262** 通过（0 `ResourceWarning`），`py_compile` 通过；持续追踪 `#12135` / `#11750` / `#11833` / `#12127` / `#12125`。
+
 ## v0.2.14 (2026-12-27) — 配置闭环审计修复、WebUI 体验修复与 `llama.cpp b13721`
 - **闭环审计**：104 种场景/变体/开关组合 × 34 个 HuggingFace 仓库实测，`MODEL_PRESETS` 28 项中 6 项有问题，确认并修复 `heretic-pro` 的 `mmproj_file` 404、`i1-IQ2_M` 缺失、`heretic-v2-lora` 路径漂移、`Muse Glimmer` Pro 草稿仓错配（新增 `default_mtp_repo_pro`）、`is_compatible_external_mtp()` 缺 `eagle3`/`gpt-oss` 拦截、`_build_custom_strata_run_config()` 缺 `parallel`/`--ple-io mmap`/`--spec`，以及 `ngram-simple` 文案与 Codex 目录上下文漂移。
 - **WebUI**：Pro 显卡选择移出专家抽屉、粘性部署栏、`toast()` 去重限 2、`bootstrap()` 补 `gemma4_e4b`/`qwen35_9b`、变体与场景即时落盘、闲置遥测同步、Gateway `<code>` 与动态模型徽章、favicon、三列端点卡。
