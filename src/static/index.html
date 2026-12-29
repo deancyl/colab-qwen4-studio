@@ -585,9 +585,10 @@
                 <label class="variant-radio-chip" for="qwen4-var-official">
                   <input id="qwen4-var-official" type="radio" name="qwen4-variant" value="official">
                   <span class="variant-radio-copy">
-                    <strong>🛡️ Qwen4 官方原版</strong>
-                    <small>预计质量 ★★★★☆（标准安全对齐） · 实测 35–42 tok/s</small>
+                    <strong>🛡️ Qwen4 官方原版 (UD3.5)</strong>
+                    <small>预计质量 ★★★★☆（UD3.5 · 93.35%/96.08% 恢复） · 实测 27–33 tok/s</small>
                     <span class="variant-cap-tags">
+                      <span class="cap-tag cap-info">UD3.5</span>
                       <span class="cap-tag cap-ok">看图/截图</span>
                       <span class="cap-tag cap-ok">Codex 写文件</span>
                       <span class="cap-tag cap-info">深度思考</span>
@@ -753,8 +754,10 @@
                 <label>
                   <span>GGUF 量化档位</span>
                   <select id="deploy-quant" class="input-ctrl">
-                    <option value="UD-Q3_K_XL">UD-Q3_K_XL</option>
-                    <option value="UD-IQ2_XXS">UD-IQ2_XXS</option>
+                    <option value="UD-IQ3_S">UD-IQ3_S (UD3.5)</option>
+                    <option value="UD-Q3_K_XL">UD-Q3_K_XL (UD3.5)</option>
+                    <option value="UD-IQ2_XS">UD-IQ2_XS (UD3.5)</option>
+                    <option value="UD-IQ2_XXS">UD-IQ2_XXS (UD3.5)</option>
                   </select>
                 </label>
                 <label>

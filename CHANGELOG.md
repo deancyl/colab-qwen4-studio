@@ -4,6 +4,35 @@
 
 ---
 
+## v0.2.16 (2026-12-29) — 接入 Unsloth Dynamic v3.5 (UD3.5) 黄金档位 (`UD-IQ2_XS` / `UD-IQ3_S`) 并完成 Free T4 实机三项闭环验证
+
+### 1. Qwen4 官方原版升级 Unsloth Dynamic v3.5 黄金档位
+- **大白话**：Unsloth 在 12 月 28 日刚刚给 `Qwen4-35B-A3B` 推出了全新的 **Dynamic v3.5 (UD3.5)** 量化版本，重点治好了低比特模型“爱胡思乱想 / 雷霆大思考”的毛病，写代码与做 Agent 任务的准确度恢复率更高。之前我们项目漏掉了最香的两个档位——Free T4 纯文本能稳稳吃下的 **`UD-IQ2_XS`** 和 Pro L4 最均衡的 **`UD-IQ3_S`**。现在已全部补进预设并设为新默认：
+  - **Free T4 纯文本**：默认选 **`UD-IQ2_XS`**（比旧版 `UD-IQ2_XXS` 只多占约 `0.56 GiB`，官测综合恢复率 **`93.35%`**、LiveCodeBench v6 打平 FP8）；
+  - **Free T4 开看图**：为了给高分辨率多图和长对话留足安全余量，**自动回落 `UD-IQ2_XXS`**（防爆显存）；
+  - **Pro L4 / 高配**：默认升级为 **`UD-IQ3_S`**（官测综合恢复率 **`96.08%`**、DeepSWE `65.49` 追平 FP8，思考长度做到与原版 **`1.00x`** 对齐）；同时明确标注 `UD-Q4_K_M` 暂未升 UD3.5，4-bit 建议优先选 `UD-Q4_K_XL`；
+  - **重要边界提示**：界面在勾选「启用极速加速引擎（Strata）」时明确提示它走的是独立预打包 `.strata` 引擎（**非 UD3.5 GGUF**），避免误解。无审查版（Unbound v2.0 / SC117 / OpenUncensored）与 Strata 逻辑本次保持不变。
+- **技术细节**：
+  - 上游核实：`unsloth/Qwen4-35B-A3B-GGUF` 连续推送 11 个 UD3.5 档位（`UD-IQ1_S/M`、`UD-IQ2_XXS/XS`、`UD-Q2_K_XL`、`UD-IQ3_XXS/S`、`UD-Q3_K_XL`、`UD-Q4_K_XL`、`UD-Q6_K`、`UD-Q8_K_XL`），均仅替换 `00001-of-00002.gguf`（`00002` Engram 维持 `2026-12-04` 不变；官方基准均外挂 BF16 Engram 测得）；
+  - `src/core/model_catalog.py`：`unsloth-qwen4-35b-a3b` 预设 `default_quant_free = "UD-IQ2_XS"`、`default_quant_pro = "UD-IQ3_S"`，更新 8 个 `quants` 精准 GiB 与 UD3.5 标注；`resolve_scenario_deploy_config()` 在 `qwen4_fast_uncensored` + `official` 下改为 `UD-IQ3_S if is_pro else (UD-IQ2_XXS if vis else UD-IQ2_XS)`；
+  - `src/core/runtime_manager.py`：`ALLOWED_QUANTS` 补充 `"UD-IQ2_XS"`、`"UD-IQ3_S"`；
+  - `src/static/app.js` / `src/static/index.html`：同步默认档位、看图回落、`UD3.5` 徽章、fallback/推荐优先级列表、摘要条 Strata 非 UD3.5 提示及静态占位 `<option>`。
+
+### 2. Free T4 实机三项闭环实测与速度零虚标校准
+- **大白话**：升级默认档之前，我们直接在免费 **Tesla T4 (15.00 GiB)** 上把 `UD-IQ2_XS` 的纯文本、挂载看图、以及外挂 `20.27 GiB` `Q8_0` 知识表三种场景全部真机跑了一遍。结果纯文本和外挂 `Q8_0` 都稳稳落在安全显存线内、工具调用全过、零 OOM；看图小图虽能过，但只剩不到 `0.7 GiB` 余量，证实了“开看图自动回落 `UD-IQ2_XXS`”的必要性。同时把界面上官方原版的老速度文案从 `35–42` 校准为这次真机跑出来的 **`27–33 tok/s`**，绝不虚标。
+- **技术细节**（`Tesla T4 15360 MiB` · 净预算 `14.25 GiB` · `llama.cpp b13721` · `ctx=16384` · `k8v4` · MTP `n=3`）：
+  | 实测项 | 启动耗时 | 峰值显存 | 余量 (vs `14.25 GiB`) | 推理后 RAM | 对话 decode (MTP) | 代码 decode (MTP) | 验证 |
+  | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+  | A. 纯文本 `UD-IQ2_XS` | `152.72s`（冷） | `12947 MiB` (`12.644 GiB`) | `1.61 GiB` | `2.97 / 12.67 GiB` | `27.15 tok/s` (`41.1%`) | `32.92 tok/s` (`55.9%` · Prefill `80.44` / TTFT `472.4 ms`) | `tool_calls` PASS (`2.42s`, `93.3%`) |
+  | B. 看图 `UD-IQ2_XS` + `mmproj-F16` | `65.67s`（热） | `13891 MiB` (`13.565 GiB`) | `0.685 GiB` | `2.98 / 12.67 GiB` | `30.12 tok/s` (`51.0%`) | `31.72 tok/s` (`53.6%`) | 128×128 合成图准确 (`28.93 tok/s`, `42.4%`) |
+  | C. `UD-IQ2_XS` + `engram-Q8_0` (`20.27 GiB`) | `71.64s`（热） | `12947 MiB` (`12.644 GiB`) | `1.61 GiB` | `2.66 / 12.67 GiB` | `26.54 tok/s` (`45.2%`) | `29.92 tok/s` (`44.3%`) | 0 OOM，`tool_calls` PASS (`2.41s`, `87.9%`) |
+  - 观测：`--lazy-mode on` 在 Colab overlay 盘冷启动首轮触发 `per_layer_token_embd=CPU` 页面预读（`prompt_ms = 166s`），第 2 轮起即恢复 `472.4 ms`。
+
+### 3. 验证
+- 新增 TDD 单测 `test_08_unsloth_qwen4_ud35_quants_and_vision_fallback`（先红后绿）并更新 3 处旧默认断言；全量 `unittest discover` **263/263** 通过（0 失败、0 `ResourceWarning`），`py_compile` 与 `node --check src/static/app.js` 全部通过。
+
+---
+
 ## v0.2.15 (2026-12-28) — 锁定 Strata v0.2.41 (engine 0.1.93) 全链路防漂移，根治上游 latest 安装脚本缺 pip 导致的静默回退
 
 ### 1. 根治 Strata 默认路径被上游 `latest` 拖进坏包而静默回退的问题

@@ -1,5 +1,17 @@
 # Iteration Log — `colab-qwen4-gui`
 
+## v0.2.16 (2026-12-29) — 接入 Unsloth Dynamic v3.5 (`UD-IQ2_XS` / `UD-IQ3_S`) 与 Free T4 实机闭环测试
+- **上游核实**：`unsloth/Qwen4-35B-A3B-GGUF` 于 `2026-12-28` 推送 11 个 UD3.5 档位（仅替换 `00001-of-00002.gguf`，`00002` Engram 维持 `2026-12-04` 不变；官方基准均外挂 BF16 Engram 测得）；`UD-Q4_K_M` / `UD-IQ4_XS` / `UD-Q5` 暂未更新。
+- **Free T4 实机闭环实测**（`Google Colab Free T4` · `Tesla T4 15360 MiB` · `llama.cpp b13721` · `ctx=16384` · `k8v4` · MTP `n=3`）：
+  - **实测 A（纯文本 `UD-IQ2_XS`）**：冷启动 `152.72s`（首轮 `--lazy-mode on` 触发 page cache 预读 `166s`），峰值显存 **`12947 MiB`（`12.644 GiB`）**（余量 `1.61 GiB` / `14.25 GiB` 净预算），RAM 推理后 `2.97 / 12.67 GiB`；对话 **`27.15 tok/s`**（MTP `41.1%`），代码 **`32.92 tok/s`**（Prefill `80.44 tok/s`，TTFT `472.4 ms`，MTP `55.9%`）；`tool_calls` **PASS**（`2.42s`，MTP `93.3%`）。
+  - **实测 B（看图 `UD-IQ2_XS` + `mmproj-F16.gguf`）**：热启动 `65.67s`，峰值显存 **`13891 MiB`（`13.565 GiB`）**（仅余 `0.685 GiB`），RAM `2.98 / 12.67 GiB`；对话 **`30.12 tok/s`**（MTP `51.0%`），代码 **`31.72 tok/s`**（MTP `53.6%`）；128×128 合成图识别准确（`28.93 tok/s`，MTP `42.4%`）。因高分辨率多图余量偏紧，Free 开看图默认自动回落 `UD-IQ2_XXS`。
+  - **实测 C（`UD-IQ2_XS` + 外挂 `engram-Q8_0` `20.266 GiB` `--ple`）**：**0 OOM**，热启动 `71.64s`，峰值显存不变 **`12947 MiB`（`12.644 GiB`）**，RAM 推理后仅 **`2.66 / 12.67 GiB`**；对话 **`26.54 tok/s`**（MTP `45.2%`），代码 **`29.92 tok/s`**（MTP `44.3%`）；`tool_calls` **PASS**（`2.41s`，MTP `87.9%`）。
+- **代码改动**（不动无审查版与 Strata 逻辑）：
+  - `src/core/model_catalog.py`：`unsloth-qwen4-35b-a3b` 默认升级为 Free `UD-IQ2_XS`（开看图自动回落 `UD-IQ2_XXS`）/ Pro `UD-IQ3_S`，补齐精确 GiB 与 UD3.5 标注（注明 `Q4_K_M` 暂未升 UD3.5）。
+  - `src/core/runtime_manager.py`：`ALLOWED_QUANTS` 补充 `UD-IQ2_XS`、`UD-IQ3_S`。
+  - `src/static/app.js` / `src/static/index.html`：同步默认档位、看图回落、`UD3.5` 徽章、真实实测速度 `27–33 tok/s` 及 Strata 预打包非 UD3.5 提示。
+- **验证**：新增 `test_08_unsloth_qwen4_ud35_quants_and_vision_fallback`（先红后绿）；全量 **263/263** 通过（`21.476s`，0 `ResourceWarning`），`py_compile` 与 `node --check src/static/app.js` 通过。
+
 ## v0.2.15 (2026-12-28) — 锁定 Strata `v0.2.41 (0.1.93)` 全链路防漂移
 - **问题定位**：例行检查上游 `Niko1221/Strata` 发现 `releases/latest` 已指向 `v0.2.44`（Terminal `0.1.96` 内置 Python 缺失 `pip`，导致默认 `PLE-Q4` 路径在 `setup.py` Step 3 报 `No module named pip` 回退 `llama.cpp`），且 `q4-lite 0.1.94` 存在上游 `#11593` 前缀缓存跳过工具调用缺陷。
 - **修复**（`src/core/remote_qwen4_worker.py`）：

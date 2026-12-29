@@ -1,12 +1,13 @@
 # Colab Qwen4 Studio
 
-[![Release](https://img.shields.io/badge/release-v0.2.15-blue)](https://github.com/deancyl/colab-qwen4-studio/releases/tag/v0.2.15)
+[![Release](https://img.shields.io/badge/release-v0.2.16-blue)](https://github.com/deancyl/colab-qwen4-studio/releases/tag/v0.2.16)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB)](#)
 [![Platform](https://img.shields.io/badge/Windows-Desktop%20WebUI-0078D6)](#)
 
 专为 **Google Colab Free T4 (15.00 GiB / 15360 MiB VRAM)** 及 **Colab Pro (L4 / A100 / H100)** 打造的 Windows 独立桌面端 WebUI、多模态对话与 ReAct Agent 工作台、零显存文档分析引擎，以及 **OpenAI (`/v1/chat/completions`, `/v1/responses`) + Anthropic (`/v1/messages`) + Ollama** 多协议统一网关。
 
 > 实机实测（Google Colab Free T4 `15360 MiB = 15.00 GiB`）：
+> - **Qwen4-35B-A3B 官方原版 (Unsloth UD3.5)**（`UD-IQ2_XS` + `16K k8v4` + `MTP n=3`）：显存 **`12947 / 15360 MiB`**，对话 **`27.15`**、代码 **`32.92 tok/s`**，`tool_calls` PASS；外挂 `engram-Q8_0` (`20.27 GiB`) 0 OOM、显存不变、RAM 仅 `2.66 GiB`；
 > - **Qwen4-35B-A3B Unbound v2.0**（`IQ2_M` + `k8v4` + `MTP n=3`, `enable_thinking=False`）：显存 **`13593 / 15360 MiB`**，对话 **`27.9–28.5`**（热前缀历史 `36.7–38.4`）、代码 **`45.0–46.8 tok/s`**；**`Strata v0.2.41 (engine 0.1.93)` `Compact.strata` + 显式 `--ple-io mmap`**：显存 **`11891–11969 / 15360 MiB`**，对话 **`38.5–48.3`**、代码 **`51.5–63.5 tok/s`**（`15.7K` 上下文稳剩 `5.5 GiB` 内存）；
 > - **LFM2.5-24B-A2B**（`UD-Q3_K_XL` + `32K` 上下文）：显存 **`11141 / 15360 MiB`**，对话 **`66.0–67.5 tok/s`**、代码 **`68.3–70.3 tok/s`**；
 > - **Ling-mini-2.0**（`Q6_K` 极速纯文本）：对话 **`125–129 tok/s`**、代码 **`128–135 tok/s`**；
@@ -27,7 +28,7 @@
   - **🥇 全能默认与看图（Gemma 4）**：`Gemma 4 26B-A4B`（全能看图/编码）与 `Gemma 4 12B QAT`（`32K` 长文读图最稳）两档一键切换。
   - **🛠️ 终端编码与 Agent 工具（Codex / OpenCode）**：全员经 GGUF `chat_template` 与多轮工具调用核验，聚合 **`MiniCPM5-15B-A2.5B`**（`32K` 纯文本，默认免预热直答，可选 `DSpark n=2` 加速代码）、`LFM2.5-24B-A2B`（`32K` 实测 `66–70 tok/s`）、`Qwen3.6-35B-A3B`（官方 / 无审查）、`Qwen3.5-35B-A3B`、`Inkling-2-Mini`（`3-bit + DSpark`）、`GPT-OSS-20B`（原生 `MXFP4` 逻辑推理），以及 **`Muse Glimmer 1.5 30B` 双选项实验档**（含 `AtomicChat` 标准版与无审查版 **`RCO-10650M-IQ3_S_RCO`**，自动路由 `llama.cpp b13721` + `draft-dflash2`）。
   - **⚡ 极速破百 · 纯对话与写作（100+ tok/s）**：`Ling-mini-2.0`（实测 `125–135 tok/s`）与 `ERNIE-4.5-21B-A3B`，开启零显存 `ngram-mod` 加速，显式标注「非 Agent 写文件」边界防误选。
-  - **🔓 无审查与自由创作（Qwen4 35B）**：内置 `Unbound v2.0`（`IQ2_M` 默认 / `IQ2_M-Paired` / `RCO-IQ3_XXS`）、`SC117`、`OpenUncensored 短剧版` 与官方原版一键切换；支持 **`Strata v0.2.41 (0.1.93)`** 统一主引擎（显式 `--ple-io mmap`、全链路锁定 `v0.2.41` 防漂移）与 **Engram 知识表精度一键切换**（默认 `10.7G` / 共享 `Q8_0` / `BF16`）。
+  - **🔓 无审查与自由创作（Qwen4 35B）**：内置 `Unbound v2.0`（`IQ2_M` 默认 / `IQ2_M-Paired` / `RCO-IQ3_XXS`）、`SC117`、`OpenUncensored 短剧版` 与 **官方原版 (UD3.5)**（Free `UD-IQ2_XS` / 看图自动回落 `UD-IQ2_XXS` / Pro `UD-IQ3_S`）一键切换；支持 **`Strata v0.2.41 (0.1.93)`** 统一主引擎（显式 `--ple-io mmap`、全链路锁定 `v0.2.41` 防漂移）与 **Engram 知识表精度一键切换**（默认 `10.7G` / 共享 `Q8_0` / `BF16`）。
 - 展开「⚙️ 高级专家参数」支持粘贴任意 HuggingFace 链接或 `owner/repo` 自动探测量化分片、独立 `MTP`、轻量 `LoRA` 与多模态投影文件。
 
 ### 3. Colab 端零显存文档解析 + Google Drive 文档库
@@ -95,7 +96,7 @@ wscript.exe .\run-gui.vbs
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-当前版本包含 **262 项端到端与单元测试**（新增 `Strata v0.2.41 / 0.1.93` 全链路锁定防漂移、`Strata` 显式 `--ple-io mmap`、`Unbound v2.0` 量化正则与 `comparison/` 过滤、`MiniCPM5` 默认免预热直答与显式 `DSpark` 开关、`Muse Glimmer 1.5 RCO-10650M` 双仓与 `300s` `/health` 超时，覆盖 `MiniCPM5-15B-A2.5B` 与 `DSpark` 跨族隔离、`--slot-save-path` LRU 与防路径穿越、统一 `strata` 可执行文件定位、常驻 `--serve` 桥接池与 `_is_transport_pool_error`、2×2 错峰竞速抢卡与 412 安全领养、Pro `pending_pro_sessions.json` 防野卡、Codex/Claude/Ollama 多协议网关与零显存文档解析）。
+当前版本包含 **263 项端到端与单元测试**（新增 Unsloth UD3.5 `UD-IQ2_XS` / `UD-IQ3_S` 预设与 Free T4 看图自动回落 `UD-IQ2_XXS`、`Strata v0.2.41 / 0.1.93` 全链路锁定防漂移、`Strata` 显式 `--ple-io mmap`、`Unbound v2.0` 量化正则与 `comparison/` 过滤、`MiniCPM5` 默认免预热直答与显式 `DSpark` 开关、`Muse Glimmer 1.5 RCO-10650M` 双仓与 `300s` `/health` 超时，覆盖 `MiniCPM5-15B-A2.5B` 与 `DSpark` 跨族隔离、`--slot-save-path` LRU 与防路径穿越、统一 `strata` 可执行文件定位、常驻 `--serve` 桥接池与 `_is_transport_pool_error`、2×2 错峰竞速抢卡与 412 安全领养、Pro `pending_pro_sessions.json` 防野卡、Codex/Claude/Ollama 多协议网关与零显存文档解析）。
 
 ---
 
@@ -126,7 +127,7 @@ colab-qwen4-studio/
 │   │   └── studio_router.py       # Studio 管理、模型、Drive、文档与调试接口
 │   └── static/                    # 纯原生 HTML/CSS/JS 前端工作台
 ├── vendor/colab-bridge/           # 零个人数据的 Google Colab 桥接纯源码骨架
-├── tests/test_qwen4_studio.py     # 262 项自动化测试套件
+├── tests/test_qwen4_studio.py     # 263 项自动化测试套件
 ├── install.ps1                    # 一键隔离装机脚本
 ├── export-portable.ps1            # 一键脱敏便携包打包脚本
 ├── run-gui.vbs / run.ps1 / stop.ps1

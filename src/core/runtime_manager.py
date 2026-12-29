@@ -59,7 +59,7 @@ except (ImportError, ValueError):
 
 PRO_ALLOWED_GPUS = ("L4", "T4", "A100", "G4", "H100")
 FREE_ALLOWED_GPUS = ("T4",)
-ALLOWED_QUANTS = ("UD-IQ2_XXS", "UD-IQ3_XXS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q4_K_XL", "Q4_K_M")
+ALLOWED_QUANTS = ("UD-IQ2_XS", "UD-IQ2_XXS", "UD-IQ3_S", "UD-IQ3_XXS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q4_K_XL", "Q4_K_M")
 _LLAMA_TAG_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 _MTP_FILE_RE = re.compile(r"^[A-Za-z0-9._/-]{1,180}\.gguf$", re.IGNORECASE)
 _TRANSIENT_SSL_TOKENS = (

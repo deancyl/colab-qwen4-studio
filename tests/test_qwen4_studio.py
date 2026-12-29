@@ -342,7 +342,7 @@ class TestRuntimeAndGatewayE2E(unittest.TestCase):
         pro_plan = rt.validate_deploy_request({"mode": "pro", "accounts": ["pro-1"], "gpu": "L4", "high_mem": True}, accounts=accs)
         self.assertEqual(pro_plan["gpu"], "L4")
         self.assertTrue(pro_plan["high_mem"])
-        self.assertEqual(pro_plan["quant"], "UD-IQ3_XXS")
+        self.assertEqual(pro_plan["quant"], "UD-IQ3_S")
 
     def test_kernel_relay_fallback_transport(self):
         rt: RuntimeManager = self.app.state.runtime_mgr
@@ -4429,7 +4429,7 @@ class TestMultiModelAndGemma4MtpV005(unittest.TestCase):
 
         s4_clean = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", enable_vision=False, uncensored=False)
         self.assertEqual(s4_clean["model_repo"], "unsloth/Qwen4-35B-A3B-GGUF")
-        self.assertEqual(s4_clean["quant"], "UD-IQ2_XXS")
+        self.assertEqual(s4_clean["quant"], "UD-IQ2_XS")
         self.assertEqual(s4_clean["lora_file"], "")
 
         s4_un = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", enable_vision=False, uncensored=True)
@@ -4790,7 +4790,7 @@ class TestV007Sc117OpenUncensoredAndSslRetry(unittest.TestCase):
 
         off_cfg = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", qwen4_variant="official")
         self.assertEqual(off_cfg["model_repo"], "unsloth/Qwen4-35B-A3B-GGUF")
-        self.assertEqual(off_cfg["quant"], "UD-IQ2_XXS")
+        self.assertEqual(off_cfg["quant"], "UD-IQ2_XS")
         self.assertEqual(off_cfg["lora_file"], "")
 
         # Verify parse_gguf_siblings classifies SC117 & bartowski files cleanly
@@ -11668,6 +11668,45 @@ class V0213VerifiedImprovementsTests(unittest.TestCase):
         self.assertIn('env["STRATA_FEED"] = STRATA_PINNED_FEED_BASE', src)
         self.assertIn('env["STRATA_UPDATE_FEED"] = STRATA_PINNED_FEED_BASE', src)
         self.assertIn('env["STRATA_PREBUILT_URL"] = f"{STRATA_PINNED_FEED_BASE}/"', src)
+
+    def test_08_unsloth_qwen4_ud35_quants_and_vision_fallback(self):
+        from core.model_catalog import MODEL_PRESETS, resolve_scenario_deploy_config
+        from core.runtime_manager import ALLOWED_QUANTS
+
+        official = next(p for p in MODEL_PRESETS if p["id"] == "unsloth-qwen4-35b-a3b")
+        self.assertEqual(official["default_quant_free"], "UD-IQ2_XS")
+        self.assertEqual(official["default_quant_pro"], "UD-IQ3_S")
+        q_ids = {q["id"] for q in official["quants"]}
+        for expected_q in ("UD-IQ2_XS", "UD-IQ2_XXS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-IQ3_S", "UD-Q3_K_XL", "UD-Q4_K_XL"):
+            self.assertIn(expected_q, q_ids)
+
+        self.assertIn("UD-IQ2_XS", ALLOWED_QUANTS)
+        self.assertIn("UD-IQ3_S", ALLOWED_QUANTS)
+
+        free_text = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", qwen4_variant="official", enable_vision=False)
+        self.assertEqual(free_text["quant"], "UD-IQ2_XS")
+        free_vis = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="free", qwen4_variant="official", enable_vision=True)
+        self.assertEqual(free_vis["quant"], "UD-IQ2_XXS")
+        pro_text = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="pro", qwen4_variant="official", enable_vision=False)
+        self.assertEqual(pro_text["quant"], "UD-IQ3_S")
+        pro_vis = resolve_scenario_deploy_config("qwen4_fast_uncensored", mode="pro", qwen4_variant="official", enable_vision=True)
+        self.assertEqual(pro_vis["quant"], "UD-IQ3_S")
+
+        with tempfile.TemporaryDirectory() as td:
+            rt = RuntimeManager(adapter=FakeAdapter(), data_dir=Path(td), cfg={})
+            try:
+                p_free = rt.validate_deploy_request(
+                    {"mode": "free", "accounts": ["free-1"], "model_repo": "unsloth/Qwen4-35B-A3B-GGUF", "quant": "UD-IQ2_XS"},
+                    accounts=[{"account": "free-1", "tier": "free"}],
+                )
+                self.assertEqual(p_free["download_patterns"], ["UD-IQ2_XS/*"])
+                p_pro = rt.validate_deploy_request(
+                    {"mode": "pro", "accounts": ["pro-1"], "gpu": "L4", "model_repo": "unsloth/Qwen4-35B-A3B-GGUF", "quant": "UD-IQ3_S"},
+                    accounts=[{"account": "pro-1", "tier": "pro"}],
+                )
+                self.assertEqual(p_pro["download_patterns"], ["UD-IQ3_S/*"])
+            finally:
+                rt.shutdown()
 
 
 if __name__ == "__main__":

@@ -287,23 +287,25 @@ _QUANT_DIR_RE = re.compile(
 MODEL_PRESETS: List[Dict[str, Any]] = [
     {
         "id": "unsloth-qwen4-35b-a3b",
-        "label": "Qwen4-35B-A3B 官方原版 (Unsloth Dynamic GGUF)",
+        "label": "Qwen4-35B-A3B 官方原版 (Unsloth Dynamic v3.5 GGUF)",
         "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
         "model_alias": "qwen4-35b-a3b",
-        "default_quant_free": "UD-IQ2_XXS",
-        "default_quant_pro": "UD-IQ3_XXS",
+        "default_quant_free": "UD-IQ2_XS",
+        "default_quant_pro": "UD-IQ3_S",
         "quants": [
-            {"id": "UD-IQ2_XXS", "label": "UD-IQ2_XXS (~11GB VRAM · Free T4 首选)", "patterns": ["UD-IQ2_XXS/*"]},
-            {"id": "UD-IQ3_XXS", "label": "UD-IQ3_XXS (~16GB VRAM · Pro L4 推荐)", "patterns": ["UD-IQ3_XXS/*"]},
-            {"id": "UD-Q2_K_XL", "label": "UD-Q2_K_XL", "patterns": ["UD-Q2_K_XL/*"]},
-            {"id": "UD-Q3_K_XL", "label": "UD-Q3_K_XL", "patterns": ["UD-Q3_K_XL/*"]},
-            {"id": "UD-Q4_K_XL", "label": "UD-Q4_K_XL (~23GB · Pro L4 动态 MoE 缓存 / A100 推荐)", "patterns": ["UD-Q4_K_XL/*"]},
-            {"id": "Q4_K_M", "label": "UD-Q4_K_M (A100/H100 推荐)", "patterns": ["UD-Q4_K_M/*"]},
+            {"id": "UD-IQ2_XS", "label": "UD-IQ2_XS (12.11 GiB · UD3.5 · Free T4 纯文本首选 · 93.35% 恢复)", "patterns": ["UD-IQ2_XS/*"]},
+            {"id": "UD-IQ2_XXS", "label": "UD-IQ2_XXS (11.55 GiB · UD3.5 · Free T4 看图/省显存档)", "patterns": ["UD-IQ2_XXS/*"]},
+            {"id": "UD-Q2_K_XL", "label": "UD-Q2_K_XL (15.05 GiB · UD3.5 · 95.06% 恢复)", "patterns": ["UD-Q2_K_XL/*"]},
+            {"id": "UD-IQ3_XXS", "label": "UD-IQ3_XXS (16.11 GiB · UD3.5 · Pro L4 轻量 · 95.31% 恢复)", "patterns": ["UD-IQ3_XXS/*"]},
+            {"id": "UD-IQ3_S", "label": "UD-IQ3_S (17.10 GiB · UD3.5 · Pro L4 推荐 · 96.08% 恢复 · 1.00x 思考)", "patterns": ["UD-IQ3_S/*"]},
+            {"id": "UD-Q3_K_XL", "label": "UD-Q3_K_XL (18.03 GiB · UD3.5 · Pro L4 高精 · 96.15% 恢复)", "patterns": ["UD-Q3_K_XL/*"]},
+            {"id": "UD-Q4_K_XL", "label": "UD-Q4_K_XL (23.37 GiB · UD3.5 · Pro L4 动态 MoE 缓存 / A100 推荐 · 97.08% 恢复)", "patterns": ["UD-Q4_K_XL/*"]},
+            {"id": "Q4_K_M", "label": "UD-Q4_K_M (22.04 GiB · 暂未升 UD3.5，4-bit 建议优先选 UD-Q4_K_XL)", "patterns": ["UD-Q4_K_M/*"]},
         ],
         "mmproj_repo": "unsloth/Qwen4-35B-A3B-GGUF",
         "mmproj_file": "mmproj-F16.gguf",
         "is_qwen4": True,
-        "notes": "官方原版 Qwen4-35B-A3B，自带多模态 mmproj-F16.gguf。",
+        "notes": "官方原版 Qwen4-35B-A3B，自带多模态 mmproj-F16.gguf。2026-12-28 升级 Unsloth Dynamic v3.5（仅换 00001-of-00002；官方基准均外挂 BF16 Engram 测得）。Free T4（llama.cpp b13721, 16K k8v4, MTP n=3）实测 UD-IQ2_XS：纯文本峰值 12.64 GiB（余量 1.61 GiB）、对话 27.15 / 代码 32.92 tok/s、tool_calls PASS；开看图峰值 13.57 GiB（余量偏紧，默认自动回落 UD-IQ2_XXS）；外挂 Q8_0 Engram (20.27 GiB) 0 OOM、显存不变 12.64 GiB、RAM 仅 2.66 GiB。",
     },
     {
         "id": "sc117-qwen4-abliterated",
@@ -1499,7 +1501,7 @@ def resolve_scenario_deploy_config(
         elif var_clean == "official":
             q_repo = DEFAULT_MODEL_REPO
             q_alias = "qwen4-35b-a3b"
-            q_quant = "UD-IQ3_XXS" if is_pro else "UD-IQ2_XXS"
+            q_quant = "UD-IQ3_S" if is_pro else ("UD-IQ2_XXS" if vis else "UD-IQ2_XS")
             q_mm_repo = DEFAULT_MMPROJ_REPO
             q_mm_file = DEFAULT_MMPROJ_FILE
         else:

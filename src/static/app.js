@@ -919,9 +919,11 @@
         capSummary = `Pro专享 + ${visCap} + Codex写文件 + 32K长文`;
       } else if (q4 === "official") {
         const isV3 = wantStrata && (packTier === "v3" || (packTier === "auto" && isPro));
-        cfgTitle = isV3 ? "Qwen4 官方原版（质量优先 v3）" : "Qwen4 官方原版";
-        estQuality = isV3 ? "★★★★★（高精度）" : "★★★★☆（标准对齐）";
-        estSpeed = isPro ? "70–120 tok/s" : (wantStrata ? (isV3 ? "25–38 tok/s（建议实测）" : "实测 29–39 tok/s（极速引擎）") : "实测 35–42 tok/s");
+        cfgTitle = wantStrata
+          ? (isV3 ? "Qwen4 官方原版（Strata v3 · 非 UD3.5 GGUF）" : "Qwen4 官方原版（Strata 预打包引擎 · 非 UD3.5 GGUF）")
+          : "Qwen4 官方原版 (UD3.5)";
+        estQuality = isV3 ? "★★★★★（高精度）" : (wantStrata ? "★★★★☆（标准对齐）" : "★★★★☆（UD3.5 · 基准 93.35%/96.08%）");
+        estSpeed = isPro ? "70–120 tok/s" : (wantStrata ? (isV3 ? "25–38 tok/s（建议实测）" : "实测 29–39 tok/s（极速引擎）") : (visOn ? "实测 27–32 tok/s（自动回落 XXS）" : "实测 27–33 tok/s"));
         capSummary = `${visCap} + Codex写文件 + 深度思考`;
       } else {
         cfgTitle = "Qwen4 SC117 无审查";
@@ -1264,7 +1266,7 @@
         targetQuant = isPro ? "IQ3_XXS" : "IQ2_XS";
       } else if (q4Var === "official") {
         targetRepo = "unsloth/Qwen4-35B-A3B-GGUF";
-        targetQuant = isPro ? "UD-IQ3_XXS" : "UD-IQ2_XXS";
+        targetQuant = isPro ? "UD-IQ3_S" : (visOn ? "UD-IQ2_XXS" : "UD-IQ2_XS");
       } else {
         targetRepo = "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF";
         targetQuant = isPro ? "UD-Q3_K_XL" : "UD-IQ2_XS";
@@ -1325,8 +1327,10 @@
     const list = Array.isArray(quants) && quants.length > 0
       ? quants
       : [
-          { id: "UD-IQ2_XXS", label: "UD-IQ2_XXS (~11GB VRAM · T4 首选)" },
-          { id: "UD-IQ3_XXS", label: "UD-IQ3_XXS (~16GB VRAM · L4 推荐)" },
+          { id: "UD-IQ2_XS", label: "UD-IQ2_XS (12.11 GiB · UD3.5 · T4 纯文本首选)" },
+          { id: "UD-IQ2_XXS", label: "UD-IQ2_XXS (11.55 GiB · UD3.5 · T4 看图/省显存档)" },
+          { id: "UD-IQ3_S", label: "UD-IQ3_S (17.10 GiB · UD3.5 · L4 推荐)" },
+          { id: "UD-IQ3_XXS", label: "UD-IQ3_XXS (16.11 GiB · UD3.5 · L4 轻量)" },
         ];
     for (const q of list) {
       const opt = document.createElement("option");
@@ -1421,8 +1425,8 @@
         msg.textContent = `✅ 探测成功：${info.repo_id} 共发现 ${info.quants.length} 个 GGUF 量化档位${mmNote}`;
         box.appendChild(msg);
         const prefList = state.runtimeMode === "pro"
-          ? ["UD-IQ3_XXS", "GSQ-RCO-IQ3_XXS", "AD-IQ3_S", "UD-Q3_K_XL", "UD-IQ2_XXS"]
-          : ["UD-IQ2_XXS", "GSQ-RCO-IQ2_S", "AD-IQ2_XXS", "UD-IQ2_XS", "UD-Q2_K_XL"];
+          ? ["UD-IQ3_S", "UD-IQ3_XXS", "GSQ-RCO-IQ3_XXS", "AD-IQ3_S", "UD-Q3_K_XL", "UD-IQ2_XS", "UD-IQ2_XXS"]
+          : ["UD-IQ2_XS", "UD-IQ2_XXS", "GSQ-RCO-IQ2_S", "AD-IQ2_XXS", "UD-Q2_K_XL"];
         const bestQ = prefList.find((id) => info.quants.some((q) => q.id === id))
           || (presetMatch ? (state.runtimeMode === "pro" ? presetMatch.default_quant_pro : presetMatch.default_quant_free) : "")
           || info.quants[0]?.id
